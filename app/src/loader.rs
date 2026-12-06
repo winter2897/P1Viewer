@@ -19,15 +19,25 @@ pub enum Job {
     List { dir: PathBuf, select: Option<PathBuf> },
     Preview(PathBuf),
     Thumb(PathBuf),
-    Raw(PathBuf),
+    Raw(PathBuf, Tier),
     Export { src: PathBuf, out: PathBuf, fmt: ExportFormat, max_edge: Option<u32>, adj: Adjustments },
     SaveSidecar(PathBuf, Adjustments),
     Trash(PathBuf),
 }
 
+/// RAW resolution tier above the embedded preview.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Tier {
+    /// `iiq::decode_raw_half` (IIQ only).
+    Half = 0,
+    /// `iiq::decode_raw` / full decode of other formats.
+    Full = 1,
+}
+
+/// Decoded pixels go back to the UI thread, which uploads them (`upload`): wgpu's
+/// `Surface::configure` (window resize) panics if another thread submits GPU work meanwhile.
 pub struct Loaded {
-    pub id: ImageId,
-    pub size: egui::Vec2,
+    pub img: iiq::Image,
     pub meta: iiq::Meta,
     pub adj: Adjustments,
 }
@@ -36,16 +46,20 @@ pub enum Done {
     Listed { dir: PathBuf, files: Vec<PathBuf>, select: Option<PathBuf> },
     Preview(PathBuf, Result<Loaded, String>),
     Thumb(PathBuf, Option<egui::TextureHandle>),
-    Raw(PathBuf, Result<(ImageId, egui::Vec2), String>),
+    Raw(PathBuf, Tier, Result<iiq::Image, String>),
     Exported(Result<String, String>),
     Saved(PathBuf, Result<Adjustments, String>),
     Trashed(PathBuf, Result<(), String>),
 }
 
 type Queue = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
+/// One decode thread with a single latest-wins slot: at most one RAW decoding + one waiting.
+type Lane = Arc<(Mutex<Option<Job>>, Condvar)>;
 
 pub struct Loader {
     q: Queue,
+    /// RAW decodes, one lane per `Tier`, so a long full decode never holds up a half one.
+    lanes: [Lane; 2],
     pub rx: mpsc::Receiver<Done>,
 }
 
@@ -74,7 +88,40 @@ impl Loader {
                 })
                 .expect("spawn loader");
         }
-        Loader { q, rx }
+        let lanes: [Lane; 2] = Default::default();
+        for (i, lane) in lanes.iter().enumerate() {
+            let (lane, tx, ctx) = (lane.clone(), tx.clone(), ctx.clone());
+            std::thread::Builder::new()
+                .name(format!("raw{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let mut g = lane.0.lock().unwrap();
+                        loop {
+                            match g.take() {
+                                Some(j) => break j,
+                                None => g = lane.1.wait(g).unwrap(),
+                            }
+                        }
+                    };
+                    if tx.send(run(job, &ctx)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                })
+                .expect("spawn raw lane");
+        }
+        Loader { q, lanes, rx }
+    }
+
+    /// Queue a RAW decode on its tier's lane, replacing a job still waiting there (returned, never run).
+    pub fn push_raw(&self, p: PathBuf, tier: Tier) -> Option<PathBuf> {
+        let lane = &self.lanes[tier as usize];
+        let old = lane.0.lock().unwrap().replace(Job::Raw(p, tier));
+        lane.1.notify_one();
+        match old {
+            Some(Job::Raw(p, _)) => Some(p),
+            _ => None,
+        }
     }
 
     pub fn push(&self, job: Job, urgent: bool) {
@@ -97,28 +144,42 @@ impl Loader {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-fn next_id() -> ImageId {
-    ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+
+/// UI thread only (see `Loaded`). The pixels are dropped by the caller right after: only the texture stays.
+pub fn upload(img: &iiq::Image) -> (ImageId, egui::Vec2) {
+    let id = ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let t = std::time::Instant::now();
+    crate::canvas::upload(id, img);
+    if timing() && img.width > 4000 {
+        eprintln!("TIMING upload {}x{}: {:.0} ms (UI thread)", img.width, img.height, t.elapsed().as_secs_f64() * 1e3);
+    }
+    (id, egui::vec2(img.width as f32, img.height as f32))
 }
 
 fn run(job: Job, ctx: &egui::Context) -> Done {
     match job {
         Job::List { dir, select } => Done::Listed { files: list_dir(&dir), dir, select },
         Job::Preview(p) => {
-            let r = load(&p, false).map(|(img, meta)| {
-                let id = next_id();
-                crate::canvas::upload(id, &img);
-                Loaded { id, size: egui::vec2(img.width as f32, img.height as f32), meta, adj: read_sidecar(&p).unwrap_or_default() }
-            });
+            let r = load(&p, false).map(|(img, meta)| Loaded { img, meta, adj: read_sidecar(&p).unwrap_or_default() });
             Done::Preview(p, r)
         }
-        Job::Raw(p) => {
-            let r = load(&p, true).map(|(img, _)| {
-                let id = next_id();
-                crate::canvas::upload(id, &img);
-                (id, egui::vec2(img.width as f32, img.height as f32))
-            });
-            Done::Raw(p, r)
+        Job::Raw(p, tier) => {
+            let t0 = std::time::Instant::now();
+            if timing() && is_iiq(&p) && std::env::var_os("P1_PAGEIN").is_none_or(|v| v != "0") {
+                page_in(&p);
+            }
+            let t_read = t0.elapsed();
+            let img = match tier {
+                Tier::Half if is_iiq(&p) => iiq::decode_raw_half(&p).map_err(|e| e.to_string()),
+                Tier::Half => Err("half-res is IIQ only".into()),
+                Tier::Full => load(&p, true).map(|(img, _)| img),
+            };
+            if timing() {
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                eprintln!("TIMING {tier:?} {name}: read {:.0} ms, decode {:.0} ms", ms(t_read), ms(t0.elapsed() - t_read));
+            }
+            Done::Raw(p, tier, img)
         }
         Job::Thumb(p) => {
             let t = thumb(&p).map(|rgb| {
@@ -137,6 +198,21 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
         })()),
         Job::SaveSidecar(p, adj) => Done::Saved(p.clone(), save_sidecar(&p, &adj).map(|_| adj)),
         Job::Trash(p) => Done::Trashed(p.clone(), trash::delete(&p).map_err(|e| e.to_string())),
+    }
+}
+
+/// `P1_TIMING=1`: log RAW read/decode/upload/first-paint times to stderr.
+pub fn timing() -> bool {
+    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *T.get_or_init(|| std::env::var_os("P1_TIMING").is_some_and(|v| v != "0"))
+}
+
+/// Timing only: read the file sequentially so "read" (page-in) and "decode" are measured apart.
+fn page_in(p: &Path) {
+    use std::io::Read;
+    let mut buf = vec![0u8; 4 << 20];
+    if let Ok(mut f) = std::fs::File::open(p) {
+        while f.read(&mut buf).is_ok_and(|n| n > 0) {}
     }
 }
 
