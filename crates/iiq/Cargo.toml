@@ -6,3 +6,7 @@ edition = "2021"
 [dependencies]
 memmap2.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+rawler = "0.8" # parity check of the unpacker only (tests::rawler_parity)
+image.workspace = true # iiqcheck example writes comparison PNGs
