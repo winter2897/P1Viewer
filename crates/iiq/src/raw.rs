@@ -18,6 +18,11 @@ pub(crate) struct Cfa {
     pub wb: [f32; 3],
     /// Linear camera RGB (white balanced) -> linear sRGB.
     pub cam_to_srgb: [[f32; 3]; 3],
+    /// Linear gain the camera's rendering applies: its sensor gain steps in whole stops
+    /// from ISO 125, in-between ISOs (100, 160, 640…) are a ±1/3 stop push in rendering.
+    pub exposure: f32,
+    /// Radial falloff correction 1 + a r² + b r⁴ (r = 1 at the corners); zero if lens unknown.
+    pub vignette: [f32; 2],
 }
 
 /// Bayer colour at active-area (row, col): 0 R, 1 G, 2 B.
@@ -98,7 +103,17 @@ pub(crate) fn load(path: &Path, bad_pixels: bool) -> Result<Cfa> {
     let defects: Vec<_> = calib.defects.into_iter().filter(|d| bad_pixels || d[2] != 129).collect();
     fix_defects(&mut out, w, h, &defects, left, top);
     let white = (if shift == 2 { 0x3fff << 2 } else { 0xffff } - black) as f32;
-    Ok(Cfa { data: out, w, h, white, wb, cam_to_srgb })
+    // Measured against the (vignetting-corrected) embedded previews of 414 frames at f/5.6-9;
+    // residual within ±2% across the radius. Other lenses: no correction (no data).
+    let lens = tag(0x412).map(|(len, off)| f.str_at(8 + off, len)).unwrap_or_default();
+    let vignette = if lens.contains("RSM 80mm") { [0.1899, 0.0156] } else { [0.0; 2] };
+    // Measured on the samples: preview vs RAW offset is -1/3 stop at ISO 100/400, 0 at
+    // 125/250/500/1000/4000, +1/3 at 160/640/1250 (sd < 0.05 stop). // ponytail: GS120 ISO ladder unverified.
+    let exposure = f.meta()?.iso.filter(|&i| i > 0).map_or(1.0, |i| {
+        let r = i as f32 / 125.0;
+        r / 2f32.powf(r.log2().round())
+    });
+    Ok(Cfa { data: out, w, h, white, wb, cam_to_srgb, exposure, vignette })
 }
 
 fn mat(v: &[f32]) -> [[f32; 3]; 3] {
