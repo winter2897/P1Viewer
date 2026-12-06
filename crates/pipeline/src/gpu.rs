@@ -38,6 +38,47 @@ pub struct View {
     pub quarter_turns: u8,
 }
 
+/// Screen <-> image mapping, shared with `paint` so overlays line up exactly.
+/// `size` is the displayed image's pixel size: `pipeline::output_size(w, h, adj)`
+/// (= `(w, h)` while editing a crop with `adj.crop = None`). "uv" is normalised
+/// 0..=1 across that displayed image, before quarter turns.
+///
+/// Crop editing: `Adjustments::crop` is defined in the post-straighten/perspective
+/// frame, which is exactly what `paint` shows when `crop` is None. So with
+/// `crop: None`, crop coords == `screen_to_uv` / `uv_to_screen` coords (identity;
+/// these helpers only add the view transform and quarter turns). With a crop set,
+/// uv covers the crop: crop coord = x0 + u * (x1 - x0), likewise for y.
+impl View {
+    /// Screen-space rect the image occupies inside canvas `rect` (rotated size).
+    pub fn image_rect(&self, rect: egui::Rect, size: (u32, u32)) -> egui::Rect {
+        let mut s = egui::vec2(size.0 as f32, size.1 as f32) * self.scale;
+        if self.quarter_turns % 2 == 1 {
+            s = egui::vec2(s.y, s.x);
+        }
+        egui::Rect::from_center_size(rect.center() + self.offset, s)
+    }
+
+    /// Screen point -> image uv (may fall outside 0..=1).
+    pub fn screen_to_uv(&self, rect: egui::Rect, size: (u32, u32), p: egui::Pos2) -> egui::Pos2 {
+        let r = self.image_rect(rect, size);
+        let (mut u, mut v) = ((p.x - r.min.x) / r.width(), (p.y - r.min.y) / r.height());
+        for _ in 0..self.quarter_turns % 4 {
+            (u, v) = (v, 1.0 - u); // undo one clockwise turn
+        }
+        egui::pos2(u, v)
+    }
+
+    /// Image uv -> screen point.
+    pub fn uv_to_screen(&self, rect: egui::Rect, size: (u32, u32), uv: egui::Pos2) -> egui::Pos2 {
+        let r = self.image_rect(rect, size);
+        let (mut u, mut v) = (uv.x, uv.y);
+        for _ in 0..self.quarter_turns % 4 {
+            (u, v) = (1.0 - v, u); // one clockwise turn
+        }
+        r.min + egui::vec2(u * r.width(), v * r.height())
+    }
+}
+
 /// Handle to one uploaded image on the GPU. Cheap to clone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageId(pub u64);
@@ -418,20 +459,12 @@ impl Gpu {
             (img.w, img.h)
         };
         let p = Params::new(&d.adj, iw, ih);
-        let t = d.view.quarter_turns % 4;
-        let mut size = egui::vec2(iw as f32, ih as f32) * d.view.scale;
-        if t % 2 == 1 {
-            size = egui::vec2(size.y, size.x);
-        }
-        let c = d.rect.center() + d.view.offset;
+        let size = crate::output_size(iw, ih, &d.adj);
+        let r = d.view.image_rect(d.rect, size);
         let mut quad = [0f32; 16];
-        for (k, (sx, sy)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
-            let pt = c + egui::vec2((sx - 0.5) * size.x, (sy - 0.5) * size.y);
-            let (mut u, mut v) = (sx, sy);
-            for _ in 0..t {
-                (u, v) = (v, 1.0 - u); // screen corner -> image uv, one clockwise turn
-            }
-            quad[k * 4..k * 4 + 4].copy_from_slice(&[pt.x / screen.x * 2.0 - 1.0, 1.0 - pt.y / screen.y * 2.0, u, v]);
+        for (k, pt) in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].into_iter().enumerate() {
+            let uv = d.view.screen_to_uv(d.rect, size, pt);
+            quad[k * 4..k * 4 + 4].copy_from_slice(&[pt.x / screen.x * 2.0 - 1.0, 1.0 - pt.y / screen.y * 2.0, uv.x, uv.y]);
         }
 
         let curve = color::curve_table(&d.adj.curves);
@@ -570,6 +603,8 @@ mod tests {
             Adjustments { angle: 4.0, perspective_v: 8.0, ..d() },
             Adjustments { lut: Some(lut_path.clone()), lut_strength: 60.0, ..d() },
             Adjustments { curves: crate::Curves { master: vec![[0.0, 0.05], [0.4, 0.5], [1.0, 1.0]], ..Default::default() }, ..d() },
+            Adjustments { crop: Some([0.25, 0.1, 0.75, 0.9]), ..d() },
+            Adjustments { crop: Some([0.6, 0.7, 0.05, 0.2]), angle: -7.0, exposure: 0.3, ..d() },
             Adjustments {
                 exposure: 0.7, shadows: 150.0, highlights: 60.0, temperature: 30.0, tint: -20.0, hue: 25.0,
                 saturation: 140.0, brightness: 120.0, contrast: 130.0, angle: 4.0, perspective_v: 8.0,
@@ -581,13 +616,15 @@ mod tests {
         let mut g = Gpu::new(&device, wgpu::TextureFormat::Rgba8Unorm);
         g.upload(&device, &queue, ImageId(1), &img);
         for adj in &adjs {
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
+            let (ow, oh) = crate::output_size(w, h, adj);
+            let row = (ow * 4).div_ceil(256) * 256; // copy alignment
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ow as f32, oh as f32));
             let d = Draw { id: ImageId(1), rect, view: View { scale: 1.0, offset: egui::Vec2::ZERO, quarter_turns: 0 }, adj: adj.clone() };
             g.next = 0;
             let slot = g.prepare(&device, &queue, rect.size(), &d).unwrap();
             let target = device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -607,14 +644,14 @@ mod tests {
                     })],
                     ..Default::default()
                 });
-                let info = egui::PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1.0, screen_size_px: [w, h] };
+                let info = egui::PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1.0, screen_size_px: [ow, oh] };
                 g.draw(&mut pass, slot, &d, &info);
             }
-            let rb = buffer(&device, (w * h * 4) as u64, wgpu::BufferUsages::MAP_READ);
+            let rb = buffer(&device, (row * oh) as u64, wgpu::BufferUsages::MAP_READ);
             enc.copy_texture_to_buffer(
                 target.as_image_copy(),
-                wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None } },
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None } },
+                wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
             );
             queue.submit([enc.finish()]);
             rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
@@ -622,18 +659,39 @@ mod tests {
             let gpu = rb.slice(..).get_mapped_range().unwrap().to_vec();
 
             let cpu = crate::apply_cpu(&img, adj);
+            assert_eq!((cpu.width, cpu.height), (ow, oh));
             let iiq::Pixels::U8(cpu) = cpu.pixels else { panic!() };
             let mut worst = 0;
-            for i in 0..(w * h) as usize {
-                for c in 0..3 {
-                    let dd = (gpu[i * 4 + c] as i32 - cpu[i * 3 + c] as i32).abs();
-                    worst = worst.max(dd);
+            for y in 0..oh as usize {
+                for x in 0..ow as usize {
+                    for c in 0..3 {
+                        let dd = (gpu[y * row as usize + x * 4 + c] as i32 - cpu[(y * ow as usize + x) * 3 + c] as i32).abs();
+                        worst = worst.max(dd);
+                    }
                 }
             }
             // 10-bit texture quantisation, amplified by saturation near the steep
             // sRGB toe, + hardware bilinear weights. Formula drift shows as >> 4.
             eprintln!("worst {worst} LSB for {adj:?}");
             assert!(worst <= 4, "GPU vs CPU differ by {worst} LSB for {adj:?}");
+        }
+    }
+
+    #[test]
+    fn view_mapping_roundtrip() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0));
+        for t in 0..4 {
+            let v = View { scale: 0.37, offset: egui::vec2(13.0, -7.0), quarter_turns: t };
+            let size = (1920, 1440);
+            for uv in [egui::pos2(0.0, 0.0), egui::pos2(1.0, 0.0), egui::pos2(0.3, 0.8)] {
+                let back = v.screen_to_uv(rect, size, v.uv_to_screen(rect, size, uv));
+                assert!((back - uv).length() < 1e-4, "turns {t}: {uv:?} -> {back:?}");
+            }
+            // One clockwise turn puts the image's top-left at the screen top-right.
+            let tl = v.uv_to_screen(rect, size, egui::pos2(0.0, 0.0));
+            let r = v.image_rect(rect, size);
+            let want = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()][t as usize];
+            assert!((tl - want).length() < 1e-3, "turns {t}");
         }
     }
 
