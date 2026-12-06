@@ -102,6 +102,14 @@ impl Params {
         }
     }
 
+    /// Inverse of `map_uv`: source uv -> output uv (None behind the camera plane).
+    pub fn unmap_uv(&self, u: f32, v: f32) -> Option<(f32, f32)> {
+        let m = inv(&self.geom.map(|r| r.map(|x| x as f64)));
+        let (u, v) = (u as f64, v as f64);
+        let z = m[2][0] * u + m[2][1] * v + m[2][2];
+        (z.abs() > 1e-12).then(|| (((m[0][0] * u + m[0][1] * v + m[0][2]) / z) as f32, ((m[1][0] * u + m[1][1] * v + m[1][2]) / z) as f32))
+    }
+
     pub fn map_uv(&self, u: f32, v: f32) -> (f32, f32) {
         let g = &self.geom;
         let z = g[2][0] * u + g[2][1] * v + g[2][2];

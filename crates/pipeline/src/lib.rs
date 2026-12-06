@@ -107,6 +107,25 @@ pub fn output_size(w: u32, h: u32, adj: &Adjustments) -> (u32, u32) {
 }
 
 
+/// Normalised position in the *output* (what `gpu::paint` shows / `export`
+/// writes: after straighten/perspective, their auto-crop and `crop`) of a point
+/// given normalised 0..=1 in the *source* image (`w`x`h`, before any geometry).
+/// None if it falls outside the output. Same matrix as the shader (inverted).
+/// For screen positions combine with `gpu::View::uv_to_screen`.
+pub fn source_to_output(uv: [f32; 2], w: u32, h: u32, adj: &Adjustments) -> Option<[f32; 2]> {
+    const EPS: f32 = 1e-5;
+    let (u, v) = color::Params::new(adj, w, h).unmap_uv(uv[0], uv[1])?;
+    ((-EPS..=1.0 + EPS).contains(&u) && (-EPS..=1.0 + EPS).contains(&v)).then(|| [u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
+}
+
+/// Inverse of `source_to_output`: output-normalised -> source-normalised
+/// (exactly the mapping the shader samples with; may fall outside 0..=1 only for
+/// out-of-range input).
+pub fn output_to_source(uv: [f32; 2], w: u32, h: u32, adj: &Adjustments) -> [f32; 2] {
+    let (u, v) = color::Params::new(adj, w, h).map_uv(uv[0], uv[1]);
+    [u, v]
+}
+
 /// CPU path for export (same math as the GPU shader, rayon over rows).
 /// Output is `output_size(w, h, adj)` with the input's sample type. An
 /// unreadable LUT is skipped (`export` reports it as an error instead).
@@ -351,6 +370,27 @@ mod tests {
         assert!(max_diff(&apply_cpu(&img16, &Adjustments::default()), &img16) <= 1);
         let img8 = iiq::Image { width: 256, height: 1, pixels: iiq::Pixels::U8((0..=255u8).flat_map(|v| [v, 255 - v, v / 2]).collect()) };
         assert!(max_diff(&apply_cpu(&img8, &Adjustments::default()), &img8) <= 1);
+    }
+
+    #[test]
+    fn source_output_roundtrip() {
+        let adj = Adjustments { crop: Some([0.15, 0.2, 0.8, 0.9]), angle: 6.0, perspective_h: -12.0, perspective_v: 9.0, ..Default::default() };
+        let (w, h) = (11664, 8750);
+        for i in 0..=10 {
+            for j in 0..=10 {
+                let o = [i as f32 / 10.0, j as f32 / 10.0];
+                let s = output_to_source(o, w, h, &adj);
+                assert!((0.0..=1.0).contains(&s[0]) && (0.0..=1.0).contains(&s[1]), "{o:?} -> {s:?}");
+                let back = source_to_output(s, w, h, &adj).unwrap_or_else(|| panic!("{o:?} -> {s:?} lost"));
+                assert!((back[0] - o[0]).abs() < 1e-4 && (back[1] - o[1]).abs() < 1e-4, "{o:?} -> {s:?} -> {back:?}");
+            }
+        }
+        // Source corners are cut away by straighten's auto-crop / the crop.
+        assert_eq!(source_to_output([0.0, 0.0], w, h, &adj), None);
+        // No geometry: identity.
+        let id = Adjustments::default();
+        assert_eq!(source_to_output([0.3, 0.7], w, h, &id), Some([0.3, 0.7]));
+        assert_eq!(output_to_source([0.3, 0.7], w, h, &id), [0.3, 0.7]);
     }
 
     #[test]
