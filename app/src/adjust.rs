@@ -26,7 +26,7 @@ pub enum Action {
     Toast(String),
 }
 
-pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments) -> Option<Action> {
+pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments, hist: Option<&[[u32; 256]; 3]>) -> Option<Action> {
     let mut act = None;
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
@@ -42,7 +42,18 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments) -> Option<Act
         act = Some(Action::Apply);
     }
 
-    // Presets: [None ⇅] +
+    if let Some(h) = hist {
+        ui.horizontal(|ui| {
+            ui.add_space(PAD);
+            ui.vertical(|ui| {
+                ui.set_width(WIDTH - 2.0 * PAD);
+                histogram(ui, h);
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    // Presets: [None ⇅] + (presets never carry the crop: it belongs to one image)
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().text(pos2(r.left() + PAD, r.center().y), egui::Align2::LEFT_CENTER, "Presets:", FontId::proportional(11.5), DIM);
     let field = Rect::from_min_max(pos2(r.left() + 68.0, r.top() + 5.0), pos2(r.right() - 36.0, r.bottom() - 5.0));
@@ -51,13 +62,13 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments) -> Option<Act
     egui::Popup::menu(&resp).show(|ui| {
         if ui.button("None").clicked() {
             st.preset.clear();
-            *adj = Adjustments::default();
+            *adj = Adjustments { crop: adj.crop, ..Default::default() };
         }
         for name in pipeline::list_presets() {
             if ui.button(&name).clicked() {
                 match pipeline::load_preset(&name) {
                     Ok(a) => {
-                        *adj = a;
+                        *adj = Adjustments { crop: adj.crop, ..a };
                         st.preset = name;
                     }
                     Err(e) => act = Some(Action::Toast(format!("Preset: {e}"))),
@@ -71,7 +82,7 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments) -> Option<Act
         ui.text_edit_singleline(&mut st.new_preset);
         if ui.button("Save").clicked() && !st.new_preset.trim().is_empty() {
             let name = st.new_preset.trim().to_string();
-            act = Some(Action::Toast(match pipeline::save_preset(&name, adj) {
+            act = Some(Action::Toast(match pipeline::save_preset(&name, &Adjustments { crop: None, ..adj.clone() }) {
                 Ok(()) => {
                     st.preset = name.clone();
                     format!("Saved preset “{name}”")
@@ -354,5 +365,46 @@ mod tests {
         assert!((super::eval(&s, 0.25) - 0.15).abs() < 1e-5);
         let ys: Vec<f32> = (0..=100).map(|k| super::eval(&s, k as f32 / 100.0)).collect();
         assert!(ys.windows(2).all(|w| w[1] >= w[0]), "monotone");
+    }
+}
+
+/// Overlaid RGB histogram (additive, so overlaps go grey/white) with clipping
+/// markers at 0 and 255 when more than 0.1% of a channel's pixels sit there.
+pub fn histogram(ui: &mut Ui, h: &[[u32; 256]; 3]) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+    let p = ui.painter_at(r);
+    p.rect_filled(r, 6.0, Color32::from_black_alpha(90));
+    let plot = r.shrink2(vec2(4.0, 4.0));
+    // scale to the tallest interior bin so clipped ends don't flatten the curve
+    let max = h.iter().flat_map(|c| c[1..255].iter()).copied().max().unwrap_or(0).max(1) as f32;
+    let cols = [Color32::from_rgba_premultiplied(200, 40, 40, 0), Color32::from_rgba_premultiplied(40, 170, 40, 0), Color32::from_rgba_premultiplied(50, 80, 220, 0)];
+    for (c, col) in h.iter().zip(cols) {
+        let mut mesh = egui::Mesh::default();
+        for (i, &v) in c.iter().enumerate() {
+            let x = plot.left() + plot.width() * i as f32 / 255.0;
+            let y = plot.bottom() - plot.height() * (v as f32 / max).min(1.0);
+            mesh.colored_vertex(pos2(x, plot.bottom()), col);
+            mesh.colored_vertex(pos2(x, y), col);
+            if i > 0 {
+                let k = 2 * i as u32;
+                mesh.add_triangle(k - 2, k - 1, k);
+                mesh.add_triangle(k - 1, k, k + 1);
+            }
+        }
+        p.add(mesh);
+    }
+    let total = h[0].iter().map(|&v| v as u64).sum::<u64>().max(1) as f32;
+    for (bin, x, dir) in [(0, plot.left(), 1.0), (255, plot.right(), -1.0)] {
+        let mut col = [0u8; 3];
+        for ch in 0..3 {
+            if h[ch][bin] as f32 / total > 0.001 {
+                col[ch] = 255;
+            }
+        }
+        if col != [0; 3] {
+            let c = Color32::from_rgb(col[0].max(60), col[1].max(60), col[2].max(60));
+            let c = if col == [255; 3] { Color32::WHITE } else { c };
+            p.add(egui::Shape::convex_polygon(vec![pos2(x, plot.top()), pos2(x + dir * 9.0, plot.top()), pos2(x, plot.top() + 9.0)], c, Stroke::NONE));
+        }
     }
 }

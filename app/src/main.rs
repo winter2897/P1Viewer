@@ -3,6 +3,7 @@
 mod adjust;
 mod app;
 mod canvas;
+mod crop;
 mod loader;
 #[cfg(target_os = "macos")]
 mod macos;

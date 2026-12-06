@@ -3,6 +3,7 @@
 
 use crate::adjust::{self, AdjustUi};
 use crate::canvas;
+use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader};
 use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -29,6 +30,8 @@ pub fn semibold(size: f32) -> FontId {
 pub fn glass(radius: u8) -> egui::Frame {
     egui::Frame::new().fill(GLASS).stroke(Stroke::new(1.0, Color32::from_white_alpha(20))).corner_radius(radius)
 }
+
+type Hist = [[u32; 256]; 3];
 
 struct Cached {
     id: ImageId,
@@ -81,6 +84,10 @@ pub struct App {
     export: Option<ExportDlg>,
     confirm_trash: Option<PathBuf>,
     toast: Option<(String, f64)>,
+    crop: Option<Crop>,
+    /// What the canvas painted this frame (image, adjustments), for the histogram.
+    painted: Option<(ImageId, Adjustments)>,
+    hist: Option<((ImageId, Adjustments), Hist)>,
 }
 
 impl App {
@@ -116,6 +123,9 @@ impl App {
             export: None,
             confirm_trash: None,
             toast: None,
+            crop: None,
+            painted: None,
+            hist: None,
         };
         if let Some(p) = arg {
             app.open(p);
@@ -150,6 +160,7 @@ impl App {
             self.toast("Unapplied adjustments discarded");
         }
         self.idx = i;
+        self.crop = None;
         self.zoom = None;
         self.offset = Vec2::ZERO;
         self.turns = 0;
@@ -364,6 +375,14 @@ impl App {
         if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() {
             return;
         }
+        if self.crop.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.crop_done();
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.crop = None;
+            }
+            return;
+        }
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let (mut next, mut prev, mut up, mut down) = (0, 0, 0, 0);
@@ -459,6 +478,56 @@ impl App {
         }
     }
 
+    /// Adjustments for the current image as painted (default until its sidecar is known, or when comparing).
+    fn shown_adj(&self) -> Adjustments {
+        let live = self.adj_for.is_some() && self.adj_for.as_ref() == self.current();
+        let mut a = if live && !self.adjust_ui.compare { self.adj.clone() } else { Adjustments::default() };
+        if self.crop.is_some() {
+            a.crop = None;
+        }
+        a
+    }
+
+    /// Displayed size in full-res pixels: crop applied, quarter turns applied.
+    fn shown_size(&self, full: Vec2, adj: &Adjustments) -> Vec2 {
+        let (w, h) = pipeline::output_size(full.x as u32, full.y as u32, adj);
+        if self.turns % 2 == 1 {
+            vec2(h as f32, w as f32)
+        } else {
+            vec2(w as f32, h as f32)
+        }
+    }
+
+    /// Where the whole image sits in crop mode (fit, leaving room for the bars).
+    fn crop_area(rect: Rect) -> Rect {
+        Rect::from_min_max(rect.min + vec2(40.0, 96.0), rect.max - vec2(40.0, STATUS_H + 84.0))
+    }
+
+    fn enter_crop(&mut self) {
+        let Some(full) = self.full_size() else { return };
+        if self.adj_for.is_none() || self.adj_for.as_ref() != self.current() {
+            return;
+        }
+        let shown = self.shown_size(full, &Adjustments::default());
+        self.adjust_ui.compare = false;
+        self.crop = Some(Crop::new(self.adj.crop, shown.y > shown.x));
+    }
+
+    /// Commit the working rect to `adj.crop` and save it with the *saved* adjustments
+    /// (unapplied slider edits stay unapplied).
+    fn crop_done(&mut self) {
+        let Some(c) = self.crop.take() else { return };
+        let r = crop::committed(c.rect);
+        self.adj.crop = r;
+        self.zoom = None;
+        self.offset = Vec2::ZERO;
+        if let (Some(p), Some(saved)) = (self.current().cloned(), self.saved_adj().cloned()) {
+            if saved.crop != r {
+                self.loader.push(Job::SaveSidecar(p, Adjustments { crop: r, ..saved }), true);
+            }
+        }
+    }
+
     fn viewer(&mut self, ui: &mut Ui, rect: Rect) {
         let resp = ui.interact(rect, Id::unique("canvas"), Sense::click_and_drag());
         let Some(path) = self.current().cloned() else {
@@ -471,47 +540,56 @@ impl App {
             }
             return;
         };
-        let turned = if self.turns % 2 == 1 { vec2(full.y, full.x) } else { full };
-        self.last_fit = (rect.width() / turned.x).min(rect.height() / turned.y);
+        let adj = self.shown_adj();
+        let shown = self.shown_size(full, &adj);
+        self.last_fit = (rect.width() / shown.x).min(rect.height() / shown.y);
 
-        // input
-        if resp.hovered() {
-            let (zd, scroll, pos) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
-            let f = zd * (scroll.y * 0.004).exp();
-            if (f - 1.0).abs() > 1e-4 {
-                self.zoom_to(self.scale() * f, pos, rect);
+        let (s, offset) = if self.crop.is_some() {
+            let area = Self::crop_area(rect);
+            ((area.width() / shown.x).min(area.height() / shown.y), area.center() - rect.center())
+        } else {
+            // input
+            if resp.hovered() {
+                let (zd, scroll, pos) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+                let f = zd * (scroll.y * 0.004).exp();
+                if (f - 1.0).abs() > 1e-4 {
+                    self.zoom_to(self.scale() * f, pos, rect);
+                }
             }
-        }
-        if resp.dragged() {
-            if self.zoom.is_none() {
-                self.zoom = Some(self.last_fit);
+            if resp.dragged() {
+                if self.zoom.is_none() {
+                    self.zoom = Some(self.last_fit);
+                }
+                self.offset += resp.drag_delta();
             }
-            self.offset += resp.drag_delta();
-        }
-        if resp.double_clicked() {
-            self.toggle_fit(ui.ctx(), resp.interact_pointer_pos(), rect);
-        }
-        let s = self.scale();
-        let half = ((turned * s - rect.size()) / 2.0).max(Vec2::ZERO);
-        self.offset = self.offset.clamp(-half, half);
-        if resp.dragged() || resp.hovered() && self.zoom.is_some() {
-            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
-        }
+            if resp.double_clicked() {
+                self.toggle_fit(ui.ctx(), resp.interact_pointer_pos(), rect);
+            }
+            let half = ((shown * self.scale() - rect.size()) / 2.0).max(Vec2::ZERO);
+            self.offset = self.offset.clamp(-half, half);
+            if resp.dragged() || resp.hovered() && self.zoom.is_some() {
+                ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            (self.scale(), self.offset)
+        };
 
         // draw
-        let view = |size: Vec2| View { scale: s * full.x / size.x, offset: self.offset, quarter_turns: self.turns };
-        let adj = if self.adjust_ui.compare { Adjustments::default() } else { self.adj.clone() };
+        let turns = self.turns;
+        let view = |size: Vec2| View { scale: s * full.x / size.x, offset, quarter_turns: turns };
         let ppp = ui.ctx().pixels_per_point();
         let mut hint = None;
+        self.painted = None;
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
             c.used = self.tick;
             let (cid, csize) = (c.id, c.size);
-            let magnified = self.zoom.is_some() && s > self.last_fit * 1.01 && s * full.x / csize.x * ppp > 1.01 && full.x > csize.x + 1.0;
-            match (&self.raw, magnified) {
-                (Some((p, Raw::Ready(id, size))), true) if *p == path => canvas::paint(ui, rect, *id, view(*size), &adj),
-                _ => canvas::paint(ui, rect, cid, view(csize), &adj),
-            }
+            let magnified = self.crop.is_none() && self.zoom.is_some() && s > self.last_fit * 1.01 && s * full.x / csize.x * ppp > 1.01 && full.x > csize.x + 1.0;
+            let (id, size) = match &self.raw {
+                Some((p, Raw::Ready(id, size))) if magnified && *p == path => (*id, *size),
+                _ => (cid, csize),
+            };
+            canvas::paint(ui, rect, id, view(size), &adj);
+            self.painted = Some((id, adj));
             if magnified {
                 match &self.raw {
                     None => {
@@ -524,11 +602,90 @@ impl App {
                 }
             }
         } else if let Some(t) = self.thumb(&path) {
-            canvas::paint_placeholder(ui, rect, t.id(), full, View { scale: s, offset: self.offset, quarter_turns: self.turns });
+            canvas::paint_placeholder(ui, rect, t.id(), full, view(full));
+        }
+        if self.crop.is_some() {
+            self.crop_overlay(ui, rect, &resp, full, view(full));
         }
         if let Some(h) = hint {
             let pos = pos2(rect.center().x, rect.bottom() - STATUS_H - 86.0);
             pill_text(ui, pos, &h);
+        }
+    }
+
+    fn crop_overlay(&mut self, ui: &mut Ui, rect: Rect, resp: &egui::Response, full: Vec2, view: View) {
+        let turned = self.shown_size(full, &Adjustments::default());
+        let Some(c) = &mut self.crop else { return };
+        let px = (full.x as u32, full.y as u32);
+        let to = |x: f32, y: f32| view.uv_to_screen(rect, px, pos2(x, y));
+        let img = Rect::from_two_pos(to(0.0, 0.0), to(1.0, 1.0));
+        let cur = Rect::from_two_pos(to(c.rect[0], c.rect[1]), to(c.rect[2], c.rect[3]));
+        let ratio = c.ratio(turned);
+        let mut new = None;
+        if resp.drag_started() {
+            c.drag = ui.input(|i| i.pointer.press_origin()).and_then(|p| crop::grab_at(cur, p)).map(|g| (g, cur));
+        }
+        if let (Some((g, start)), Some(o), Some(p)) = (c.drag, ui.input(|i| i.pointer.press_origin()), resp.interact_pointer_pos()) {
+            new = Some(crop::drag_rect(start, g, p - o, ratio, img));
+            ui.ctx().set_cursor_icon(crop::cursor(g));
+        } else if let Some(g) = resp.hover_pos().and_then(|p| crop::grab_at(cur, p)) {
+            ui.ctx().set_cursor_icon(crop::cursor(g));
+        }
+        if resp.drag_stopped() {
+            c.drag = None;
+        }
+        if let Some(r) = new {
+            c.rect = to_norm(rect, px, view, r);
+        }
+        let cur = Rect::from_two_pos(to(c.rect[0], c.rect[1]), to(c.rect[2], c.rect[3]));
+        crop::draw(&ui.painter_at(rect), img, cur, c.drag.is_some());
+    }
+
+    /// Aspect presets + Reset / Cancel / Done, in place of the bottom bar.
+    fn crop_bar(&mut self, ui: &mut Ui, img: Rect, full: Rect) {
+        let ctx = ui.ctx().clone();
+        let (Some(size), Some(_)) = (self.full_size(), self.crop.as_ref()) else { return };
+        let turned = self.shown_size(size, &Adjustments::default());
+        let area = Self::crop_area(img);
+        let fit = (area.width() / turned.x).min(area.height() / turned.y);
+        let bounds = Rect::from_center_size(area.center(), turned * fit);
+        let (mut done, mut cancel, mut refit) = (false, false, false);
+        let Some(c) = self.crop.as_mut() else { return };
+        egui::Area::new(Id::unique("cropbar")).fixed_pos(pos2(full.center().x, img.bottom() - STATUS_H - 34.0)).pivot(Align2::CENTER_CENTER).order(egui::Order::Foreground).show(&ctx, |ui| {
+            bar_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (i, (label, _)) in crop::ASPECTS.iter().enumerate() {
+                        if ui.add(egui::Button::selectable(c.aspect == i, *label).corner_radius(6)).clicked() {
+                            c.aspect = i;
+                            refit = i != 0;
+                        }
+                    }
+                    let swap = if c.portrait { ph::RECTANGLE } else { ph::DEVICE_MOBILE };
+                    if tool(ui, swap, false, if c.portrait { "Landscape" } else { "Portrait" }).clicked() {
+                        c.portrait = !c.portrait;
+                        refit = c.aspect != 0;
+                    }
+                    ui.separator();
+                    if ui.add(egui::Button::new("Reset").corner_radius(6)).clicked() {
+                        c.rect = crop::FULL;
+                        c.aspect = 0;
+                    }
+                    cancel = ui.add(egui::Button::new("Cancel").corner_radius(6)).clicked();
+                    done = ui.add(egui::Button::new(egui::RichText::new("Done").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked();
+                });
+            });
+        });
+        if refit {
+            // largest rect of the new ratio, centred, converted back to image-normalised coords
+            let r = crop::inscribed(bounds, c.ratio(turned));
+            let view = View { scale: fit, offset: area.center() - img.center(), quarter_turns: self.turns };
+            c.rect = to_norm(img, (size.x as u32, size.y as u32), view, r);
+        }
+        if cancel {
+            self.crop = None;
+        } else if done {
+            self.crop_done();
         }
     }
 
@@ -644,8 +801,13 @@ impl App {
                     if tool(ui, ph::HAND, pan, "Hand: drag to pan (Space: fit / 100%)").clicked() {
                         self.toggle_fit(&ctx, None, full);
                     }
-                    if tool(ui, ph::CROP, false, "Crop").clicked() {
-                        self.toast("Crop is not available yet (needs pipeline support)");
+                    let cropped = self.crop.is_some() || self.adj.crop.is_some() && self.adj_for.as_ref() == self.current();
+                    if tool(ui, ph::CROP, cropped, "Crop (Enter: done, Esc: cancel)").clicked() {
+                        if self.crop.is_some() {
+                            self.crop_done();
+                        } else {
+                            self.enter_crop();
+                        }
                     }
                     if tool(ui, ph::RESIZE, self.export.is_some(), "Resize / Export (⌘E)").clicked() && self.current().is_some() {
                         self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
@@ -714,6 +876,7 @@ impl App {
         let mut items = vec![(ph::MAGNIFYING_GLASS, format!("{:.0}%", self.scale() * ui.ctx().pixels_per_point() * 100.0)), (ph::IMAGES, format!("{}/{}", self.idx + 1, self.files.len()))];
         if let Some(c) = self.cache.get(p) {
             let (w, h) = if c.meta.width > 0 { (c.meta.width, c.meta.height) } else { (c.size.x as u32, c.size.y as u32) };
+            let (w, h) = pipeline::output_size(w, h, &self.shown_adj());
             items.push((ph::FRAME_CORNERS, format!("{w}px × {h}px")));
             items.push((ph::HARD_DRIVE, fmt_bytes(c.meta.file_size)));
             if let Some(d) = c.meta.datetime.as_deref().and_then(fmt_date) {
@@ -818,6 +981,10 @@ impl App {
                 ui.set_width(250.0);
                 ui.label(egui::RichText::new("Info").font(semibold(13.0)));
                 ui.add_space(4.0);
+                if let Some((_, h)) = &self.hist {
+                    adjust::histogram(ui, h);
+                    ui.add_space(6.0);
+                }
                 let opt = |v: Option<String>| v.unwrap_or_else(|| "—".into());
                 let rows = [
                     ("File", name(p)),
@@ -856,7 +1023,7 @@ impl App {
             glass(14).show(ui, |ui| {
                 ui.set_width(adjust::WIDTH);
                 ui.set_max_height(h);
-                act = adjust::show(ui, &mut self.adjust_ui, &mut self.adj);
+                act = adjust::show(ui, &mut self.adjust_ui, &mut self.adj, self.hist.as_ref().map(|h| &h.1));
             });
         });
         match act {
@@ -998,16 +1165,30 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SLIDE_SECS - (now - self.slideshow.unwrap_or(now)).min(SLIDE_SECS)));
         }
 
+        // Histogram of last frame's paint (the pipeline records the adjustments when the
+        // paint callback runs), recomputed only when image or adjustments change.
+        let want_hist = (self.show_adjust || self.show_info) && !self.grid;
+        if want_hist && self.painted.is_some() && self.hist.as_ref().map(|h| &h.0) != self.painted.as_ref() {
+            let key = self.painted.clone().unwrap();
+            self.hist = canvas::histogram(key.0).map(|h| (key, h));
+        }
         if self.grid {
             self.grid_view(ui, full);
         } else {
             self.viewer(ui, img);
+            if want_hist && self.painted.is_some() && self.hist.as_ref().map(|h| &h.0) != self.painted.as_ref() {
+                ctx.request_repaint(); // one more frame to pick up this paint's histogram
+            }
             if !self.files.is_empty() {
                 if film {
                     self.filmstrip(ui, Rect::from_min_max(pos2(full.left(), img.bottom()), full.max));
                 }
                 self.status_bar(ui, img);
-                self.bottom_bar(ui, img, full);
+                if self.crop.is_some() {
+                    self.crop_bar(ui, img, full);
+                } else {
+                    self.bottom_bar(ui, img, full);
+                }
                 self.toolbar(ui, full);
                 if self.show_info {
                     self.info_panel(ui, full);
@@ -1057,6 +1238,13 @@ fn pill_text(ui: &mut Ui, center: Pos2, t: &str) {
     let r = Rect::from_center_size(center, g.size() + vec2(22.0, 10.0));
     ui.painter().rect_filled(r, r.height() / 2.0, GLASS);
     ui.painter().galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
+/// Screen rect -> image-normalised [x0, y0, x1, y1] (crop coords while `crop` is None).
+fn to_norm(rect: Rect, size: (u32, u32), view: View, r: Rect) -> [f32; 4] {
+    let (a, b) = (view.screen_to_uv(rect, size, r.min), view.screen_to_uv(rect, size, r.max));
+    let n = |v: f32| v.clamp(0.0, 1.0);
+    [n(a.x.min(b.x)), n(a.y.min(b.y)), n(a.x.max(b.x)), n(a.y.max(b.y))]
 }
 
 fn name(p: &Path) -> String {
