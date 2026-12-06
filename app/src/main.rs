@@ -1,27 +1,85 @@
-//! P1Viewer app shell. Owner: UI session. STUB: empty window.
+//! P1Viewer: native macOS viewer for Phase One IIQ files.
+
+mod adjust;
+mod app;
+mod canvas;
+mod loader;
+#[cfg(target_os = "macos")]
+mod macos;
+
+use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("P1Viewer"),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1400.0, 920.0])
+            .with_min_inner_size([760.0, 480.0])
+            .with_title("P1Viewer")
+            .with_app_id("P1Viewer")
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_drag_and_drop(true),
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|_| macos::register())),
         ..Default::default()
     };
     eframe::run_native(
         "P1Viewer",
         opts,
-        Box::new(|cc| {
-            if let Some(rs) = cc.wgpu_render_state.as_ref() {
-                pipeline::gpu::init(rs);
-            }
-            Ok(Box::new(App))
+        Box::new(move |cc| {
+            canvas::init(cc);
+            #[cfg(target_os = "macos")]
+            macos::set_ctx(&cc.egui_ctx);
+            setup_style(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(cc, arg)))
         }),
     )
 }
 
-struct App;
-
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.label("P1Viewer");
+fn setup_style(ctx: &egui::Context) {
+    use egui::epaint::text::{FontTweak, VariationCoords};
+    use egui::{FontData, FontFamily};
+    let mut fonts = egui::FontDefinitions::default();
+    let mut semibold = fonts.families[&FontFamily::Proportional].clone();
+    // System font (San Francisco, variable): regular + a semibold instance of the same bytes.
+    if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
+        let b: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+        let inst = |w: f32| Arc::new(FontData::from_static(b).tweak(FontTweak { coords: VariationCoords::new([(b"wght", w)]), ..Default::default() }));
+        fonts.font_data.insert("sf".into(), inst(400.0));
+        fonts.font_data.insert("sf-semibold".into(), inst(600.0));
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "sf".into());
+        semibold.insert(0, "sf-semibold".into());
     }
+    fonts.families.insert(FontFamily::Name("semibold".into()), semibold);
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    fonts.families.get_mut(&FontFamily::Name("semibold".into())).unwrap().insert(1, "phosphor".into());
+    ctx.set_fonts(fonts);
+
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.all_styles_mut(|s| {
+        use egui::{Color32, FontFamily::Proportional, FontId, TextStyle};
+        s.text_styles = [
+            (TextStyle::Small, FontId::new(10.5, Proportional)),
+            (TextStyle::Body, FontId::new(13.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Heading, FontId::new(15.0, FontFamily::Name("semibold".into()))),
+            (TextStyle::Monospace, FontId::new(12.0, egui::FontFamily::Monospace)),
+        ]
+        .into();
+        let v = &mut s.visuals;
+        *v = egui::Visuals::dark();
+        v.override_text_color = Some(Color32::from_gray(235));
+        v.window_fill = app::GLASS;
+        v.panel_fill = Color32::BLACK;
+        v.window_stroke = egui::Stroke::new(1.0, Color32::from_white_alpha(20));
+        v.window_corner_radius = 12.into();
+        v.menu_corner_radius = 10.into();
+        v.selection.bg_fill = app::BLUE;
+        v.hyperlink_color = app::BLUE;
+        s.spacing.button_padding = egui::vec2(10.0, 4.0);
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    });
 }
