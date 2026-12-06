@@ -1,0 +1,217 @@
+<div align="center">
+
+<img src="docs/logo.png" width="128" height="128" alt="P1Viewer logo">
+
+# P1Viewer
+
+**A fast, native macOS viewer for Phase One IIQ RAW images.**
+
+Browse hundreds of 100-megapixel aerial frames instantly, inspect every pixel of the RAW,<br>
+adjust non-destructively on the GPU, and pin notes on anything that looks wrong.
+
+[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)](#install)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-native-0A84FF)](#performance)
+[![Rust](https://img.shields.io/badge/Rust-1.95%2B-B7410E?logo=rust&logoColor=white)](#build-from-source)
+[![Metal](https://img.shields.io/badge/GPU-Metal%20%2F%20wgpu-8E8E93)](#architecture)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+
+<br>
+
+<img src="docs/screenshots/hero.jpg" alt="P1Viewer main window" width="100%">
+
+</div>
+
+---
+
+## Why P1Viewer
+
+Phase One iXM cameras produce ~100 MB IIQ files that macOS cannot open: Finder, Preview and Quick Look don't decode them. Desktop RAW editors can, but they're heavy when all you need is to **look through a flight's worth of frames and flag problems**.
+
+P1Viewer is built for exactly that:
+
+- **Instant browsing.** Each IIQ embeds a camera-rendered preview; P1Viewer memory-maps it and shows it in about 1–2 ms. Arrow through 400 frames without waiting. Pause on a frame and a sharper half-resolution RAW replaces the preview a moment later.
+- **Full RAW quality, without the wait.** While you look at a frame, its 102-megapixel RAW is decoded in the background, so zooming to 100 % is instant. In *inspection mode* the next frame is pre-decoded too: step through a flight at 100 %, keeping the same zoom and position. The RAW is rendered to match the camera's own look, so nothing jumps.
+- **Inspection notes.** Pin a point or draw a region, pick a colour, write what you saw. Export every note in a folder to CSV/JSON, with pixel coordinates and the frame's GPS & attitude, ready to hand to the inspection team.
+- **Native and light.** One small Rust binary drawing with Metal. Idle CPU ≈ 0 %. No Electron, no web view, no subscriptions.
+
+## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### Viewing
+- Edge-to-edge image under a transparent title bar, dark glass controls
+- Fit, 100 % (1 screen pixel = 1 RAW pixel), smooth pinch / scroll zoom around the cursor, drag to pan
+- Mipmapped GPU textures: clean downscaling of 100 MP images, nearest-neighbour pixel peeping at ≥ 200 %
+- Filmstrip, grid view, slideshow, full screen, 90° rotation
+- Folder and file switchers in the title bar, drag-and-drop, *Open With* from Finder
+- Also opens JPEG, TIFF and PNG
+
+</td>
+<td width="50%" valign="top">
+
+### Adjustments (non-destructive)
+- Exposure, shadows, highlights
+- Colour temperature & tint
+- Hue, saturation, brightness, contrast
+- Straighten horizon, perspective correction (with automatic crop)
+- Crop with aspect presets and rule-of-thirds grid
+- RGB / per-channel colour curves
+- 3D LUTs (`.cube`) with strength
+- Presets, live RGB histogram with clipping indicators, before/after compare
+- Edits are saved in a sidecar; **your IIQ files are never modified**
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Notes for inspection
+- Pin (point) or Rect (region) notes, 8 colour presets plus a custom colour
+- Notes stay on the right pixels through crop, straighten and perspective
+- Notes list per image; click a note to zoom to it
+- Note-count badges on thumbnails
+- Export a whole folder to **CSV / JSON** with RAW pixel coordinates, GPS (lat/lon/alt) and yaw/pitch/roll
+
+</td>
+<td width="50%" valign="top">
+
+### Export
+- JPEG (quality), 16-bit TIFF, PNG
+- Optional long-edge resize (Lanczos3)
+- The same adjustment maths as the GPU view, so exports match what you see
+- Atomic writes (temp file + rename)
+
+### Metadata
+- Camera, firmware, serial, lens, ISO, shutter, aperture, focal length, capture time, GPS & attitude
+
+</td>
+</tr>
+</table>
+
+## Screenshots
+
+| | |
+|:---:|:---:|
+| <img src="docs/screenshots/adjustments.jpg" alt="Adjustments panel with histogram"> | <img src="docs/screenshots/notes.jpg" alt="Inspection notes"> |
+| **Adjustments**, histogram, curves and LUTs | **Notes**: mark anomalies in colour |
+| <img src="docs/screenshots/grid.jpg" alt="Grid view"> | <img src="docs/screenshots/crop.jpg" alt="Crop tool"> |
+| **Grid**: a whole flight at a glance | **Crop** with aspect presets |
+
+<p align="center">
+  <img src="docs/screenshots/detail.jpg" alt="100% RAW detail" width="100%"><br>
+  <sub>100 % view of the full-resolution RAW (11664 × 8750)</sub>
+</p>
+
+## Performance
+
+Measured on a MacBook Pro M4 Max (release build) over 414 real iXM-100 IIQ files (~100 MB each):
+
+| Operation | Time |
+|---|---|
+| Next / previous image (pre-fetched) | **1–2 ms** |
+| Next / previous image (cold) | 18–38 ms |
+| Sharp at fit (half-res RAW swaps in after a 250 ms pause) | ~0.35 s |
+| Zoom to 100 % after pausing ~1 s on an image | **instant** (full RAW is pre-decoded) |
+| Zoom to 100 % immediately, cold file | ~0.6 s (half-res shown meanwhile) |
+| Next / previous while zoomed in (inspection mode) | **instant** (next frame pre-decoded) |
+| Full RAW decode, 11664 × 8750 | 0.24 s avg |
+| Half-size RAW decode, 5832 × 4375 | 0.09 s avg |
+| Live adjustments on a 100 MP texture | 120 fps (8.3 ms/frame) |
+| Export 100 MP JPEG / 16-bit TIFF | 1.7 s / 1.2 s |
+| Idle CPU | ≈ 0 % |
+
+The RAW decoder is a from-scratch pure-Rust implementation (unpacking, sensor calibration, bad-pixel repair, RCD demosaic, colour matrix, vignetting correction for the RSM 80 mm, and a tone curve fitted so the RAW matches the camera's embedded preview), parallelised across all cores. It was cross-checked against an independent decoder to within ±1 on every sensor value.
+
+## Supported cameras
+
+| Camera | Status |
+|---|---|
+| Phase One **iXM-100** | ✅ Tested on 414 files, no failures |
+| Phase One **iXM-GS120** | 🟡 Expected to work (decoding is driven by the file's own header tags), not yet validated on real files |
+| Other Phase One IIQ (IIQ L / S / L16) | 🟡 Implemented, untested |
+
+Found a file that doesn't open? Please [open an issue](https://github.com/winter2897/P1Viewer/issues) with the camera model and firmware.
+
+## Install
+
+1. Download `P1Viewer.dmg` from [Releases](https://github.com/winter2897/P1Viewer/releases), or [build it yourself](#build-from-source).
+2. Open the DMG and drag **P1Viewer** into **Applications**.
+3. First launch: the app is ad-hoc signed, so **right-click → Open** once and confirm.
+4. Optional: to make P1Viewer the default for IIQ files, select any `.IIQ` in Finder → **Get Info** → **Open with: P1Viewer** → **Change All…**
+
+Requires macOS 13 or later on Apple Silicon.
+
+## Keyboard shortcuts
+
+| Action | Keys | | Action | Keys |
+|---|---|---|---|---|
+| Previous / next image | <kbd>←</kbd> <kbd>→</kbd> | | Adjustments panel | <kbd>E</kbd> |
+| First / last image | <kbd>Home</kbd> <kbd>End</kbd> | | Info panel | <kbd>I</kbd> |
+| Fit ↔ 100 % | <kbd>Space</kbd> | | Grid view | <kbd>G</kbd> |
+| Zoom in / out | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> | | Rotate 90° | <kbd>R</kbd> |
+| Fit to window | <kbd>⌘</kbd> <kbd>0</kbd> | | Note tool | <kbd>N</kbd> |
+| Full screen | <kbd>F</kbd> | | Delete selected note | <kbd>⌫</kbd> |
+| Open file / folder | <kbd>⌘</kbd> <kbd>O</kbd> / <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>O</kbd> | | Export | <kbd>⌘</kbd> <kbd>E</kbd> |
+| Move to Trash (asks first) | <kbd>⌘</kbd> <kbd>⌫</kbd> | | Close panel / cancel | <kbd>Esc</kbd> |
+
+## Your data
+
+P1Viewer never writes next to your images. Everything it stores lives in your user Library:
+
+| What | Where |
+|---|---|
+| Adjustments (per image) | `~/Library/Application Support/P1Viewer/sidecars/` |
+| Notes (per image) | `~/Library/Application Support/P1Viewer/notes/` |
+| Presets | `~/Library/Application Support/P1Viewer/presets/` |
+| Thumbnail cache (safe to delete) | `~/Library/Caches/P1Viewer/` |
+
+*Move to Trash* uses the macOS Trash, so it can be undone from Finder.
+
+## Build from source
+
+```bash
+# Rust 1.95 or newer
+rustup update stable
+
+git clone https://github.com/winter2897/P1Viewer.git
+cd P1Viewer
+
+cargo run --release -p p1viewer -- /path/to/folder-or-file.IIQ   # run directly
+./packaging/build_app.sh                                          # → target/P1Viewer.app
+./packaging/make_dmg.sh                                           # → target/P1Viewer.dmg
+cargo test --workspace                                            # tests
+```
+
+## Architecture
+
+```text
+P1Viewer
+├── crates/iiq        IIQ reader: header & EXIF/XMP metadata, embedded preview (mmap),
+│                     pure-Rust RAW decoder (calibration, RCD demosaic, colour)
+├── crates/pipeline   Non-destructive adjustments: one definition, two implementations
+│                     (WGSL shader for the live Metal view, Rayon CPU path for export),
+│                     curves, .cube LUTs, crop/geometry, presets, histogram
+├── crates/notes      Annotation model, storage and CSV/JSON export
+├── app               eframe/egui UI: glass chrome, browsing, cache & prefetch, panels
+└── packaging         Info.plist, app icon, .app and .dmg scripts
+```
+
+- **UI:** [egui](https://github.com/emilk/egui) / eframe with the wgpu renderer (Metal)
+- **Concurrency:** worker threads for IO and decoding; the UI thread only draws, and only when something changes
+- **Memory:** a full RAW on the GPU is a 10-bit texture with mipmaps (≈ 544 MB); at most two full RAWs (current + next) are kept, one on Macs with less than 16 GB of RAM, and everything else is released as you move on
+
+## Roadmap
+
+- [ ] Validate on iXM-GS120 files
+- [ ] Vignetting profiles for more lenses (RSM 80 mm is built in)
+- [ ] Burn notes into exported images
+- [ ] Side-by-side compare of two frames
+- [ ] Map view of frame footprints from GPS
+
+## License
+
+P1Viewer is released under the [GNU General Public License v3.0](LICENSE).
+
+<sub>Phase One, IIQ and iXM are trademarks of Phase One A/S. P1Viewer is an independent project and is not affiliated with or endorsed by Phase One.</sub>
