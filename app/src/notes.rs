@@ -326,7 +326,7 @@ impl Notes {
                     ui.label(egui::RichText::new(if n.kind == Kind::Pin { "Pin note" } else { "Region note" }).font(semibold(13.0)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let b = egui::Button::new(egui::RichText::new(ph::TRASH).size(14.0)).frame(false);
-                        if ui.add(b).on_hover_text("Delete note (⌫)").clicked() {
+                        if ui.add(b).on_hover_text(if cfg!(target_os = "macos") { "Delete note (⌫)" } else { "Delete note (Del)" }).clicked() {
                             delete = true;
                         }
                     });
@@ -365,7 +365,7 @@ impl Notes {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(notes::iso_utc(n.modified).replace('T', " ").replace('Z', " UTC")).size(10.5).color(Color32::from_gray(130)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("Done").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).on_hover_text("⌘↩").clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new("Done").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).on_hover_text(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }).clicked() {
                             close = true;
                         }
                     });

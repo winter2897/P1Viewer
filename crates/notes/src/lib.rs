@@ -67,10 +67,9 @@ struct NotesFile {
     notes: Vec<Note>,
 }
 
-/// `~/Library/Application Support/P1Viewer/notes/` (never next to the IIQ files).
+/// `<iiq::user_dir>/notes/` (never next to the IIQ files).
 pub fn dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
-    home.join("Library/Application Support/P1Viewer/notes")
+    iiq::user_dir(false).join("notes")
 }
 
 fn abs(p: &Path) -> PathBuf {
@@ -274,7 +273,8 @@ mod tests {
     #[test]
     fn roundtrip_and_csv() {
         let home = std::env::temp_dir().join(format!("p1v-notes-test-{}", std::process::id()));
-        std::env::set_var("HOME", &home); // only test touching HOME
+        std::env::set_var("HOME", &home); // only test touching HOME (APPDATA: same on Windows)
+        std::env::set_var("APPDATA", &home);
         let img = Path::new("/nonexistent/IMG_0001.IIQ");
         let mut pin = Note::new(1, Kind::Pin, [0.25, 0.5, 0.25, 0.5], PALETTE[0].1);
         pin.text = "Crack, \"hairline\"\nnear joint".into();

@@ -277,7 +277,7 @@ fn thumb(p: &Path) -> Option<image::RgbImage> {
     let md = std::fs::metadata(p).ok()?;
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     let key = fnv(format!("{}|{mtime}|{}", abs(p).display(), md.len()).as_bytes());
-    let file = home().join("Library/Caches/P1Viewer/thumbs").join(format!("{key:016x}.jpg"));
+    let file = iiq::user_dir(true).join("thumbs").join(format!("{key:016x}.jpg"));
     if let Ok(i) = image::open(&file) {
         return Some(i.into_rgb8());
     }
@@ -303,7 +303,7 @@ struct Sidecar {
 
 fn sidecar_file(p: &Path) -> PathBuf {
     let key = fnv(abs(p).to_string_lossy().as_bytes());
-    home().join("Library/Application Support/P1Viewer/sidecars").join(format!("{key:016x}.json"))
+    iiq::user_dir(false).join("sidecars").join(format!("{key:016x}.json"))
 }
 
 fn read_sidecar(p: &Path) -> Option<Adjustments> {
@@ -330,10 +330,6 @@ fn abs(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into())
-}
-
 /// FNV-1a 64: stable across Rust versions (unlike `DefaultHasher`), so cache/sidecar names never change.
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
@@ -350,7 +346,8 @@ mod tests {
     #[test]
     fn sidecar_roundtrip() {
         let home = std::env::temp_dir().join(format!("p1v-test-{}", std::process::id()));
-        std::env::set_var("HOME", &home); // only test touching HOME
+        std::env::set_var("HOME", &home); // only test touching HOME (APPDATA: same on Windows)
+        std::env::set_var("APPDATA", &home);
         let img = std::path::Path::new("/nonexistent/a.IIQ");
         let adj = pipeline::Adjustments { exposure: 1.5, ..Default::default() };
         super::save_sidecar(img, &adj).unwrap();

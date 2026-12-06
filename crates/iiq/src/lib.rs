@@ -73,6 +73,17 @@ pub struct Meta {
     pub roll: Option<f64>,
 }
 
+/// Per-user P1Viewer folder, never next to the IIQ files. `cache` = disposable (thumbnails).
+/// macOS: `~/Library/{Caches,Application Support}/P1Viewer`; Windows: `%LOCALAPPDATA%` / `%APPDATA%\P1Viewer`.
+pub fn user_dir(cache: bool) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    #[cfg(windows)]
+    let base = std::env::var_os(if cache { "LOCALAPPDATA" } else { "APPDATA" }).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(if cache { "Library/Caches" } else { "Library/Application Support" });
+    base.join("P1Viewer")
+}
+
 pub fn read_meta(path: impl AsRef<Path>) -> Result<Meta> {
     let f = Iiq::open(path.as_ref())?;
     f.meta()
