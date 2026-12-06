@@ -22,19 +22,25 @@ const HIT: f32 = 7.0;
 #[derive(Clone)]
 struct Frame {
     rect: Rect,
-    /// Image size (px) the view refers to.
+    /// SOURCE image size (full RAW px).
     size: Vec2,
+    /// Canvas view; per the pipeline contract it refers to the OUTPUT (`pipeline::output_size`).
     view: View,
-    #[allow(dead_code)] // used once pipeline::source_to_output lands (see TODOs)
     adj: Adjustments,
 }
 
 impl Frame {
-    /// Source uv (0..1) -> screen. None if the point isn't shown (e.g. cropped away).
+    /// Output size (px) the view refers to: the crop region, else the source size.
+    fn out(&self) -> Vec2 {
+        let (w, h) = pipeline::output_size(self.size.x as u32, self.size.y as u32, &self.adj);
+        vec2(w as f32, h as f32)
+    }
+
+    /// Source uv (0..1) -> screen, through the same geometry as the shader. None if not shown (cropped away).
     fn to_screen(&self, uv: Pos2) -> Option<Pos2> {
-        // TODO: pipeline::source_to_output([uv.x, uv.y], w, h, &self.adj) once it's on main; identity geometry until then.
-        let o = uv;
-        Some(canvas::to_screen(self.rect, self.size, self.view, pos2(o.x * self.size.x, o.y * self.size.y)))
+        let [x, y] = pipeline::source_to_output([uv.x, uv.y], self.size.x as u32, self.size.y as u32, &self.adj)?;
+        let out = self.out();
+        Some(canvas::to_screen(self.rect, out, self.view, pos2(x * out.x, y * out.y)))
     }
 
     /// Screen -> source uv (inverse of `to_screen`).
@@ -46,13 +52,14 @@ impl Frame {
             2 => -v,
             _ => vec2(-v.y, v.x),
         };
-        let px = v + self.size / 2.0;
-        // TODO: pipeline::output_to_source([o.x, o.y], w, h, &self.adj) once it's on main.
-        pos2(px.x / self.size.x, px.y / self.size.y)
+        let out = self.out();
+        let px = v + out / 2.0;
+        let [x, y] = pipeline::output_to_source([px.x / out.x, px.y / out.y], self.size.x as u32, self.size.y as u32, &self.adj);
+        pos2(x, y)
     }
 
     fn fit(&self) -> f32 {
-        let s = if self.view.quarter_turns % 2 == 1 { vec2(self.size.y, self.size.x) } else { self.size };
+        let s = if self.view.quarter_turns % 2 == 1 { vec2(self.out().y, self.out().x) } else { self.out() };
         (self.rect.width() / s.x).min(self.rect.height() / s.y)
     }
 }
@@ -480,8 +487,10 @@ impl Notes {
     fn focus_view(&self, n: &Note) -> Option<(f32, Vec2)> {
         let fr = self.frame.as_ref()?;
         let fit = fr.fit();
-        let ext = vec2((n.pos[2] - n.pos[0]).abs() * fr.size.x, (n.pos[3] - n.pos[1]).abs() * fr.size.y);
-        let ext = if fr.view.quarter_turns % 2 == 1 { vec2(ext.y, ext.x) } else { ext };
+        // On-screen extent at scale 1 (geometry + rotation included).
+        let unit = Frame { view: View { scale: 1.0, offset: Vec2::ZERO, quarter_turns: fr.view.quarter_turns }, ..fr.clone() };
+        let corners = [pos2(n.pos[0], n.pos[1]), pos2(n.pos[2], n.pos[1]), pos2(n.pos[2], n.pos[3]), pos2(n.pos[0], n.pos[3])];
+        let ext = Rect::from_points(&corners.iter().filter_map(|c| unit.to_screen(*c)).collect::<Vec<_>>()).size();
         let s = match n.kind {
             Kind::Pin => fr.view.scale.max(fit * 4.0),
             Kind::Rect => (fr.rect.width() * 0.5 / ext.x.max(1.0)).min(fr.rect.height() * 0.5 / ext.y.max(1.0)).max(fit),
@@ -632,14 +641,15 @@ mod tests {
 
     #[test]
     fn screen_roundtrip() {
-        for turns in 0..4 {
+        let straight = pipeline::Adjustments { angle: 7.0, crop: Some([0.1, 0.2, 0.9, 0.8]), ..Default::default() };
+        for (turns, adj) in (0..4).flat_map(|t| [(t, Default::default()), (t, straight.clone())]) {
             let fr = super::Frame {
                 rect: egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 600.0)),
                 size: egui::vec2(11664.0, 8750.0),
                 view: pipeline::gpu::View { scale: 0.13, offset: egui::vec2(31.0, -7.0), quarter_turns: turns },
-                adj: Default::default(),
+                adj,
             };
-            let uv = egui::pos2(0.21, 0.83);
+            let uv = egui::pos2(0.41, 0.63);
             let back = fr.to_source(fr.to_screen(uv).unwrap());
             assert!((back - uv).length() < 1e-5, "turns {turns}: {back:?}");
         }
