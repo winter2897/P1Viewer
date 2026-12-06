@@ -116,7 +116,11 @@ pub fn upload(rs: &RenderState, id: ImageId, img: &iiq::Image) {
 
 /// Free GPU memory for `id`.
 pub fn release(rs: &RenderState, id: ImageId) {
-    with_gpu(rs, |g| g.images.remove(&id));
+    if let Some(img) = with_gpu(rs, |g| g.images.remove(&id)) {
+        img.tex.destroy(); // free now, not when wgpu next triages
+        drop(img);
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+    }
 }
 
 /// Draw `id` into `rect` with `view` and `adj`.
@@ -214,6 +218,7 @@ struct Img {
     w: u32,
     h: u32,
     bg: wgpu::BindGroup,
+    tex: wgpu::Texture,
     proxy: iiq::Image,
     last: Option<Adjustments>,
 }
@@ -319,7 +324,15 @@ impl Gpu {
         };
         let bgl_img = bgl(&[texture_entry(0, true), sampler_entry(1), sampler_entry(2)]);
         let bgl_lut = bgl(&[storage_entry(0)]);
-        let bgl_mip = bgl(&[texture_entry(0, false)]);
+        let bgl_mip = bgl(&[
+            texture_entry(0, false),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+        ]);
         let strip = wgpu::PrimitiveTopology::TriangleStrip;
         let pipeline = make_pipeline(device, &module, &[&bgl_frame, &bgl_img, &bgl_lut], "vs_main", "fs_main", target, strip);
         let mip_pipeline = make_pipeline(device, &module, &[&bgl_mip], "vs_full", "fs_mip", FORMAT, wgpu::PrimitiveTopology::TriangleList);
@@ -371,7 +384,9 @@ impl Gpu {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // No RENDER_ATTACHMENT: on Metal it made this texture ~1.6x larger
+            // (919 vs 544 MB for a full RAW). Mips are rendered to a scratch band instead.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
 
@@ -391,25 +406,56 @@ impl Gpu {
 
         let mut enc = device.create_command_encoder(&Default::default());
         let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
+        const BAND: u32 = 512;
+        let scratch = (mips > 1).then(|| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("mip band"),
+                size: wgpu::Extent3d { width: (w / 2).max(1), height: BAND.min((h / 2).max(1)), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
         for l in 1..mips {
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.bgl_mip,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&level(l - 1)) }],
-            });
-            let dst = level(l);
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.mip_pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.draw(0..3, 0..1);
+            let (scratch, src) = (scratch.as_ref().unwrap(), level(l - 1));
+            let sview = scratch.create_view(&Default::default());
+            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
+            for y0 in (0..lh).step_by(BAND as usize) {
+                let bh = BAND.min(lh - y0);
+                let ub = buffer(device, 16, wgpu::BufferUsages::UNIFORM);
+                queue.write_buffer(&ub, 0, &[y0.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &self.bgl_mip,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                        wgpu::BindGroupEntry { binding: 1, resource: ub.as_entire_binding() },
+                    ],
+                });
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &sview,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_viewport(0.0, 0.0, lw as f32, bh as f32, 0.0, 1.0);
+                    pass.set_pipeline(&self.mip_pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                enc.copy_texture_to_texture(
+                    scratch.as_image_copy(),
+                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: l, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: lw, height: bh, depth_or_array_layers: 1 },
+                );
+            }
         }
         queue.submit([enc.finish()]);
 
@@ -424,7 +470,7 @@ impl Gpu {
             ],
         });
         let proxy = crate::proxy(img, PROXY_EDGE);
-        self.images.insert(id, Img { w: img.width, h: img.height, bg, proxy, last: None });
+        self.images.insert(id, Img { w: img.width, h: img.height, bg, tex, proxy, last: None });
     }
 
     fn lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) -> Option<&(u32, [f32; 3], [f32; 3], wgpu::BindGroup)> {
