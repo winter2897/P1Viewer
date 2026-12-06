@@ -1,0 +1,16 @@
+[package]
+name = "p1viewer"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "P1Viewer"
+path = "src/main.rs"
+
+[dependencies]
+iiq.workspace = true
+pipeline.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+serde.workspace = true
