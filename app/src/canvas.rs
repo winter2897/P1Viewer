@@ -33,6 +33,12 @@ pub fn paint(ui: &mut egui::Ui, rect: egui::Rect, id: ImageId, view: View, adj: 
     pipeline::gpu::paint(ui, rect, id, view, adj);
 }
 
+/// RGB histogram of what was last painted for `id` (lags the paint by one frame: the
+/// pipeline records the adjustments when the paint callback runs).
+pub fn histogram(id: ImageId) -> Option<[[u32; 256]; 3]> {
+    pipeline::gpu::histogram(RS.get()?, id)
+}
+
 /// Draw a plain egui texture (thumbnail placeholder) with the same transform,
 /// `size` being the full image size the view refers to.
 pub fn paint_placeholder(ui: &mut egui::Ui, rect: egui::Rect, tex: egui::TextureId, size: egui::Vec2, view: View) {
@@ -62,3 +68,4 @@ fn paint_quad(painter: &egui::Painter, rect: egui::Rect, size: egui::Vec2, px: e
     mesh.add_triangle(0, 2, 3);
     painter.add(mesh);
 }
+
