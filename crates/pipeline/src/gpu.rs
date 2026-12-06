@@ -109,78 +109,22 @@ pub fn init(rs: &RenderState) {
     with_gpu(rs, |_| ());
 }
 
-/// Optional, once after `init` (any thread): a tiny upload + mip + draw so the
-/// first real upload/paint pays no first-use cost (shader/pipeline setup).
-pub fn warmup(rs: &RenderState) {
-    let id = ImageId(u64::MAX);
-    upload(rs, id, &iiq::Image { width: 4, height: 4, pixels: iiq::Pixels::U8(vec![128; 48]) });
-    let (device, queue) = (&rs.device, &rs.queue);
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: rs.target_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(4.0, 4.0));
-    let d = Draw { id, rect, view: View { scale: 1.0, offset: egui::Vec2::ZERO, quarter_turns: 0 }, adj: Adjustments::default() };
-    let mut enc = device.create_command_encoder(&Default::default());
-    with_gpu(rs, |g| {
-        // Use a slot past this frame's ones so a frame between prepare and paint keeps its uniforms.
-        let next = std::mem::replace(&mut g.next, g.slots.len());
-        let slot = g.prepare(device, queue, rect.size(), &d);
-        g.next = next;
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
-            ..Default::default()
-        });
-        let info = egui::PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1.0, screen_size_px: [4, 4] };
-        g.draw(&mut pass, slot.unwrap(), &d, &info);
-    });
-    queue.submit([enc.finish()]);
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    if let Some(img) = with_gpu(rs, |g| g.images.remove(&id)) {
-        img.tex.destroy(); // not into the pool
-    }
-}
-
 /// Upload (or replace) the pixels for `id`. 11664x8750 fits one Metal texture.
 /// Safe from worker threads while the UI paints: the renderer lock is only taken
-/// briefly at the start and end; packing, staging and mips run outside it. Reuses
-/// a pooled texture of the same size if one was released (see `release`).
+/// briefly at the start and end; packing, staging and mips run outside it
+/// (holding it throughout stalled frames by 45-70 ms during a full-RAW upload).
 pub fn upload(rs: &RenderState, id: ImageId, img: &iiq::Image) {
-    let src = fit(img, rs.device.limits().max_texture_dimension_2d);
-    let (up, tex) = with_gpu(rs, |g| (g.up.clone(), g.take_texture(src.width, src.height)));
-    let new = up.fill(&rs.device, &rs.queue, &src, tex, img);
+    let up = with_gpu(rs, |g| g.up.clone());
+    let new = up.fill(&rs.device, &rs.queue, &fit(img, rs.device.limits().max_texture_dimension_2d), img);
     with_gpu(rs, |g| g.insert(id, new));
 }
 
-/// Stop drawing `id`. Its texture goes to a small reuse pool (at most 2 textures
-/// per size, counting live ones, and 4 in all) so the next `upload` of the same
-/// size skips the allocation; otherwise it is freed now. Release before uploading
-/// the replacement to get the reuse. `trim` empties the pool.
+/// Free GPU memory for `id` (destroyed now, not when wgpu next triages).
+/// ponytail: no texture pool; reusing a released texture measured no faster
+/// (65-78 ms either way) and kept 544 MB per pooled full RAW. See git 6893a90.
 pub fn release(rs: &RenderState, id: ImageId) {
-    with_gpu(rs, |g| {
-        if let Some(img) = g.images.remove(&id) {
-            g.recycle(img.tex);
-        }
-    });
-    let _ = rs.device.poll(wgpu::PollType::Poll);
-}
-
-/// Free all pooled (released, unused) textures, e.g. when leaving the RAW view.
-pub fn trim(rs: &RenderState) {
-    for t in with_gpu(rs, |g| std::mem::take(&mut g.free)) {
-        t.destroy();
+    if let Some(img) = with_gpu(rs, |g| g.images.remove(&id)) {
+        img.tex.destroy();
     }
     let _ = rs.device.poll(wgpu::PollType::Poll);
 }
@@ -304,16 +248,11 @@ struct Uploader {
     s_near: wgpu::Sampler,
 }
 
-/// Pool caps: textures of one size kept (live + free), and free textures in all.
-const POOL_PER_SIZE: usize = 2;
-const POOL_MAX: usize = 4;
-
 pub(crate) struct Gpu {
     pipeline: wgpu::RenderPipeline,
     up: Uploader,
     bgl_frame: wgpu::BindGroupLayout,
     bgl_lut: wgpu::BindGroupLayout,
-    free: Vec<wgpu::Texture>,
     no_lut: wgpu::BindGroup,
     luts: HashMap<PathBuf, GpuLut>,
     slots: Vec<Slot>,
@@ -437,7 +376,6 @@ impl Gpu {
             up: Uploader { mip_pipeline, bgl_img, bgl_mip, s_lin: sampler(wgpu::FilterMode::Linear), s_near: sampler(wgpu::FilterMode::Nearest) },
             bgl_frame,
             bgl_lut,
-            free: Vec::new(),
             no_lut,
             luts: HashMap::new(),
             slots: Vec::new(),
@@ -450,12 +388,12 @@ impl Gpu {
 }
 
 impl Uploader {
-    /// Fills `tex` (or a new texture) with `src` + mips. `img` is the original
+    /// A new texture holding `src` + mips. `img` is the original
     /// (before any halving to fit the device): its size and the histogram proxy.
-    fn fill(&self, device: &wgpu::Device, queue: &wgpu::Queue, src: &iiq::Image, tex: Option<wgpu::Texture>, img: &iiq::Image) -> Img {
+    fn fill(&self, device: &wgpu::Device, queue: &wgpu::Queue, src: &iiq::Image, img: &iiq::Image) -> Img {
         let (w, h) = (src.width.max(1), src.height.max(1));
         let mips = 32 - w.max(h).leading_zeros();
-        let tex = tex.unwrap_or_else(|| device.create_texture(&wgpu::TextureDescriptor {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: mips,
@@ -466,7 +404,7 @@ impl Uploader {
             // (919 vs 544 MB for a full RAW). Mips are rendered to a scratch band instead.
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-        }));
+        });
 
         // Pack to 10:10:10:2 in ~16 MB strips so staging memory stays bounded.
         let strip = ((16 << 20) / (w * 4)).max(1);
@@ -555,37 +493,15 @@ impl Gpu {
     /// Single-threaded upload (tests): same steps as `gpu::upload`.
     #[cfg(test)]
     pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: ImageId, img: &iiq::Image) {
-        let src = fit(img, device.limits().max_texture_dimension_2d);
-        let tex = self.take_texture(src.width, src.height);
-        let new = self.up.fill(device, queue, &src, tex, img);
+        let new = self.up.fill(device, queue, &fit(img, device.limits().max_texture_dimension_2d), img);
         self.insert(id, new);
-    }
-
-    fn take_texture(&mut self, w: u32, h: u32) -> Option<wgpu::Texture> {
-        let i = self.free.iter().position(|t| (t.width(), t.height()) == (w.max(1), h.max(1)))?;
-        Some(self.free.swap_remove(i))
     }
 
     fn insert(&mut self, id: ImageId, img: Img) {
         if let Some(old) = self.images.insert(id, img) {
-            self.recycle(old.tex);
+            old.tex.destroy();
         }
     }
-
-    /// Keep `tex` for reuse if its size is under the pool cap, else free it now
-    /// (not when wgpu next triages).
-    fn recycle(&mut self, tex: wgpu::Texture) {
-        let same = |t: &wgpu::Texture| t.size() == tex.size();
-        let n = self.images.values().filter(|i| same(&i.tex)).count() + self.free.iter().filter(|t| same(t)).count();
-        if n >= POOL_PER_SIZE {
-            return tex.destroy();
-        }
-        self.free.push(tex);
-        if self.free.len() > POOL_MAX {
-            self.free.remove(0).destroy();
-        }
-    }
-
 
     fn lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) -> Option<&(u32, [f32; 3], [f32; 3], wgpu::BindGroup)> {
         let bgl = &self.bgl_lut;

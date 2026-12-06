@@ -3,7 +3,6 @@
 //! and macOS `footprint` (total + top categories) after each step.
 //!
 //!   cargo run -p pipeline --example mem_probe --release [-- file.IIQ]
-//!   NOWARM=1 ... skips gpu::warmup (to see the cold first upload/paint)
 //!
 //! Findings (M4 Max, macOS 26): `(unmapped) (graphics)` = GPU memory; Metal frees
 //! it ~2 s late, hence the "+ 2 s" rows. Any rendering adds ~340 MB of transient
@@ -148,11 +147,6 @@ fn main() {
     let t = Instant::now();
     gpu::init(&rs);
     println!("init: {}", ms(t.elapsed()));
-    if std::env::var_os("NOWARM").is_none() {
-        let t = Instant::now();
-        gpu::warmup(&rs);
-        println!("warmup: {}", ms(t.elapsed()));
-    }
     let target = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d { width: PW, height: PH, depth_or_array_layers: 1 },
@@ -175,7 +169,7 @@ fn main() {
     report("decoded");
 
     // --- one full RAW: cold upload, first paint, release.
-    println!("upload #1 (cold, new texture): {}", ms(g.upload(1, &img)));
+    println!("upload #1 (cold): {}", ms(g.upload(1, &img)));
     let (c, a) = g.frame(ImageId(1), 0.12);
     println!("first paint: cpu {} / gpu done {}", ms(c), ms(a));
     report("uploaded");
@@ -188,16 +182,11 @@ fn main() {
     std::thread::sleep(Duration::from_secs(2));
     report("painted + 2 s");
     gpu::release(&g.rs, ImageId(1));
+    report("released");
     std::thread::sleep(Duration::from_secs(2));
-    report("released (1 pooled) + 2 s");
-    println!("upload #2 (pooled texture): {}", ms(g.upload(2, &img)));
+    report("released + 2 s");
+    println!("upload #2 (warm): {}", ms(g.upload(2, &img)));
     gpu::release(&g.rs, ImageId(2));
-    gpu::trim(&g.rs);
-    println!("upload #3 (new texture, warm): {}", ms(g.upload(3, &img)));
-    gpu::release(&g.rs, ImageId(3));
-    gpu::trim(&g.rs);
-    std::thread::sleep(Duration::from_secs(2));
-    report("released + trim + 2 s");
 
     // --- working set the app keeps: 2 full + 2 half.
     for (id, im) in [(10, &img), (11, &img), (20, &half), (21, &half)] {
@@ -216,21 +205,15 @@ fn main() {
     println!("idle frames: worst cpu {} / gpu done {}", ms(base.0), ms(base.1));
     gpu::release(&g.rs, ImageId(11));
     let (c, a, n) = g.frames_during(ImageId(10), || {
-        println!("  bg upload (pooled): {}", ms(g.upload(12, &img)));
+        println!("  bg upload: {}", ms(g.upload(13, &img)));
     });
-    println!("frames during bg upload (pooled): {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
-    gpu::release(&g.rs, ImageId(12));
-    gpu::trim(&g.rs);
-    let (c, a, n) = g.frames_during(ImageId(10), || {
-        println!("  bg upload (new texture): {}", ms(g.upload(13, &img)));
-    });
-    println!("frames during bg upload (new texture): {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
+    println!("frames during bg upload: {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
     let (c, a, n) = g.frames_during(ImageId(10), || {
         let t = Instant::now();
         let im = iiq::decode_raw(&path).unwrap();
         println!("  bg decode: {}", ms(t.elapsed()));
         gpu::release(&g.rs, ImageId(13));
-        println!("  bg upload (pooled): {}", ms(g.upload(14, &im)));
+        println!("  bg upload: {}", ms(g.upload(14, &im)));
     });
     println!("frames during bg decode + upload: {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
     drop(img);
@@ -240,8 +223,5 @@ fn main() {
         gpu::release(&g.rs, ImageId(id));
     }
     std::thread::sleep(Duration::from_secs(2));
-    report("all released (pooled) + 2 s");
-    gpu::trim(&g.rs);
-    std::thread::sleep(Duration::from_secs(2));
-    report("trim + 2 s");
+    report("all released + 2 s");
 }
