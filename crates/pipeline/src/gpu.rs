@@ -1,8 +1,31 @@
 //! Live GPU view: image texture + adjustments shader, drawn inside an egui
-//! paint callback. Owner: pipeline session. STUB: paints nothing.
+//! paint callback. Owner: pipeline session.
+//!
+//! Texture: `Rgb10a2Unorm` holding the sRGB-encoded pixels (10 bit/channel,
+//! 4 B/px) + full mip chain: an 11664x8750 RAW is 408 MB + 136 MB mips = 544 MB.
+//! Rgba16Unorm/Float would be 1.09 GB with mips (over budget) and 16-bit-norm
+//! needs a device feature eframe doesn't request. The image is linearised in the
+//! shader; mips are built in linear light.
+//!
+//! Requirements on the app: eframe's default device caps textures at 8192 px, so
+//! create eframe with `wgpu_options: pipeline::gpu::wgpu_configuration()` (raises it
+//! to the adapter max, 16384 on Apple GPUs). Larger images are halved to fit,
+//! with a warning. Keep `multisampling: 0` and `depth_buffer: 0` (eframe defaults).
 
-use crate::Adjustments;
-use egui_wgpu::RenderState;
+use crate::{
+    color::{self, Params},
+    Adjustments,
+};
+use egui_wgpu::{wgpu, CallbackResources, CallbackTrait, RenderState, ScreenDescriptor};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 /// How the image sits in the canvas rect. The app owns zoom/pan; this only draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,28 +42,605 @@ pub struct View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageId(pub u64);
 
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
+/// Long edge of the CPU proxy kept for `histogram`.
+const PROXY_EDGE: u32 = 256;
+/// Zoom (screen px per source px) at which sampling switches to nearest.
+const NEAREST_FROM: f32 = 2.0;
+
+/// eframe wgpu options with the texture-size limit raised to what the adapter
+/// supports (needed for full-res RAW). Use as `NativeOptions::wgpu_options`.
+pub fn wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
+    let mut c = egui_wgpu::WgpuConfiguration::default();
+    if let egui_wgpu::WgpuSetup::CreateNew(s) = &mut c.wgpu_setup {
+        let base = s.device_descriptor.clone();
+        s.device_descriptor = Arc::new(move |adapter| {
+            let mut d = base(adapter);
+            d.required_limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+            d
+        });
+    }
+    c
+}
+
 /// Call once after eframe starts (`cc.wgpu_render_state`).
 pub fn init(rs: &RenderState) {
-    let _ = rs;
+    with_gpu(rs, |_| ());
 }
 
 /// Upload (or replace) the pixels for `id`. 11664x8750 fits one Metal texture.
 pub fn upload(rs: &RenderState, id: ImageId, img: &iiq::Image) {
-    let _ = (rs, id, img);
+    with_gpu(rs, |g| g.upload(&rs.device, &rs.queue, id, img));
 }
 
 /// Free GPU memory for `id`.
 pub fn release(rs: &RenderState, id: ImageId) {
-    let _ = (rs, id);
+    with_gpu(rs, |g| g.images.remove(&id));
 }
 
 /// Draw `id` into `rect` with `view` and `adj`.
 pub fn paint(ui: &mut egui::Ui, rect: egui::Rect, id: ImageId, view: View, adj: &Adjustments) {
-    let _ = (ui, rect, id, view, adj);
+    let cb = Cb { d: Draw { id, rect, view, adj: adj.clone() }, slot: AtomicUsize::new(usize::MAX) };
+    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, cb));
 }
 
-/// RGB histogram (256 bins x 3) of what is currently displayed for `id`.
+/// RGB histogram (256 bins x 3) of what is currently displayed for `id`
+/// (CPU, ~0.5 ms, on a ≤256 px proxy with the adjustments last painted for `id`).
 pub fn histogram(rs: &RenderState, id: ImageId) -> Option<[[u32; 256]; 3]> {
-    let _ = (rs, id);
-    None
+    // Small private pool: waiting on the global pool (all P+E cores) from the UI
+    // thread gave 50 ms frame spikes on M4 Max; 4 threads stay at vsync.
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    let (proxy, adj) = {
+        let r = rs.renderer.read();
+        let img = r.callback_resources.get::<Gpu>()?.images.get(&id)?;
+        (img.proxy.clone(), img.last.clone().unwrap_or_default())
+    };
+    let run = || crate::histogram_cpu(&proxy, &adj);
+    Some(match POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).build().ok()) {
+        Some(p) => p.install(run),
+        None => run(),
+    })
+}
+
+fn with_gpu<R>(rs: &RenderState, f: impl FnOnce(&mut Gpu) -> R) -> R {
+    let mut r = rs.renderer.write();
+    let res = &mut r.callback_resources;
+    if res.get::<Gpu>().is_none() {
+        res.insert(Gpu::new(&rs.device, rs.target_format));
+    }
+    f(res.get_mut::<Gpu>().unwrap())
+}
+
+// ---------------------------------------------------------------------------
+
+struct Draw {
+    id: ImageId,
+    rect: egui::Rect,
+    view: View,
+    adj: Adjustments,
+}
+
+struct Cb {
+    d: Draw,
+    slot: AtomicUsize,
+}
+
+impl CallbackTrait for Cb {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sd: &ScreenDescriptor,
+        _enc: &mut wgpu::CommandEncoder,
+        res: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(g) = res.get_mut::<Gpu>() {
+            let screen = egui::vec2(sd.size_in_pixels[0] as f32, sd.size_in_pixels[1] as f32) / sd.pixels_per_point;
+            if let Some(s) = g.prepare(device, queue, screen, &self.d) {
+                self.slot.store(s, Ordering::Relaxed);
+            }
+        }
+        Vec::new()
+    }
+
+    fn finish_prepare(&self, _: &wgpu::Device, _: &wgpu::Queue, _: &mut wgpu::CommandEncoder, res: &mut CallbackResources) -> Vec<wgpu::CommandBuffer> {
+        if let Some(g) = res.get_mut::<Gpu>() {
+            g.next = 0; // all prepares of this frame are done; slots are reused next frame
+        }
+        Vec::new()
+    }
+
+    fn paint(&self, info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, res: &CallbackResources) {
+        let slot = self.slot.load(Ordering::Relaxed);
+        if let (Some(g), true) = (res.get::<Gpu>(), slot != usize::MAX) {
+            g.draw(pass, slot, &self.d, &info);
+        }
+    }
+}
+
+/// Uploaded .cube: size, domain min/max, bind group. None = failed to load.
+type GpuLut = Option<(u32, [f32; 3], [f32; 3], wgpu::BindGroup)>;
+
+struct Slot {
+    ubuf: wgpu::Buffer,
+    cbuf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    lut: Option<PathBuf>,
+}
+
+struct Img {
+    /// Original size (geometry uses the aspect ratio of this).
+    w: u32,
+    h: u32,
+    bg: wgpu::BindGroup,
+    proxy: iiq::Image,
+    last: Option<Adjustments>,
+}
+
+pub(crate) struct Gpu {
+    pipeline: wgpu::RenderPipeline,
+    mip_pipeline: wgpu::RenderPipeline,
+    bgl_frame: wgpu::BindGroupLayout,
+    bgl_img: wgpu::BindGroupLayout,
+    bgl_lut: wgpu::BindGroupLayout,
+    bgl_mip: wgpu::BindGroupLayout,
+    s_lin: wgpu::Sampler,
+    s_near: wgpu::Sampler,
+    no_lut: wgpu::BindGroup,
+    luts: HashMap<PathBuf, GpuLut>,
+    slots: Vec<Slot>,
+    next: usize,
+    images: HashMap<ImageId, Img>,
+    srgb_target: bool,
+}
+
+fn shader_source() -> String {
+    color::wgsl_prelude() + include_str!("shader.wgsl")
+}
+
+fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }
+}
+
+fn texture_entry(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            multisampled: false,
+            sample_type: wgpu::TextureSampleType::Float { filterable },
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn make_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, layouts: &[&wgpu::BindGroupLayout], vs: &str, fs: &str, format: wgpu::TextureFormat, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &layouts.iter().map(|l| Some(*l)).collect::<Vec<_>>(),
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[], compilation_options: Default::default() },
+        primitive: wgpu::PrimitiveState { topology, ..Default::default() },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+const UNIFORM_WORDS: usize = 4 * 15 + 4;
+
+impl Gpu {
+    pub(crate) fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Gpu {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pipeline"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(shader_source())),
+        });
+        let bgl = |entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries });
+        let bgl_frame = bgl(&[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            },
+            storage_entry(1),
+        ]);
+        let sampler_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let bgl_img = bgl(&[texture_entry(0, true), sampler_entry(1), sampler_entry(2)]);
+        let bgl_lut = bgl(&[storage_entry(0)]);
+        let bgl_mip = bgl(&[texture_entry(0, false)]);
+        let strip = wgpu::PrimitiveTopology::TriangleStrip;
+        let pipeline = make_pipeline(device, &module, &[&bgl_frame, &bgl_img, &bgl_lut], "vs_main", "fs_main", target, strip);
+        let mip_pipeline = make_pipeline(device, &module, &[&bgl_mip], "vs_full", "fs_mip", FORMAT, wgpu::PrimitiveTopology::TriangleList);
+        let sampler = |mag| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: mag,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            })
+        };
+        let dummy = buffer(device, 16, wgpu::BufferUsages::STORAGE);
+        let no_lut = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl_lut,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: dummy.as_entire_binding() }],
+        });
+        Gpu {
+            pipeline,
+            mip_pipeline,
+            s_lin: sampler(wgpu::FilterMode::Linear),
+            s_near: sampler(wgpu::FilterMode::Nearest),
+            bgl_frame,
+            bgl_img,
+            bgl_lut,
+            bgl_mip,
+            no_lut,
+            luts: HashMap::new(),
+            slots: Vec::new(),
+            next: 0,
+            images: HashMap::new(),
+            srgb_target: target.is_srgb(),
+        }
+    }
+
+    pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: ImageId, img: &iiq::Image) {
+        let max = device.limits().max_texture_dimension_2d;
+        let mut src = Cow::Borrowed(img);
+        while src.width > max || src.height > max {
+            eprintln!("pipeline::gpu: {}x{} exceeds the device texture limit {max}; halving (use gpu::wgpu_configuration())", src.width, src.height);
+            src = Cow::Owned(crate::half(&src));
+        }
+        let (w, h) = (src.width.max(1), src.height.max(1));
+        let mips = 32 - w.max(h).leading_zeros();
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: mips,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+
+        // Pack to 10:10:10:2 in ~16 MB strips so staging memory stays bounded.
+        let strip = ((16 << 20) / (w * 4)).max(1);
+        for y0 in (0..h).step_by(strip as usize) {
+            let n = strip.min(h - y0);
+            let packed = pack_rows(&src, y0, n);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                &packed,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: n, depth_or_array_layers: 1 },
+            );
+            queue.submit([]);
+        }
+
+        let mut enc = device.create_command_encoder(&Default::default());
+        let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
+        for l in 1..mips {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.bgl_mip,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&level(l - 1)) }],
+            });
+            let dst = level(l);
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.mip_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([enc.finish()]);
+
+        let view = tex.create_view(&Default::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bgl_img,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.s_lin) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_near) },
+            ],
+        });
+        let proxy = crate::proxy(img, PROXY_EDGE);
+        self.images.insert(id, Img { w: img.width, h: img.height, bg, proxy, last: None });
+    }
+
+    fn lut(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) -> Option<&(u32, [f32; 3], [f32; 3], wgpu::BindGroup)> {
+        let bgl = &self.bgl_lut;
+        self.luts
+            .entry(path.to_path_buf())
+            .or_insert_with(|| match color::cube_cached(path) {
+                Err(e) => {
+                    eprintln!("pipeline::gpu: LUT ignored: {e}");
+                    None
+                }
+                Ok(c) => {
+                    let flat: Vec<f32> = c.data.iter().flatten().copied().collect();
+                    let buf = buffer(device, flat.len() as u64 * 4, wgpu::BufferUsages::STORAGE);
+                    queue.write_buffer(&buf, 0, &f32_bytes(&flat));
+                    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None,
+                        layout: bgl,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() }],
+                    });
+                    Some((c.size as u32, c.domain_min, c.domain_max, bg))
+                }
+            })
+            .as_ref()
+    }
+
+    /// Writes this draw's uniforms into a per-frame slot; returns the slot index.
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, screen: egui::Vec2, d: &Draw) -> Option<usize> {
+        let (iw, ih) = {
+            let img = self.images.get_mut(&d.id)?;
+            img.last = Some(d.adj.clone());
+            (img.w, img.h)
+        };
+        let p = Params::new(&d.adj, iw, ih);
+        let t = d.view.quarter_turns % 4;
+        let mut size = egui::vec2(iw as f32, ih as f32) * d.view.scale;
+        if t % 2 == 1 {
+            size = egui::vec2(size.y, size.x);
+        }
+        let c = d.rect.center() + d.view.offset;
+        let mut quad = [0f32; 16];
+        for (k, (sx, sy)) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].into_iter().enumerate() {
+            let pt = c + egui::vec2((sx - 0.5) * size.x, (sy - 0.5) * size.y);
+            let (mut u, mut v) = (sx, sy);
+            for _ in 0..t {
+                (u, v) = (v, 1.0 - u); // screen corner -> image uv, one clockwise turn
+            }
+            quad[k * 4..k * 4 + 4].copy_from_slice(&[pt.x / screen.x * 2.0 - 1.0, 1.0 - pt.y / screen.y * 2.0, u, v]);
+        }
+
+        let curve = color::curve_table(&d.adj.curves);
+        let lut = d.adj.lut.clone().filter(|path| self.lut(device, queue, path).is_some());
+        let (n, dmin, dmax) = match lut.as_ref().and_then(|k| self.luts[k].as_ref()) {
+            Some((n, a, b, _)) => (*n, *a, *b),
+            None => (0, [0.0; 3], [1.0; 3]),
+        };
+        let mut u = Vec::with_capacity(UNIFORM_WORDS);
+        u.extend_from_slice(&quad);
+        u.extend_from_slice(&[p.gain[0], p.gain[1], p.gain[2], p.contrast]);
+        u.extend_from_slice(&[p.shadows, p.highlights, p.gamma, p.lut_strength]);
+        for r in p.mat.iter().chain(p.geom.iter()) {
+            u.extend_from_slice(&[r[0], r[1], r[2], 0.0]);
+        }
+        u.extend_from_slice(&[dmin[0], dmin[1], dmin[2], 0.0, dmax[0], dmax[1], dmax[2], 0.0]);
+        let mut bytes = f32_bytes(&u);
+        let nearest = d.view.scale * p.zoom >= NEAREST_FROM;
+        for f in [nearest as u32, curve.is_some() as u32, n, self.srgb_target as u32] {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let i = self.next;
+        self.next += 1;
+        if i == self.slots.len() {
+            let ubuf = buffer(device, bytes.len() as u64, wgpu::BufferUsages::UNIFORM);
+            let cbuf = buffer(device, (color::CURVE_N * 16) as u64, wgpu::BufferUsages::STORAGE);
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.bgl_frame,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: cbuf.as_entire_binding() },
+                ],
+            });
+            self.slots.push(Slot { ubuf, cbuf, bg, lut: None });
+        }
+        let s = &mut self.slots[i];
+        queue.write_buffer(&s.ubuf, 0, &bytes);
+        if let Some(c) = curve {
+            queue.write_buffer(&s.cbuf, 0, &f32_bytes(c.as_flattened()));
+        }
+        s.lut = lut;
+        Some(i)
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize, d: &Draw, info: &egui::PaintCallbackInfo) {
+        let (Some(img), Some(s)) = (self.images.get(&d.id), self.slots.get(slot)) else { return };
+        let [sw, sh] = info.screen_size_px;
+        let clip = info.clip_rect.intersect(d.rect);
+        let ppp = info.pixels_per_point;
+        let x0 = ((clip.min.x * ppp).round().max(0.0) as u32).min(sw);
+        let y0 = ((clip.min.y * ppp).round().max(0.0) as u32).min(sh);
+        let x1 = ((clip.max.x * ppp).round().max(0.0) as u32).min(sw);
+        let y1 = ((clip.max.y * ppp).round().max(0.0) as u32).min(sh);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let lut = s.lut.as_ref().and_then(|k| self.luts.get(k)?.as_ref()).map_or(&self.no_lut, |l| &l.3);
+        pass.set_viewport(0.0, 0.0, sw as f32, sh as f32, 0.0, 1.0);
+        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &s.bg, &[]);
+        pass.set_bind_group(1, &img.bg, &[]);
+        pass.set_bind_group(2, lut, &[]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
+fn pack_rows(img: &iiq::Image, y0: u32, n: u32) -> Vec<u8> {
+    use rayon::prelude::*;
+    let w = img.width as usize;
+    let range = y0 as usize * w * 3..(y0 + n) as usize * w * 3;
+    let pack = |r: u32, g: u32, b: u32| r | g << 10 | b << 20 | 3 << 30;
+    let mut out = vec![0u8; w * n as usize * 4];
+    let px = out.par_chunks_mut(4);
+    match &img.pixels {
+        iiq::Pixels::U8(v) => px.zip(v[range].par_chunks(3)).for_each(|(o, s)| {
+            let c = |x: u8| (x as u32 * 1023 + 127) / 255;
+            o.copy_from_slice(&pack(c(s[0]), c(s[1]), c(s[2])).to_le_bytes());
+        }),
+        iiq::Pixels::U16(v) => px.zip(v[range].par_chunks(3)).for_each(|(o, s)| {
+            let c = |x: u16| (x as u32 * 1023 + 32767) / 65535;
+            o.copy_from_slice(&pack(c(s[0]), c(s[1]), c(s[2])).to_le_bytes());
+        }),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Renders through the real shader offscreen and compares with `apply_cpu`.
+    #[test]
+    fn gpu_matches_cpu() {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = block_on(inst.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+        let (w, h) = (64u32, 48u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8]
+        }).collect();
+        let img = iiq::Image { width: w, height: h, pixels: iiq::Pixels::U8(px) };
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for i in 0..8 {
+            let (r, g, b) = ((i & 1) as f32, ((i >> 1) & 1) as f32, (i >> 2) as f32);
+            cube += &format!("{} {} {}\n", 1.0 - r * 0.8, g, b * 0.9); // invert-ish red
+        }
+        let lut_path = std::env::temp_dir().join("pipeline_gpu_test.cube");
+        std::fs::write(&lut_path, cube).unwrap();
+
+        let d = Adjustments::default;
+        let adjs = [
+            d(),
+            Adjustments { exposure: 0.7, ..d() },
+            Adjustments { shadows: 150.0, highlights: 60.0, ..d() },
+            Adjustments { temperature: 30.0, tint: -20.0, ..d() },
+            Adjustments { hue: 25.0, saturation: 140.0, ..d() },
+            Adjustments { brightness: 120.0, contrast: 130.0, ..d() },
+            Adjustments { angle: 4.0, perspective_v: 8.0, ..d() },
+            Adjustments { lut: Some(lut_path.clone()), lut_strength: 60.0, ..d() },
+            Adjustments { curves: crate::Curves { master: vec![[0.0, 0.05], [0.4, 0.5], [1.0, 1.0]], ..Default::default() }, ..d() },
+            Adjustments {
+                exposure: 0.7, shadows: 150.0, highlights: 60.0, temperature: 30.0, tint: -20.0, hue: 25.0,
+                saturation: 140.0, brightness: 120.0, contrast: 130.0, angle: 4.0, perspective_v: 8.0,
+                lut: Some(lut_path), lut_strength: 60.0,
+                curves: crate::Curves { master: vec![[0.0, 0.05], [0.4, 0.5], [1.0, 1.0]], ..Default::default() },
+                ..d()
+            },
+        ];
+        let mut g = Gpu::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        g.upload(&device, &queue, ImageId(1), &img);
+        for adj in &adjs {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w as f32, h as f32));
+            let d = Draw { id: ImageId(1), rect, view: View { scale: 1.0, offset: egui::Vec2::ZERO, quarter_turns: 0 }, adj: adj.clone() };
+            g.next = 0;
+            let slot = g.prepare(&device, &queue, rect.size(), &d).unwrap();
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                let info = egui::PaintCallbackInfo { viewport: rect, clip_rect: rect, pixels_per_point: 1.0, screen_size_px: [w, h] };
+                g.draw(&mut pass, slot, &d, &info);
+            }
+            let rb = buffer(&device, (w * h * 4) as u64, wgpu::BufferUsages::MAP_READ);
+            enc.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit([enc.finish()]);
+            rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let gpu = rb.slice(..).get_mapped_range().unwrap().to_vec();
+
+            let cpu = crate::apply_cpu(&img, adj);
+            let iiq::Pixels::U8(cpu) = cpu.pixels else { panic!() };
+            let mut worst = 0;
+            for i in 0..(w * h) as usize {
+                for c in 0..3 {
+                    let dd = (gpu[i * 4 + c] as i32 - cpu[i * 3 + c] as i32).abs();
+                    worst = worst.max(dd);
+                }
+            }
+            // 10-bit texture quantisation, amplified by saturation near the steep
+            // sRGB toe, + hardware bilinear weights. Formula drift shows as >> 4.
+            eprintln!("worst {worst} LSB for {adj:?}");
+            assert!(worst <= 4, "GPU vs CPU differ by {worst} LSB for {adj:?}");
+        }
+    }
+
+    #[test]
+    fn shader_has_shared_constants() {
+        let s = shader_source();
+        assert!(s.contains(&format!("const MID_GREY: f32 = {:?};", color::MID_GREY)));
+        assert!(s.contains(&format!("const CURVE_N: u32 = {}u;", color::CURVE_N)));
+    }
 }
