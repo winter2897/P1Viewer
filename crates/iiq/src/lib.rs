@@ -239,6 +239,58 @@ impl Iiq {
     }
 }
 
+/// How far a RAW decode (U16) is from the embedded preview (U8): the RAW is box-averaged
+/// in linear light down to the preview size, re-encoded to 8-bit sRGB, then compared.
+/// Returns (mean abs diff over all channels, luma-histogram EMD), both in 8-bit levels.
+/// Measurement helper for tests / `iiqcheck`, not part of the app contract.
+#[doc(hidden)]
+pub fn preview_match(raw: &Image, preview: &Image) -> Result<(f64, f64)> {
+    let (Pixels::U16(r), Pixels::U8(p)) = (&raw.pixels, &preview.pixels) else {
+        return Err(Error::Unsupported("preview_match wants U16 raw, U8 preview".into()));
+    };
+    let (rw, rh, pw, ph) = (raw.width as usize, raw.height as usize, preview.width as usize, preview.height as usize);
+    if rw < pw || rh < ph {
+        return Err(Error::Unsupported("raw smaller than preview".into()));
+    }
+    let lin: Vec<f32> = (0..=0xffff)
+        .map(|i| {
+            let s = i as f32 / 65535.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        })
+        .collect();
+    let enc = |v: f32| 255.0 * if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let (mut mad, mut ho, mut hp) = (0f64, vec![0f64; 256], vec![0f64; 256]);
+    for y in 0..ph {
+        let (y0, y1) = (y * rh / ph, ((y + 1) * rh / ph).max(y * rh / ph + 1));
+        for x in 0..pw {
+            let (x0, x1) = (x * rw / pw, ((x + 1) * rw / pw).max(x * rw / pw + 1));
+            let mut s = [0f32; 3];
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    for (c, sc) in s.iter_mut().enumerate() {
+                        *sc += lin[r[(yy * rw + xx) * 3 + c] as usize];
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as f32;
+            let a = s.map(|v| enc(v / n));
+            let b: [f32; 3] = std::array::from_fn(|c| p[(y * pw + x) * 3 + c] as f32);
+            mad += (0..3).map(|c| (a[c] - b[c]).abs() as f64).sum::<f64>();
+            let luma = |v: [f32; 3]| (0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]).round().clamp(0.0, 255.0) as usize;
+            ho[luma(a)] += 1.0;
+            hp[luma(b)] += 1.0;
+        }
+    }
+    let n = (pw * ph) as f64;
+    let (mut ca, mut cb, mut emd) = (0f64, 0f64, 0f64);
+    for k in 0..256 {
+        ca += ho[k] / n;
+        cb += hp[k] / n;
+        emd += (ca - cb).abs();
+    }
+    Ok((mad / (n * 3.0), emd))
+}
+
 /// Text of `<key>…</key>` in an XMP packet. // ponytail: element form only, no attribute form.
 fn xmp<'a>(x: &'a str, key: &str) -> Option<&'a str> {
     let start = x.find(&format!("<{key}>"))? + key.len() + 2;
@@ -295,12 +347,16 @@ mod tests {
         let super::Pixels::U16(px) = &img.pixels else { panic!("expected U16") };
         let w = img.width as usize;
         let mean = px.iter().step_by(101).map(|&v| v as f64).sum::<f64>() / (px.len() / 101) as f64;
-        assert!((8000.0..30000.0).contains(&mean), "mean {mean}");
+        assert!((20000.0..45000.0).contains(&mean), "mean {mean}");
         // split col 5956 (sensor) = 5856 (active): the two columns around it must match.
         let col = |c: usize| (0..img.height as usize).map(|y| px[(y * w + c) * 3 + 1] as f64).sum::<f64>() / img.height as f64;
         let (a, b) = (col(5855), col(5857));
         assert!((a - b).abs() / a < 0.01, "seam: col 5855 {a} vs 5857 {b}");
         let half = super::decode_raw_half(p).unwrap();
         assert_eq!((half.width, half.height), (5832, 4375));
+        // Camera look vs embedded preview: this file measures MAD 5.43 / EMD 1.43 (8-bit levels);
+        // plain sRGB without the look was ~58 / ~59 on average.
+        let (mad, emd) = super::preview_match(&half, &super::read_preview(p).unwrap()).unwrap();
+        assert!(mad < 6.5 && emd < 2.5, "preview match: MAD {mad:.2} EMD {emd:.2}");
     }
 }

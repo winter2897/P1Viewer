@@ -1,5 +1,5 @@
 //! Bayer -> sRGB: WB, RCD demosaic (Luis Sanz Rodríguez, as in darktable/librtprocess),
-//! camera->sRGB matrix, sRGB gamma to U16. Tiled, parallel over row bands.
+//! camera->sRGB matrix, camera-look tone curve (sRGB-encoded) to U16. Tiled, parallel over row bands.
 
 use crate::raw::{fc, Cfa};
 use rayon::prelude::*;
@@ -10,21 +10,48 @@ const B: usize = 9; // RCD needs 9 px of context
 const EPS: f32 = 1e-5;
 const EPSSQ: f32 = 1e-10;
 
+/// "Camera look": linear sRGB -> sRGB-encoded output, at log2(linear) = -12, -11.75, … 0.
+/// Fitted (one curve for R, G, B) so the RAW matches the camera's embedded preview:
+/// ~1.5 stop lift + S-curve, white at linear ~0.42. Fitted on 104 frames of both sample
+/// folders (after vignetting + ISO gain), checked on 103 others; see `iiqcheck`.
+const LOOK: [f32; 49] = [
+    0.0079, 0.0079, 0.0079, 0.0079, 0.0079, 0.0079, 0.0079, 0.0079, 0.0096, 0.0118, 0.0146, 0.0184, 0.0238,
+    0.0307, 0.0392, 0.0495, 0.0624, 0.0779, 0.0955, 0.1152, 0.1367, 0.1604, 0.1865, 0.2159, 0.2487, 0.2847,
+    0.3242, 0.3680, 0.4153, 0.4662, 0.5188, 0.5732, 0.6294, 0.6840, 0.7357, 0.7856, 0.8306, 0.8708, 0.9056,
+    0.9360, 0.9628, 0.9820, 0.9964, 0.9999, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000,
+];
+fn look(v: f32) -> f32 {
+    if v <= 1.0 / 4096.0 {
+        return LOOK[0];
+    }
+    let t = (v.log2() + 12.0) * 4.0;
+    let i = (t as usize).min(LOOK.len() - 2);
+    let f = (t - i as f32).min(1.0);
+    LOOK[i] + f * (LOOK[i + 1] - LOOK[i])
+}
+
 struct Colour {
-    mul: [f32; 3], // wb / white
+    mul: [f32; 3], // wb * exposure / white
     m: [[f32; 3]; 3],
-    lut: Vec<u16>, // linear [0,1] in 1/65535 steps -> sRGB u16
+    lut: Vec<u16>, // linear [0,1] in 1/65535 steps -> output u16
+    vig: [f32; 2], // radial gain 1 + a r² + b r⁴, r = 1 at the corners
+    half_w: f32,
+    half_h: f32,
+    inv_d2: f32,
 }
 impl Colour {
     fn new(c: &Cfa) -> Self {
-        let lut = (0..=0xffff)
-            .map(|i| {
-                let v = i as f32 / 65535.0;
-                let s = if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
-                (s * 65535.0 + 0.5) as u16
-            })
-            .collect();
-        Colour { mul: c.wb.map(|g| g / c.white), m: c.cam_to_srgb, lut }
+        let lut = (0..=0xffff).map(|i| (look(i as f32 / 65535.0) * 65535.0 + 0.5) as u16).collect();
+        let (half_w, half_h) = (c.w as f32 / 2.0, c.h as f32 / 2.0);
+        let inv_d2 = 1.0 / (half_w * half_w + half_h * half_h);
+        Colour { mul: c.wb.map(|g| g * c.exposure / c.white), m: c.cam_to_srgb, lut, vig: c.vignette, half_w, half_h, inv_d2 }
+    }
+    /// Vignetting gain at active-area pixel centre (y, x).
+    #[inline(always)]
+    fn gain(&self, y: f32, x: f32) -> f32 {
+        let (dy, dx) = (y + 0.5 - self.half_h, x + 0.5 - self.half_w);
+        let r2 = (dx * dx + dy * dy) * self.inv_d2;
+        1.0 + r2 * (self.vig[0] + r2 * self.vig[1])
     }
     #[inline(always)]
     fn out(&self, r: f32, g: f32, b: f32, o: &mut [u16]) {
@@ -48,7 +75,8 @@ pub(crate) fn half(c: &Cfa) -> (usize, usize, Vec<u16>) {
                 let k = fc(r, cc);
                 s[k] += c.data[r * c.w + cc] as f32;
             }
-            let v: [f32; 3] = std::array::from_fn(|k| (s[k] * col.mul[k] * if k == 1 { 0.5 } else { 1.0 }).min(1.0));
+            let g = col.gain(2.0 * y as f32 + 0.5, 2.0 * x as f32 + 0.5);
+            let v: [f32; 3] = std::array::from_fn(|k| (s[k] * g * col.mul[k] * if k == 1 { 0.5 } else { 1.0 }).min(1.0));
             col.out(v[0], v[1], v[2], &mut o[x * 3..x * 3 + 3]);
         }
     });
@@ -101,14 +129,14 @@ impl Tile {
         let Tile { cfa, rgb, hv, hh, vh, lpf, pq } = self;
         let [r_, g_, b_] = rgb;
 
-        // Step 0: load, white balance, clip.
+        // Step 0: load, vignetting, white balance, clip.
         for i in 0..th {
             let sy = refl(y0 as isize + i as isize - B as isize, c.h);
             let row = &c.data[sy * c.w..(sy + 1) * c.w];
             for j in 0..tw {
                 let sx = refl(x0 as isize + j as isize - B as isize, c.w);
                 let k = color(i, j);
-                let v = (row[sx] as f32 * col.mul[k]).min(1.0);
+                let v = (row[sx] as f32 * col.mul[k] * col.gain(sy as f32, sx as f32)).min(1.0);
                 let idx = i * tw + j;
                 cfa[idx] = v;
                 r_[idx] = v;
