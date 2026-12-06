@@ -13,6 +13,8 @@ fn main() -> eframe::Result {
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
+        // Raises the 8192 px texture cap so a full 11664 px RAW fits one texture.
+        wgpu_options: pipeline::gpu::wgpu_configuration(),
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 920.0])
             .with_min_inner_size([760.0, 480.0])

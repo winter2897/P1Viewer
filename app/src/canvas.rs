@@ -1,76 +1,36 @@
-//! ALL image drawing goes through this module. Its functions mirror
-//! `pipeline::gpu::{init, upload, release, paint}` so the CTO can swap the
-//! egui-texture fallback below for the GPU pipeline by editing only this file.
-//!
-//! Fallback limitations (gone once `pipeline::gpu` lands): `adj` is ignored,
-//! no mipmaps (the app only shows the RAW texture when it is magnified, so
-//! that's fine), images larger than egui-wgpu's 8192 px texture limit are tiled.
+//! ALL image drawing goes through this module: images go to `pipeline::gpu`
+//! (Metal texture + mipmaps + live adjustments shader); thumbnails placeholders
+//! stay plain egui textures.
 
 use pipeline::gpu::{ImageId, View};
 use pipeline::Adjustments;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-/// Under egui-wgpu's default 8192 limit; 11664x8750 RAW = 3x3 tiles.
-const TILE: usize = 4096;
-
-struct Tex {
-    size: egui::Vec2,
-    /// (pixel rect inside the image, texture)
-    tiles: Vec<(egui::Rect, egui::TextureHandle)>,
-}
-
-static CTX: OnceLock<egui::Context> = OnceLock::new();
-static TEX: Mutex<Option<HashMap<ImageId, Tex>>> = Mutex::new(None);
+static RS: OnceLock<egui_wgpu::RenderState> = OnceLock::new();
 
 pub fn init(cc: &eframe::CreationContext) {
-    let _ = CTX.set(cc.egui_ctx.clone());
     if let Some(rs) = cc.wgpu_render_state.as_ref() {
         pipeline::gpu::init(rs);
+        let _ = RS.set(rs.clone());
     }
 }
 
 /// Upload (or replace) `id`. Safe to call from worker threads.
 pub fn upload(id: ImageId, img: &iiq::Image) {
-    let Some(ctx) = CTX.get() else { return };
-    let (w, h) = (img.width as usize, img.height as usize);
-    let mut tiles = Vec::new();
-    for ty in (0..h).step_by(TILE) {
-        for tx in (0..w).step_by(TILE) {
-            let (tw, th) = (TILE.min(w - tx), TILE.min(h - ty));
-            let mut px = Vec::with_capacity(tw * th);
-            for y in ty..ty + th {
-                let row = (y * w + tx) * 3;
-                match &img.pixels {
-                    iiq::Pixels::U8(p) => px.extend(p[row..row + tw * 3].chunks_exact(3).map(|c| egui::Color32::from_rgb(c[0], c[1], c[2]))),
-                    iiq::Pixels::U16(p) => px.extend(
-                        p[row..row + tw * 3].chunks_exact(3).map(|c| egui::Color32::from_rgb((c[0] >> 8) as u8, (c[1] >> 8) as u8, (c[2] >> 8) as u8)),
-                    ),
-                }
-            }
-            let tex = ctx.load_texture(format!("img{}-{tx}-{ty}", id.0), egui::ColorImage::new([tw, th], px), egui::TextureOptions::LINEAR);
-            tiles.push((egui::Rect::from_min_size(egui::pos2(tx as f32, ty as f32), egui::vec2(tw as f32, th as f32)), tex));
-        }
+    if let Some(rs) = RS.get() {
+        pipeline::gpu::upload(rs, id, img);
     }
-    let tex = Tex { size: egui::vec2(w as f32, h as f32), tiles };
-    TEX.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, tex);
 }
 
 pub fn release(id: ImageId) {
-    if let Some(m) = TEX.lock().unwrap().as_mut() {
-        m.remove(&id);
+    if let Some(rs) = RS.get() {
+        pipeline::gpu::release(rs, id);
     }
 }
 
 /// Draw `id` into `rect`. `view.scale` is in screen points per pixel of *this* image.
 pub fn paint(ui: &mut egui::Ui, rect: egui::Rect, id: ImageId, view: View, adj: &Adjustments) {
-    let _ = adj; // ponytail: fallback ignores adjustments; pipeline::gpu applies them.
-    let guard = TEX.lock().unwrap();
-    let Some(t) = guard.as_ref().and_then(|m| m.get(&id)) else { return };
-    let painter = ui.painter_at(rect);
-    for (px, tex) in &t.tiles {
-        paint_quad(&painter, rect, t.size, *px, tex.id(), view);
-    }
+    pipeline::gpu::paint(ui, rect, id, view, adj);
 }
 
 /// Draw a plain egui texture (thumbnail placeholder) with the same transform,
