@@ -62,6 +62,15 @@ pub struct Meta {
     pub file_size: u64,
     /// Phase One compression code (tag 0x10e). Samples are 6.
     pub compression: u32,
+    /// From the XMP packet (iXM aerial GPS). Degrees, north/east positive.
+    pub gps_latitude: Option<f64>,
+    pub gps_longitude: Option<f64>,
+    /// Metres above sea level.
+    pub gps_altitude: Option<f64>,
+    /// Camera attitude from XMP `Camera:Yaw/Pitch/Roll`, degrees.
+    pub yaw: Option<f64>,
+    pub pitch: Option<f64>,
+    pub roll: Option<f64>,
 }
 
 pub fn read_meta(path: impl AsRef<Path>) -> Result<Meta> {
@@ -74,10 +83,23 @@ pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
     Iiq::open(path.as_ref())?.preview()
 }
 
-/// Full-resolution demosaiced RAW. Not implemented yet (decoder session).
+mod develop;
+mod raw;
+
+/// Full-resolution RAW of the active area: calibrated, as-shot WB, RCD demosaic,
+/// camera->sRGB matrix, sRGB gamma. `Pixels::U16`, interleaved RGB.
 pub fn decode_raw(path: impl AsRef<Path>) -> Result<Image> {
-    let _ = path;
-    Err(Error::Unsupported("RAW decode not implemented yet".into()))
+    let c = raw::load(path.as_ref(), true)?;
+    let px = develop::full(&c);
+    Ok(Image { width: c.w as u32, height: c.h as u32, pixels: Pixels::U16(px) })
+}
+
+/// Half-size RAW (2x2 Bayer binning, no demosaic), same colour pipeline as
+/// `decode_raw`. Fast intermediate between the embedded preview and full RAW.
+pub fn decode_raw_half(path: impl AsRef<Path>) -> Result<Image> {
+    let c = raw::load(path.as_ref(), true)?;
+    let (w, h, px) = develop::half(&c);
+    Ok(Image { width: w as u32, height: h as u32, pixels: Pixels::U16(px) })
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +193,17 @@ impl Iiq {
         for t in &ifd0 {
             match t.tag {
                 0x10f => m.make = self.str_at(t.at, t.count as usize),
+                0x2bc => {
+                    let x = self.str_at(t.at, t.count as usize);
+                    m.gps_latitude = xmp(&x, "exif:GPSLatitude").and_then(gps_coord);
+                    m.gps_longitude = xmp(&x, "exif:GPSLongitude").and_then(gps_coord);
+                    m.gps_altitude = xmp(&x, "exif:GPSAltitude").and_then(rational).map(|a| {
+                        if xmp(&x, "exif:GPSAltitudeRef") == Some("1") { -a } else { a }
+                    });
+                    m.yaw = xmp(&x, "Camera:Yaw").and_then(|v| v.parse().ok());
+                    m.pitch = xmp(&x, "Camera:Pitch").and_then(|v| v.parse().ok());
+                    m.roll = xmp(&x, "Camera:Roll").and_then(|v| v.parse().ok());
+                }
                 0x110 => m.model = self.str_at(t.at, t.count as usize),
                 0x8769 => {
                     let (exif, _) = self.ifd(self.val(t)? as usize)?;
@@ -206,6 +239,26 @@ impl Iiq {
     }
 }
 
+/// Text of `<key>…</key>` in an XMP packet. // ponytail: element form only, no attribute form.
+fn xmp<'a>(x: &'a str, key: &str) -> Option<&'a str> {
+    let start = x.find(&format!("<{key}>"))? + key.len() + 2;
+    Some(&x[start..start + x[start..].find('<')?])
+}
+fn rational(v: &str) -> Option<f64> {
+    match v.split_once('/') {
+        Some((n, d)) => Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?).filter(|v| v.is_finite()),
+        None => v.parse().ok(),
+    }
+}
+/// XMP GPSCoordinate "DDD,MM.mmN" or "DDD,MM,SSN".
+fn gps_coord(v: &str) -> Option<f64> {
+    let (num, dir) = v.split_at(v.len().checked_sub(1)?);
+    let mut it = num.split(',').map(|p| p.parse::<f64>());
+    let (d, m, s) = (it.next()?.ok()?, it.next().unwrap_or(Ok(0.0)).ok()?, it.next().unwrap_or(Ok(0.0)).ok()?);
+    let deg = d + m / 60.0 + s / 3600.0;
+    Some(if matches!(dir, "S" | "W") { -deg } else { deg })
+}
+
 fn oob() -> Error {
     Error::Format("offset out of bounds".into())
 }
@@ -225,5 +278,29 @@ mod tests {
         assert_eq!(m.iso, Some(200));
         let img = super::read_preview(p).unwrap();
         assert_eq!((img.width, img.height), (1920, 1440));
+        assert!((m.gps_latitude.unwrap() - 10.840634).abs() < 1e-5);
+        assert!((m.gps_longitude.unwrap() - 106.811945).abs() < 1e-5);
+        assert!((m.gps_altitude.unwrap() - 50.649).abs() < 1e-9);
+    }
+
+    /// Full RAW decode: size, plausible brightness, no seam at the sensor split column.
+    #[test]
+    fn sample_decode_raw() {
+        let p = "/Users/haiquan/UDT/PhaseOne/P1/100PHASE/P0041706.IIQ";
+        if !std::path::Path::new(p).exists() {
+            return;
+        }
+        let img = super::decode_raw(p).unwrap();
+        assert_eq!((img.width, img.height), (11664, 8750));
+        let super::Pixels::U16(px) = &img.pixels else { panic!("expected U16") };
+        let w = img.width as usize;
+        let mean = px.iter().step_by(101).map(|&v| v as f64).sum::<f64>() / (px.len() / 101) as f64;
+        assert!((8000.0..30000.0).contains(&mean), "mean {mean}");
+        // split col 5956 (sensor) = 5856 (active): the two columns around it must match.
+        let col = |c: usize| (0..img.height as usize).map(|y| px[(y * w + c) * 3 + 1] as f64).sum::<f64>() / img.height as f64;
+        let (a, b) = (col(5855), col(5857));
+        assert!((a - b).abs() / a < 0.01, "seam: col 5855 {a} vs 5857 {b}");
+        let half = super::decode_raw_half(p).unwrap();
+        assert_eq!((half.width, half.height), (5832, 4375));
     }
 }
