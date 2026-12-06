@@ -7,6 +7,9 @@ edition = "2021"
 name = "P1Viewer"
 path = "src/main.rs"
 
+[build-dependencies]
+winresource = "0.1"   # used by build.rs only when targeting Windows
+
 [dependencies]
 iiq.workspace = true
 pipeline.workspace = true

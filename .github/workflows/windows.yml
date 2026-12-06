@@ -1,0 +1,71 @@
+name: Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # gh release upload on tag pushes
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace # sample-file tests skip when the IIQ samples are absent
+
+      - name: Build
+        run: cargo build --release -p p1viewer
+
+      - name: Version
+        id: ver
+        run: |
+          $v = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'p1viewer').version
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Installer (Inno Setup)
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" packaging\windows\P1Viewer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path target\release\P1Viewer.exe, LICENSE, README.md -DestinationPath "dist\P1Viewer-$v-windows-x64.zip"
+          Copy-Item "target\installer\P1Viewer-$v-Setup.exe" dist\
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: P1Viewer-${{ steps.ver.outputs.version }}-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE) {
+            gh release create $env:TAG --verify-tag --generate-notes
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release upload $env:TAG (Get-ChildItem dist).FullName --clobber

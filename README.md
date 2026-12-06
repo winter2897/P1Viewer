@@ -4,12 +4,13 @@
 
 # P1Viewer
 
-**A fast, native macOS viewer for Phase One IIQ RAW images.**
+**A fast, native macOS & Windows viewer for Phase One IIQ RAW images.**
 
 Browse hundreds of 100-megapixel aerial frames instantly, inspect every pixel of the RAW,<br>
 adjust non-destructively on the GPU, and pin notes on anything that looks wrong.
 
 [![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)](#install)
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#windows)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-native-0A84FF)](#performance)
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-B7410E?logo=rust&logoColor=white)](#build-from-source)
 [![Metal](https://img.shields.io/badge/GPU-Metal%20%2F%20wgpu-8E8E93)](#architecture)
@@ -136,12 +137,21 @@ Found a file that doesn't open? Please [open an issue](https://github.com/winter
 
 ## Install
 
+### macOS
+
 1. Download `P1Viewer.dmg` from [Releases](https://github.com/winter2897/P1Viewer/releases), or [build it yourself](#build-from-source).
 2. Open the DMG and drag **P1Viewer** into **Applications**.
 3. First launch: the app is ad-hoc signed, so **right-click → Open** once and confirm.
 4. Optional: to make P1Viewer the default for IIQ files, select any `.IIQ` in Finder → **Get Info** → **Open with: P1Viewer** → **Change All…**
 
 Requires macOS 13 or later on Apple Silicon.
+
+### Windows
+
+1. Download `P1Viewer-<version>-Setup.exe` (installer: Start-menu entry, *Open with* for `.IIQ`) or the portable `P1Viewer-<version>-windows-x64.zip` from [Releases](https://github.com/winter2897/P1Viewer/releases).
+2. The build is unsigned, so SmartScreen may warn on first run: **More info → Run anyway**.
+
+Requires Windows 10 or 11 (x64) with a DirectX 12 or Vulkan capable GPU.
 
 ## Keyboard shortcuts
 
