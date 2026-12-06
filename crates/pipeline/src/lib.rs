@@ -98,34 +98,44 @@ impl Adjustments {
 /// Pixel size of what `gpu::paint` / `export` show for a `w`x`h` source:
 /// the crop region if any, else the full size. With a crop, `gpu::View`
 /// scale/offset refer to this region (its centre is the view centre).
+/// The crop is ordered and clamped to 0..=1 first.
 pub fn output_size(w: u32, h: u32, adj: &Adjustments) -> (u32, u32) {
-    match adj.crop {
-        Some([x0, y0, x1, y1]) => ((((x1 - x0).abs() * w as f32).round() as u32).max(1), (((y1 - y0).abs() * h as f32).round() as u32).max(1)),
+    match color::crop_rect(adj) {
+        Some([x0, y0, x1, y1]) => ((((x1 - x0) * w as f32).round() as u32).max(1), (((y1 - y0) * h as f32).round() as u32).max(1)),
         None => (w, h),
     }
 }
 
 
 /// CPU path for export (same math as the GPU shader, rayon over rows).
-/// Output has the input's size and sample type. An unreadable LUT is skipped
-/// (`export` reports it as an error instead).
+/// Output is `output_size(w, h, adj)` with the input's sample type. An
+/// unreadable LUT is skipped (`export` reports it as an error instead).
 pub fn apply_cpu(img: &iiq::Image, adj: &Adjustments) -> iiq::Image {
-    let (w, h) = (img.width, img.height);
-    let p = color::Params::new(adj, w, h);
+    let (ow, oh) = output_size(img.width, img.height, adj);
+    render(img, adj, ow, oh)
+}
+
+/// `apply_cpu` sampled onto an `ow`x`oh` output grid.
+fn render(img: &iiq::Image, adj: &Adjustments, ow: u32, oh: u32) -> iiq::Image {
+    let p = color::Params::new(adj, img.width, img.height);
     let curve = color::curve_table(&adj.curves);
     let lut = adj.lut.as_deref().and_then(|l| color::cube_cached(l).map_err(|e| eprintln!("pipeline: LUT ignored: {e}")).ok());
-    let k = Kernel { p: &p, curve: curve.as_deref(), lut: lut.as_deref(), w, h };
+    let k = Kernel { p: &p, curve: curve.as_deref(), lut: lut.as_deref(), sw: img.width, sh: img.height, w: ow, h: oh };
     let pixels = match &img.pixels {
         iiq::Pixels::U8(v) => iiq::Pixels::U8(k.run(v, 255.0, |x| x as usize, |f| f as u8)),
         iiq::Pixels::U16(v) => iiq::Pixels::U16(k.run(v, 65535.0, |x| x as usize, |f| f as u16)),
     };
-    iiq::Image { width: w, height: h, pixels }
+    iiq::Image { width: ow, height: oh, pixels }
 }
 
 struct Kernel<'a> {
     p: &'a color::Params,
     curve: Option<&'a [[f32; 4]]>,
     lut: Option<&'a Cube>,
+    /// Source size.
+    sw: u32,
+    sh: u32,
+    /// Output size.
     w: u32,
     h: u32,
 }
@@ -134,22 +144,24 @@ impl Kernel<'_> {
     fn run<T: Copy + Send + Sync + Default>(&self, src: &[T], max: f32, idx: impl Fn(T) -> usize + Sync, from: impl Fn(f32) -> T + Sync) -> Vec<T> {
         use rayon::prelude::*;
         let (w, h) = (self.w as usize, self.h as usize);
+        let (sw, sh) = (self.sw as usize, self.sh as usize);
+        let identity = self.p.geom_identity && (sw, sh) == (w, h);
         let decode: Vec<f32> = (0..=max as usize).map(|i| srgb_to_linear(i as f32 / max)).collect();
         let mut out = vec![T::default(); w * h * 3];
         out.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
             for x in 0..w {
-                let lin = if self.p.geom_identity {
+                let lin = if identity {
                     let s = &src[(y * w + x) * 3..][..3];
                     [decode[idx(s[0])], decode[idx(s[1])], decode[idx(s[2])]]
                 } else {
                     // Bilinear on encoded values, clamp-to-edge: what the GPU sampler does.
                     let (su, sv) = self.p.map_uv((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-                    let (fx, fy) = (su * w as f32 - 0.5, sv * h as f32 - 0.5);
+                    let (fx, fy) = (su * sw as f32 - 0.5, sv * sh as f32 - 0.5);
                     let (x0, y0) = (fx.floor(), fy.floor());
                     let (tx, ty) = (fx - x0, fy - y0);
-                    let cx = |d: f32| ((x0 + d).max(0.0) as usize).min(w - 1);
-                    let cy = |d: f32| ((y0 + d).max(0.0) as usize).min(h - 1);
-                    let at = |xx: usize, yy: usize, c: usize| idx(src[(yy * w + xx) * 3 + c]) as f32;
+                    let cx = |d: f32| ((x0 + d).max(0.0) as usize).min(sw - 1);
+                    let cy = |d: f32| ((y0 + d).max(0.0) as usize).min(sh - 1);
+                    let at = |xx: usize, yy: usize, c: usize| idx(src[(yy * sw + xx) * 3 + c]) as f32;
                     std::array::from_fn(|c| {
                         let top = at(cx(0.0), cy(0.0), c) * (1.0 - tx) + at(cx(1.0), cy(0.0), c) * tx;
                         let bot = at(cx(0.0), cy(1.0), c) * (1.0 - tx) + at(cx(1.0), cy(1.0), c) * tx;
@@ -223,23 +235,26 @@ pub enum ExportFormat {
     Png,
 }
 
-/// Apply `adj`, optionally downscale so the long edge <= `max_edge` (Lanczos3,
-/// done first so the adjustments run on fewer pixels), write `path` atomically
-/// (temp file in the same folder, then rename). PNG keeps the source bit depth.
+/// Apply `adj` (output is `output_size` pixels), optionally downscale so the
+/// long edge <= `max_edge` (the source is Lanczos3-downscaled first so the
+/// adjustments run on fewer pixels; the result is exactly `output_size` scaled to
+/// `max_edge`), write `path` atomically (temp file in the same folder, then
+/// rename). PNG keeps the source bit depth.
 pub fn export(img: &iiq::Image, adj: &Adjustments, path: &Path, fmt: ExportFormat, max_edge: Option<u32>) -> Result<(), String> {
     if let Some(l) = &adj.lut {
         color::cube_cached(l)?;
     }
-    let long = img.width.max(img.height);
-    let src = match max_edge {
-        Some(m) if m > 0 && long > m => {
-            let s = m as f64 / long as f64;
-            let (nw, nh) = (((img.width as f64 * s).round() as u32).max(1), ((img.height as f64 * s).round() as u32).max(1));
-            from_dynamic(to_dynamic(img.clone()).resize_exact(nw, nh, image::imageops::FilterType::Lanczos3))
+    let (ow, oh) = output_size(img.width, img.height, adj);
+    let out = match max_edge {
+        Some(m) if m > 0 && ow.max(oh) > m => {
+            let s = m as f64 / ow.max(oh) as f64;
+            let sc = |v: u32| ((v as f64 * s).round() as u32).max(1);
+            let small = from_dynamic(to_dynamic(img.clone()).resize_exact(sc(img.width), sc(img.height), image::imageops::FilterType::Lanczos3));
+            render(&small, adj, sc(ow), sc(oh))
         }
-        _ => img.clone(),
+        _ => render(img, adj, ow, oh),
     };
-    let out = to_dynamic(apply_cpu(&src, adj));
+    let out = to_dynamic(out);
     let name = path.file_name().ok_or("export path has no file name")?.to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.p1v-tmp"));
     let write = || -> Result<(), Box<dyn std::error::Error>> {
@@ -339,6 +354,25 @@ mod tests {
     }
 
     #[test]
+    fn crop_is_sub_image() {
+        let img = iiq::Image { width: 100, height: 50, pixels: iiq::Pixels::U8((0..100 * 50 * 3).map(|i| (i * 7 % 251) as u8).collect()) };
+        // Reversed corners get ordered; pixel-aligned crop = exact copy of the region.
+        let adj = Adjustments { crop: Some([0.9, 0.8, 0.2, 0.1]), ..Default::default() };
+        assert_eq!(output_size(100, 50, &adj), (70, 35));
+        let out = apply_cpu(&img, &adj);
+        let (iiq::Pixels::U8(a), iiq::Pixels::U8(b)) = (&img.pixels, &out.pixels) else { panic!() };
+        assert_eq!((out.width, out.height), (70, 35));
+        for y in 0..35 {
+            for x in 0..70 {
+                for c in 0..3 {
+                    let (s, o) = (a[((y + 5) * 100 + x + 20) * 3 + c] as i32, b[(y * 70 + x) * 3 + c] as i32);
+                    assert!((s - o).abs() <= 1, "({x},{y})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn exposure_plus_one_doubles_linear() {
         let img = ramp16();
         let out = apply_cpu(&img, &Adjustments { exposure: 1.0, ..Default::default() });
@@ -426,6 +460,13 @@ mod tests {
             assert_eq!((back.width(), back.height()), (48, 15));
         }
         assert!(matches!(image::open(dir.join("a.tif")).unwrap(), image::DynamicImage::ImageRgb16(_)));
+        // Crop: exactly output_size without max_edge, scaled to max_edge with it.
+        let crop = Adjustments { crop: Some([0.1, 0.0, 0.6, 0.9]), angle: 5.0, ..Default::default() };
+        let (ow, oh) = output_size(img.width, img.height, &crop);
+        export(&img, &crop, &dir.join("c.png"), ExportFormat::Png, None).unwrap();
+        assert_eq!(image::image_dimensions(dir.join("c.png")).unwrap(), (ow, oh));
+        export(&img, &crop, &dir.join("c.png"), ExportFormat::Png, Some(20)).unwrap();
+        assert_eq!(image::image_dimensions(dir.join("c.png")).unwrap(), (20, (oh as f64 * 20.0 / ow as f64).round() as u32));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
