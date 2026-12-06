@@ -1,0 +1,1118 @@
+//! App state + all chrome (title breadcrumb, toolbars, status, filmstrip, grid,
+//! info, dialogs). Image pixels are drawn only via `canvas`.
+
+use crate::adjust::{self, AdjustUi};
+use crate::canvas;
+use crate::loader::{self, Done, Job, Loader};
+use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui_phosphor::regular as ph;
+use pipeline::gpu::{ImageId, View};
+use pipeline::{Adjustments, ExportFormat};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(25, 25, 25, 217); // #1E1E1E @ 85%
+const BAR: Color32 = Color32::from_rgba_premultiplied(48, 48, 50, 200);
+const GOLD: Color32 = Color32::from_rgb(232, 182, 62);
+const CACHE: usize = 10;
+const PREFETCH: usize = 3;
+const TITLE_H: f32 = 30.0;
+const FILM_H: f32 = 76.0;
+const STATUS_H: f32 = 24.0;
+const SLIDE_SECS: f64 = 3.0;
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn glass(radius: u8) -> egui::Frame {
+    egui::Frame::new().fill(GLASS).stroke(Stroke::new(1.0, Color32::from_white_alpha(20))).corner_radius(radius)
+}
+
+struct Cached {
+    id: ImageId,
+    size: Vec2,
+    meta: iiq::Meta,
+    adj: Adjustments,
+    used: u64,
+}
+
+enum Raw {
+    Loading,
+    Ready(ImageId, Vec2),
+    Failed(String),
+}
+
+struct ExportDlg {
+    fmt: usize,
+    quality: u8,
+    max_edge: u32,
+}
+
+pub struct App {
+    loader: Loader,
+    dir: Option<PathBuf>,
+    files: Vec<PathBuf>,
+    idx: usize,
+    recent: Vec<PathBuf>,
+    cache: HashMap<PathBuf, Cached>,
+    tick: u64,
+    pending: HashSet<PathBuf>,
+    errors: HashMap<PathBuf, String>,
+    thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    raw: Option<(PathBuf, Raw)>,
+    /// Screen points per full-res pixel; None = fit.
+    zoom: Option<f32>,
+    offset: Vec2,
+    turns: u8,
+    last_fit: f32,
+    /// Live (unapplied) adjustments for `adj_for`.
+    adj: Adjustments,
+    adj_for: Option<PathBuf>,
+    adjust_ui: AdjustUi,
+    show_adjust: bool,
+    show_info: bool,
+    filmstrip: bool,
+    grid: bool,
+    grid_cols: usize,
+    grid_scroll: bool,
+    slideshow: Option<f64>,
+    export: Option<ExportDlg>,
+    confirm_trash: Option<PathBuf>,
+    toast: Option<(String, f64)>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, arg: Option<PathBuf>) -> Self {
+        let recent: Vec<PathBuf> = cc.storage.and_then(|s| eframe::get_value(s, "recent")).unwrap_or_default();
+        let filmstrip = cc.storage.and_then(|s| eframe::get_value(s, "filmstrip")).unwrap_or(false);
+        let mut app = App {
+            loader: Loader::new(cc.egui_ctx.clone()),
+            dir: None,
+            files: Vec::new(),
+            idx: 0,
+            recent,
+            cache: HashMap::new(),
+            tick: 0,
+            pending: HashSet::new(),
+            errors: HashMap::new(),
+            thumbs: HashMap::new(),
+            raw: None,
+            zoom: None,
+            offset: Vec2::ZERO,
+            turns: 0,
+            last_fit: 1.0,
+            adj: Adjustments::default(),
+            adj_for: None,
+            adjust_ui: AdjustUi::default(),
+            show_adjust: false,
+            show_info: false,
+            filmstrip,
+            grid: false,
+            grid_cols: 1,
+            grid_scroll: false,
+            slideshow: None,
+            export: None,
+            confirm_trash: None,
+            toast: None,
+        };
+        if let Some(p) = arg {
+            app.open(p);
+        }
+        app
+    }
+
+    fn current(&self) -> Option<&PathBuf> {
+        self.files.get(self.idx)
+    }
+
+    // --- navigation & loading ------------------------------------------------
+
+    fn open(&mut self, p: PathBuf) {
+        let job = if p.is_dir() {
+            Job::List { dir: p, select: None }
+        } else {
+            match p.parent() {
+                Some(d) => Job::List { dir: d.to_path_buf(), select: Some(p) },
+                None => return,
+            }
+        };
+        self.loader.push(job, true);
+    }
+
+    fn go(&mut self, i: usize) {
+        if self.files.is_empty() {
+            return;
+        }
+        let i = i.min(self.files.len() - 1);
+        if self.dirty() {
+            self.toast("Unapplied adjustments discarded");
+        }
+        self.idx = i;
+        self.zoom = None;
+        self.offset = Vec2::ZERO;
+        self.turns = 0;
+        self.adj_for = None;
+        self.grid_scroll = true;
+        if let Some((p, Raw::Ready(id, _))) = &self.raw {
+            if Some(p) != self.files.get(i) {
+                canvas::release(*id);
+            }
+        }
+        if self.raw.as_ref().is_some_and(|(p, _)| Some(p) != self.files.get(i)) {
+            self.raw = None;
+        }
+        self.request_window();
+    }
+
+    fn step(&mut self, d: isize) {
+        let n = self.files.len() as isize;
+        if n > 0 {
+            self.go((self.idx as isize + d).clamp(0, n - 1) as usize);
+        }
+    }
+
+    /// Current + ±PREFETCH previews, nearest first; drop queued previews outside the window; evict LRU.
+    fn request_window(&mut self) {
+        let n = self.files.len();
+        let mut want = vec![self.idx];
+        for d in 1..=PREFETCH {
+            if self.idx + d < n {
+                want.push(self.idx + d);
+            }
+            if self.idx >= d {
+                want.push(self.idx - d);
+            }
+        }
+        let want: Vec<PathBuf> = want.into_iter().map(|i| self.files[i].clone()).collect();
+        let keep: HashSet<&PathBuf> = want.iter().collect();
+        for j in self.loader.retain(|j| !matches!(j, Job::Preview(p) if !keep.contains(p))) {
+            if let Job::Preview(p) = j {
+                self.pending.remove(&p);
+            }
+        }
+        for p in want.iter().rev() {
+            if !self.cache.contains_key(p) && !self.pending.contains(p) && !self.errors.contains_key(p) {
+                self.pending.insert(p.clone());
+                self.loader.push(Job::Preview(p.clone()), true);
+            }
+        }
+        if self.cache.len() > CACHE {
+            let mut old: Vec<(u64, PathBuf)> = self.cache.iter().filter(|(p, _)| !keep.contains(p)).map(|(p, c)| (c.used, p.clone())).collect();
+            old.sort();
+            for (_, p) in old.into_iter().take(self.cache.len() - CACHE) {
+                if let Some(c) = self.cache.remove(&p) {
+                    canvas::release(c.id);
+                }
+            }
+        }
+    }
+
+    fn thumb(&mut self, p: &Path) -> Option<egui::TextureHandle> {
+        if !self.thumbs.contains_key(p) {
+            self.thumbs.insert(p.to_path_buf(), None);
+            self.loader.push(Job::Thumb(p.to_path_buf()), false);
+        }
+        self.thumbs.get(p).cloned().flatten()
+    }
+
+    fn saved_adj(&self) -> Option<&Adjustments> {
+        self.current().and_then(|p| self.cache.get(p)).map(|c| &c.adj)
+    }
+
+    fn dirty(&self) -> bool {
+        self.adj_for.is_some() && self.saved_adj().is_some_and(|s| *s != self.adj)
+    }
+
+    fn toast(&mut self, s: impl Into<String>) {
+        self.toast = Some((s.into(), f64::NAN)); // expiry set when first drawn
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.loader.rx.try_recv() {
+            match done {
+                Done::Listed { dir, files, select } => {
+                    if files.is_empty() {
+                        self.toast(format!("No images in {}", dir.display()));
+                        continue;
+                    }
+                    if self.dir.as_ref() != Some(&dir) {
+                        self.thumbs.clear();
+                    }
+                    self.recent.retain(|d| d != &dir);
+                    self.recent.insert(0, dir.clone());
+                    self.recent.truncate(10);
+                    self.dir = Some(dir);
+                    self.files = files;
+                    self.adj_for = None;
+                    let i = select.and_then(|s| self.files.iter().position(|f| *f == s)).unwrap_or(0);
+                    self.idx = usize::MAX; // force reset
+                    self.go(i);
+                }
+                Done::Preview(p, r) => {
+                    self.pending.remove(&p);
+                    match r {
+                        Ok(l) => {
+                            self.tick += 1;
+                            if let Some(old) = self.cache.insert(p, Cached { id: l.id, size: l.size, meta: l.meta, adj: l.adj, used: self.tick }) {
+                                canvas::release(old.id);
+                            }
+                        }
+                        Err(e) => {
+                            self.errors.insert(p, e);
+                        }
+                    }
+                }
+                Done::Thumb(p, t) => {
+                    if self.thumbs.contains_key(&p) {
+                        self.thumbs.insert(p, t);
+                    }
+                }
+                Done::Raw(p, r) => match (&self.raw, r) {
+                    (Some((cur, Raw::Loading)), r) if *cur == p => {
+                        self.raw = Some((p, r.map_or_else(Raw::Failed, |(id, s)| Raw::Ready(id, s))));
+                    }
+                    (_, Ok((id, _))) => canvas::release(id),
+                    _ => {}
+                },
+                Done::Exported(r) => self.toast(r.unwrap_or_else(|e| format!("Export failed: {e}"))),
+                Done::Saved(p, r) => match r {
+                    Ok(a) => {
+                        if let Some(c) = self.cache.get_mut(&p) {
+                            c.adj = a;
+                        }
+                        self.toast("Adjustments saved");
+                    }
+                    Err(e) => self.toast(format!("Could not save adjustments: {e}")),
+                },
+                Done::Trashed(p, r) => match r {
+                    Ok(()) => {
+                        if let Some(c) = self.cache.remove(&p) {
+                            canvas::release(c.id);
+                        }
+                        self.thumbs.remove(&p);
+                        if let Some(i) = self.files.iter().position(|f| *f == p) {
+                            self.files.remove(i);
+                            self.adj_for = None;
+                            let i = self.idx.min(self.files.len().saturating_sub(1));
+                            self.idx = usize::MAX;
+                            self.go(i);
+                        }
+                        self.toast(format!("Moved {} to Trash", name(&p)));
+                    }
+                    Err(e) => self.toast(format!("Move to Trash failed: {e}")),
+                },
+            }
+        }
+        // Sync the live adjustments when the current image's sidecar arrives.
+        if let Some(p) = self.current().cloned() {
+            if self.adj_for.as_ref() != Some(&p) {
+                if let Some(c) = self.cache.get(&p) {
+                    self.adj = c.adj.clone();
+                    self.adj_for = Some(p);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(p) = crate::macos::take_opened().pop() {
+            self.open(p);
+        }
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| Some(f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()))) {
+            self.open(p);
+        }
+    }
+
+    // --- zoom -----------------------------------------------------------------
+
+    fn full_size(&self) -> Option<Vec2> {
+        let p = self.current()?;
+        if let Some(c) = self.cache.get(p) {
+            return Some(if c.meta.width > 0 { vec2(c.meta.width as f32, c.meta.height as f32) } else { c.size });
+        }
+        self.thumbs.get(p).cloned().flatten().map(|t| t.resolution_vec2())
+    }
+
+    fn scale(&self) -> f32 {
+        self.zoom.unwrap_or(self.last_fit)
+    }
+
+    fn zoom_to(&mut self, s: f32, at: Option<Pos2>, rect: Rect) {
+        let old = self.scale();
+        let s = s.clamp(self.last_fit.min(0.02), 16.0);
+        let p = at.unwrap_or(rect.center());
+        self.offset = (p - rect.center()) - (p - rect.center() - self.offset) * (s / old);
+        self.zoom = Some(s);
+    }
+
+    fn one_to_one(&self, ctx: &egui::Context) -> f32 {
+        1.0 / ctx.pixels_per_point()
+    }
+
+    fn toggle_fit(&mut self, ctx: &egui::Context, at: Option<Pos2>, rect: Rect) {
+        if self.zoom.is_none() || (self.scale() - self.last_fit).abs() < 1e-4 {
+            self.zoom_to(self.one_to_one(ctx), at, rect);
+        } else {
+            self.zoom = None;
+            self.offset = Vec2::ZERO;
+        }
+    }
+
+    // --- frame ----------------------------------------------------------------
+
+    fn keys(&mut self, ctx: &egui::Context, img_rect: Rect) {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() {
+            return;
+        }
+        let cmd = Modifiers::COMMAND;
+        let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
+        let (mut next, mut prev, mut up, mut down) = (0, 0, 0, 0);
+        let k = |m: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
+        let open_folder = k(shift_cmd, Key::O);
+        let open_file = k(cmd, Key::O);
+        let export = k(cmd, Key::E);
+        let trash = k(cmd, Key::Backspace) || k(cmd, Key::Delete);
+        let zin = k(cmd, Key::Plus) || k(cmd, Key::Equals);
+        let zout = k(cmd, Key::Minus);
+        let fit = k(cmd, Key::Num0);
+        let space = k(Modifiers::NONE, Key::Space);
+        let full = k(Modifiers::NONE, Key::F);
+        let info = k(Modifiers::NONE, Key::I);
+        let adjust = k(Modifiers::NONE, Key::E);
+        let grid = k(Modifiers::NONE, Key::G);
+        let rot = k(Modifiers::NONE, Key::R);
+        let esc = k(Modifiers::NONE, Key::Escape);
+        let enter = k(Modifiers::NONE, Key::Enter);
+        let home = k(Modifiers::NONE, Key::Home);
+        let end = k(Modifiers::NONE, Key::End);
+        ctx.input_mut(|i| {
+            next = i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight) as isize;
+            prev = i.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft) as isize;
+            down = i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as isize;
+            up = i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
+        });
+        if open_file {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+                self.open(p);
+            }
+        }
+        if open_folder {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                self.open(p);
+            }
+        }
+        let grid_step = if self.grid { (down - up) * self.grid_cols as isize } else { 0 };
+        if next - prev + grid_step != 0 {
+            self.slideshow = None;
+            self.step(next - prev + grid_step);
+        }
+        if home {
+            self.go(0);
+        }
+        if end {
+            self.go(usize::MAX);
+        }
+        if export && self.current().is_some() {
+            self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
+        }
+        if trash {
+            self.confirm_trash = self.current().cloned();
+        }
+        if zin {
+            self.zoom_to(self.scale() * 1.25, None, img_rect);
+        }
+        if zout {
+            self.zoom_to(self.scale() / 1.25, None, img_rect);
+        }
+        if fit {
+            self.zoom = None;
+            self.offset = Vec2::ZERO;
+        }
+        if space && !self.grid {
+            self.toggle_fit(ctx, None, img_rect);
+        }
+        if full {
+            let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+        }
+        if info {
+            self.show_info = !self.show_info;
+        }
+        if adjust {
+            self.show_adjust = !self.show_adjust;
+        }
+        if grid || (enter && self.grid) {
+            self.grid = !self.grid;
+            self.grid_scroll = true;
+        }
+        if rot {
+            self.turns = (self.turns + 1) % 4;
+        }
+        if esc {
+            if self.slideshow.is_some() {
+                self.slideshow = None;
+            } else if self.grid {
+                self.grid = false;
+            } else if ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+        }
+    }
+
+    fn viewer(&mut self, ui: &mut Ui, rect: Rect) {
+        let resp = ui.interact(rect, Id::unique("canvas"), Sense::click_and_drag());
+        let Some(path) = self.current().cloned() else {
+            self.empty_state(ui, rect);
+            return;
+        };
+        let Some(full) = self.full_size() else {
+            if let Some(e) = self.errors.get(&path) {
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("{}  Can't open {}\n{e}", ph::WARNING, name(&path)), FontId::proportional(14.0), Color32::from_gray(170));
+            }
+            return;
+        };
+        let turned = if self.turns % 2 == 1 { vec2(full.y, full.x) } else { full };
+        self.last_fit = (rect.width() / turned.x).min(rect.height() / turned.y);
+
+        // input
+        if resp.hovered() {
+            let (zd, scroll, pos) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+            let f = zd * (scroll.y * 0.004).exp();
+            if (f - 1.0).abs() > 1e-4 {
+                self.zoom_to(self.scale() * f, pos, rect);
+            }
+        }
+        if resp.dragged() {
+            if self.zoom.is_none() {
+                self.zoom = Some(self.last_fit);
+            }
+            self.offset += resp.drag_delta();
+        }
+        if resp.double_clicked() {
+            self.toggle_fit(ui.ctx(), resp.interact_pointer_pos(), rect);
+        }
+        let s = self.scale();
+        let half = ((turned * s - rect.size()) / 2.0).max(Vec2::ZERO);
+        self.offset = self.offset.clamp(-half, half);
+        if resp.dragged() || resp.hovered() && self.zoom.is_some() {
+            ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
+
+        // draw
+        let view = |size: Vec2| View { scale: s * full.x / size.x, offset: self.offset, quarter_turns: self.turns };
+        let adj = if self.adjust_ui.compare { Adjustments::default() } else { self.adj.clone() };
+        let ppp = ui.ctx().pixels_per_point();
+        let mut hint = None;
+        if let Some(c) = self.cache.get_mut(&path) {
+            self.tick += 1;
+            c.used = self.tick;
+            let (cid, csize) = (c.id, c.size);
+            let magnified = self.zoom.is_some() && s > self.last_fit * 1.01 && s * full.x / csize.x * ppp > 1.01 && full.x > csize.x + 1.0;
+            match (&self.raw, magnified) {
+                (Some((p, Raw::Ready(id, size))), true) if *p == path => canvas::paint(ui, rect, *id, view(*size), &adj),
+                _ => canvas::paint(ui, rect, cid, view(csize), &adj),
+            }
+            if magnified {
+                match &self.raw {
+                    None => {
+                        self.raw = Some((path.clone(), Raw::Loading));
+                        self.loader.push(Job::Raw(path.clone()), true);
+                    }
+                    Some((_, Raw::Loading)) => hint = Some(format!("{}  Loading full resolution…", ph::SPINNER_GAP)),
+                    Some((_, Raw::Failed(e))) => hint = Some(format!("Preview resolution · full RAW unavailable ({e})")),
+                    _ => {}
+                }
+            }
+        } else if let Some(t) = self.thumb(&path) {
+            canvas::paint_placeholder(ui, rect, t.id(), full, View { scale: s, offset: self.offset, quarter_turns: self.turns });
+        }
+        if let Some(h) = hint {
+            let pos = pos2(rect.center().x, rect.bottom() - STATUS_H - 86.0);
+            pill_text(ui, pos, &h);
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui, rect: Rect) {
+        let c = rect.center();
+        ui.painter().text(c - vec2(0.0, 60.0), Align2::CENTER_CENTER, ph::IMAGES, FontId::proportional(48.0), Color32::from_gray(90));
+        ui.painter().text(c - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Open a Phase One IIQ file or folder", semibold(16.0), Color32::from_gray(210));
+        ui.painter().text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "or drop it on this window", FontId::proportional(12.5), Color32::from_gray(130));
+        let b1 = Rect::from_center_size(c + vec2(-70.0, 50.0), vec2(124.0, 30.0));
+        let b2 = b1.translate(vec2(140.0, 0.0));
+        if text_button(ui, b1, "Open File…", true).clicked() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+                self.open(p);
+            }
+        }
+        if text_button(ui, b2, "Open Folder…", false).clicked() {
+            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                self.open(p);
+            }
+        }
+        let recent: Vec<PathBuf> = self.recent.iter().take(5).cloned().collect();
+        for (i, d) in recent.into_iter().enumerate() {
+            let r = Rect::from_center_size(c + vec2(0.0, 100.0 + i as f32 * 22.0), vec2(320.0, 20.0));
+            let resp = ui.interact(r, Id::unique(("recent", i)), Sense::click());
+            let col = if resp.hovered() { Color32::WHITE } else { Color32::from_gray(140) };
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  {}", ph::FOLDER_SIMPLE, d.display()), FontId::proportional(12.0), col);
+            if resp.clicked() {
+                self.open(d);
+            }
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut Ui, full: Rect) {
+        // Drag the window from the title strip; double-click zooms (native behaviour).
+        let strip = Rect::from_min_size(full.min, vec2(full.width(), TITLE_H));
+        let r = ui.interact(strip, Id::unique("titlebar"), Sense::click_and_drag());
+        if r.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if r.double_clicked() {
+            let m = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!m));
+        }
+        // soft gradient so the breadcrumb and traffic lights stay legible on bright images
+        let mut mesh = egui::Mesh::default();
+        let g = Rect::from_min_size(full.min, vec2(full.width(), 44.0));
+        let (a, b) = (Color32::from_black_alpha(90), Color32::TRANSPARENT);
+        for (p, c) in [(g.left_top(), a), (g.right_top(), a), (g.right_bottom(), b), (g.left_bottom(), b)] {
+            mesh.colored_vertex(p, c);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        ui.painter().add(mesh);
+
+        egui::Area::new(Id::unique("breadcrumb")).anchor(Align2::CENTER_TOP, vec2(0.0, 4.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let flat = |t: String| egui::Button::new(egui::RichText::new(t).size(13.0).color(Color32::from_gray(240))).frame(false);
+                let g = ui.add(flat(ph::SQUARES_FOUR.into())).on_hover_text("Grid (G)");
+                if g.clicked() {
+                    self.grid = !self.grid;
+                    self.grid_scroll = true;
+                }
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(ph::FOLDER_SIMPLE).color(BLUE).size(14.0));
+                let dname = self.dir.as_ref().map(|d| name(d)).unwrap_or_else(|| "P1Viewer".into());
+                let d = ui.add(flat(format!("{dname} {}", ph::CARET_UP_DOWN)));
+                egui::Popup::menu(&d).show(|ui| {
+                    if ui.button(format!("{}  Open Folder…", ph::FOLDER_OPEN)).clicked() {
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.open(p);
+                        }
+                    }
+                    if !self.recent.is_empty() {
+                        ui.separator();
+                    }
+                    for r in self.recent.clone() {
+                        if ui.button(r.display().to_string()).clicked() {
+                            self.open(r);
+                        }
+                    }
+                });
+                if let Some(cur) = self.current().cloned() {
+                    ui.label(egui::RichText::new(ph::CARET_RIGHT).size(11.0).color(Color32::from_gray(200)));
+                    let f = ui.add(flat(format!("{} {}", name(&cur), ph::CARET_UP_DOWN)));
+                    egui::Popup::menu(&f).show(|ui| {
+                        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                            for i in 0..self.files.len() {
+                                let sel = i == self.idx;
+                                let r = ui.selectable_label(sel, name(&self.files[i]));
+                                if sel && f.clicked() {
+                                    r.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if r.clicked() {
+                                    self.grid = false;
+                                    self.go(i);
+                                }
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, full: Rect) {
+        let ctx = ui.ctx().clone();
+        egui::Area::new(Id::unique("toolbar")).fixed_pos(pos2(full.center().x - 120.0, full.top() + 46.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
+            bar_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let pan = self.zoom.is_some();
+                    if tool(ui, ph::HAND, pan, "Hand: drag to pan (Space: fit / 100%)").clicked() {
+                        self.toggle_fit(&ctx, None, full);
+                    }
+                    if tool(ui, ph::CROP, false, "Crop").clicked() {
+                        self.toast("Crop is not available yet (needs pipeline support)");
+                    }
+                    if tool(ui, ph::RESIZE, self.export.is_some(), "Resize / Export (⌘E)").clicked() && self.current().is_some() {
+                        self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
+                    }
+                    if tool(ui, ph::ARROW_CLOCKWISE, self.turns != 0, "Rotate 90° (R)").clicked() {
+                        self.turns = (self.turns + 1) % 4;
+                    }
+                    if tool(ui, ph::INFO, self.show_info, "Info (I)").clicked() {
+                        self.show_info = !self.show_info;
+                    }
+                    if tool(ui, ph::SLIDERS_HORIZONTAL, self.show_adjust, "Adjustments (E)").clicked() {
+                        self.show_adjust = !self.show_adjust;
+                    }
+                });
+            });
+        });
+    }
+
+    fn bottom_bar(&mut self, ui: &mut Ui, img: Rect, full: Rect) {
+        let ctx = ui.ctx().clone();
+        let w = 360.0;
+        let pos = pos2(full.center().x - w / 2.0, img.bottom() - STATUS_H - 58.0);
+        egui::Area::new(Id::unique("bottombar")).fixed_pos(pos).order(egui::Order::Foreground).show(&ctx, |ui| {
+            bar_frame().show(ui, |ui| {
+                ui.set_width(w - 12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if tool(ui, ph::MAGNIFYING_GLASS_MINUS, false, "Zoom out (⌘−)").clicked() {
+                        self.zoom_to(self.scale() / 1.25, None, img);
+                    }
+                    if tool(ui, ph::MAGNIFYING_GLASS_PLUS, false, "Zoom in (⌘+)").clicked() {
+                        self.zoom_to(self.scale() * 1.25, None, img);
+                    }
+                    ui.add_space(52.0);
+                    if tool(ui, ph::ARROW_LEFT, false, "Previous (←)").clicked() {
+                        self.step(-1);
+                    }
+                    if tool(ui, ph::ARROW_RIGHT, false, "Next (→)").clicked() {
+                        self.step(1);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                        if tool(ui, if fs { ph::ARROWS_IN_SIMPLE } else { ph::ARROWS_OUT_SIMPLE }, false, "Fullscreen (F)").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                        }
+                        let one = self.zoom.is_some_and(|z| (z - self.one_to_one(&ctx)).abs() < 1e-4);
+                        if tool(ui, ph::FRAME_CORNERS, one, "Fit / 100% (Space)").clicked() {
+                            self.toggle_fit(&ctx, None, img);
+                        }
+                        if tool(ui, ph::MONITOR_PLAY, self.slideshow.is_some(), "Slideshow").clicked() {
+                            self.slideshow = if self.slideshow.is_some() { None } else { Some(ctx.input(|i| i.time)) };
+                        }
+                        if tool(ui, ph::FILM_STRIP, self.filmstrip, "Filmstrip").clicked() {
+                            self.filmstrip = !self.filmstrip;
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn status_bar(&self, ui: &mut Ui, img: Rect) {
+        let band = Rect::from_min_max(pos2(img.left(), img.bottom() - STATUS_H), img.max);
+        ui.painter().rect_filled(band, 0.0, Color32::from_black_alpha(if self.filmstrip { 140 } else { 100 }));
+        let Some(p) = self.current() else { return };
+        let mut items = vec![(ph::MAGNIFYING_GLASS, format!("{:.0}%", self.scale() * ui.ctx().pixels_per_point() * 100.0)), (ph::IMAGES, format!("{}/{}", self.idx + 1, self.files.len()))];
+        if let Some(c) = self.cache.get(p) {
+            let (w, h) = if c.meta.width > 0 { (c.meta.width, c.meta.height) } else { (c.size.x as u32, c.size.y as u32) };
+            items.push((ph::FRAME_CORNERS, format!("{w}px × {h}px")));
+            items.push((ph::HARD_DRIVE, fmt_bytes(c.meta.file_size)));
+            if let Some(d) = c.meta.datetime.as_deref().and_then(fmt_date) {
+                items.push((ph::CLOCK, format!("Taken: {d}")));
+            }
+        }
+        let mut x = band.left() + 10.0;
+        for (icon, t) in items {
+            let r = ui.painter().text(pos2(x, band.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(11.5), Color32::from_gray(210));
+            let r = ui.painter().text(pos2(r.right() + 4.0, band.center().y), Align2::LEFT_CENTER, t, FontId::proportional(11.5), Color32::from_gray(230));
+            x = r.right() + 14.0;
+        }
+    }
+
+    fn filmstrip(&mut self, ui: &mut Ui, strip: Rect) {
+        ui.painter().rect_filled(strip, 0.0, Color32::from_gray(14));
+        let cell = strip.height() - 4.0;
+        let x0 = strip.center().x - (self.idx as f32 + 0.5) * cell;
+        let first = (((strip.left() - x0) / cell).floor().max(0.0)) as usize;
+        let last = (((strip.right() - x0) / cell).ceil() as usize).min(self.files.len());
+        for i in first..last {
+            let r = Rect::from_min_size(pos2(x0 + i as f32 * cell, strip.top() + 2.0), vec2(cell, cell)).shrink(1.0);
+            let p = self.files[i].clone();
+            if let Some(t) = self.thumb(&p) {
+                ui.painter().with_clip_rect(r).image(t.id(), r, cover_uv(t.resolution_vec2()), Color32::WHITE);
+            } else {
+                ui.painter().rect_filled(r, 2.0, Color32::from_gray(30));
+            }
+            let resp = ui.interact(r, Id::unique(("film", i)), Sense::click());
+            if i == self.idx {
+                ui.painter().rect_stroke(r.shrink(1.0), 4.0, Stroke::new(2.5, GOLD), egui::StrokeKind::Inside);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(20));
+            }
+            if resp.clicked() {
+                self.slideshow = None;
+                self.go(i);
+            }
+        }
+    }
+
+    fn grid_view(&mut self, ui: &mut Ui, full: Rect) {
+        let area = Rect::from_min_max(pos2(full.left(), full.top() + TITLE_H + 8.0), full.max);
+        let (cw, ch) = (196.0, 172.0);
+        let cols = ((area.width() - 24.0) / cw).floor().max(1.0) as usize;
+        self.grid_cols = cols;
+        let rows = self.files.len().div_ceil(cols);
+        let x_pad = (area.width() - cols as f32 * cw) / 2.0;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let scroll_to = std::mem::take(&mut self.grid_scroll).then_some(self.idx);
+        let mut clicked = None;
+        let mut opened = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(&mut child, ch, rows, |ui, range| {
+            for row in range {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ch), Sense::hover());
+                for col in 0..cols {
+                    let i = row * cols + col;
+                    let Some(p) = self.files.get(i).cloned() else { break };
+                    let cell = Rect::from_min_size(pos2(r.left() + x_pad + col as f32 * cw, r.top()), vec2(cw, ch)).shrink(6.0);
+                    let resp = ui.interact(cell, Id::unique(("grid", i)), Sense::click());
+                    let sel = i == self.idx;
+                    if sel || resp.hovered() {
+                        ui.painter().rect_filled(cell, 8.0, Color32::from_white_alpha(if sel { 22 } else { 10 }));
+                    }
+                    let img_box = Rect::from_min_max(cell.min + vec2(8.0, 8.0), pos2(cell.right() - 8.0, cell.bottom() - 26.0));
+                    if let Some(t) = self.thumb(&p) {
+                        let fit = contain(t.resolution_vec2(), img_box);
+                        ui.painter().image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                        if sel {
+                            ui.painter().rect_stroke(fit.expand(2.0), 3.0, Stroke::new(2.0, BLUE), egui::StrokeKind::Outside);
+                        }
+                    } else {
+                        ui.painter().rect_filled(img_box.shrink(10.0), 4.0, Color32::from_gray(28));
+                    }
+                    ui.painter().text(pos2(cell.center().x, cell.bottom() - 13.0), Align2::CENTER_CENTER, name(&p), FontId::proportional(11.5), if sel { Color32::WHITE } else { Color32::from_gray(170) });
+                    if scroll_to == Some(i) {
+                        ui.scroll_to_rect(cell, None);
+                    }
+                    if resp.clicked() {
+                        clicked = Some(i);
+                    }
+                    if resp.double_clicked() {
+                        opened = Some(i);
+                    }
+                }
+            }
+        });
+        if let Some(i) = clicked {
+            self.go(i);
+        }
+        if let Some(i) = opened {
+            self.go(i);
+            self.grid = false;
+        }
+    }
+
+    fn info_panel(&self, ui: &mut Ui, full: Rect) {
+        let Some(p) = self.current() else { return };
+        let meta = self.cache.get(p).map(|c| c.meta.clone()).unwrap_or_default();
+        egui::Area::new(Id::unique("info")).fixed_pos(pos2(full.left() + 12.0, full.top() + TITLE_H + 14.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            glass(12).inner_margin(14).show(ui, |ui| {
+                ui.set_width(250.0);
+                ui.label(egui::RichText::new("Info").font(semibold(13.0)));
+                ui.add_space(4.0);
+                let opt = |v: Option<String>| v.unwrap_or_else(|| "—".into());
+                let rows = [
+                    ("File", name(p)),
+                    ("Folder", p.parent().map(|d| d.display().to_string()).unwrap_or_default()),
+                    ("Camera", format!("{} {}", meta.make, meta.model).trim().to_string()),
+                    ("Firmware", meta.firmware.clone()),
+                    ("Serial", meta.serial.clone()),
+                    ("Lens", meta.lens.clone()),
+                    ("Dimensions", if meta.width > 0 { format!("{} × {} ({:.1} MP)", meta.width, meta.height, meta.width as f64 * meta.height as f64 / 1e6) } else { String::new() }),
+                    ("ISO", opt(meta.iso.map(|v| v.to_string()))),
+                    ("Shutter", opt(meta.exposure_time.map(fmt_shutter))),
+                    ("Aperture", opt(meta.f_number.map(|f| format!("ƒ/{f:.1}")))),
+                    ("Focal length", opt(meta.focal_length.map(|f| format!("{f:.0} mm")))),
+                    ("Taken", opt(meta.datetime.as_deref().and_then(fmt_date))),
+                    ("File size", fmt_bytes(meta.file_size)),
+                    ("Compression", if loader::is_iiq(p) { format!("Phase One {}", meta.compression) } else { String::new() }),
+                ];
+                egui::Grid::new("info_grid").num_columns(2).spacing(vec2(12.0, 5.0)).show(ui, |ui| {
+                    for (k, v) in rows {
+                        if v.is_empty() {
+                            continue;
+                        }
+                        ui.label(egui::RichText::new(k).size(11.5).color(Color32::from_gray(140)));
+                        ui.add(egui::Label::new(egui::RichText::new(v).size(11.5)).wrap());
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    }
+
+    fn adjust_panel(&mut self, ui: &mut Ui, full: Rect, bottom: f32) {
+        let h = bottom - full.top() - 20.0;
+        let mut act = None;
+        egui::Area::new(Id::unique("adjust")).fixed_pos(pos2(full.right() - adjust::WIDTH - 10.0, full.top() + 10.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            glass(14).show(ui, |ui| {
+                ui.set_width(adjust::WIDTH);
+                ui.set_max_height(h);
+                act = adjust::show(ui, &mut self.adjust_ui, &mut self.adj);
+            });
+        });
+        match act {
+            Some(adjust::Action::Apply) => {
+                if let Some(p) = self.current().cloned().filter(|p| self.adj_for.as_ref() == Some(p)) {
+                    self.loader.push(Job::SaveSidecar(p, self.adj.clone()), true);
+                }
+            }
+            Some(adjust::Action::Cancel) => {
+                if let Some(s) = self.saved_adj().cloned() {
+                    self.adj = s;
+                }
+                self.show_adjust = false;
+            }
+            Some(adjust::Action::Toast(t)) => self.toast(t),
+            None => {}
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(p) = self.confirm_trash.clone() {
+            let mut close = false;
+            egui::Modal::new(Id::unique("trash")).frame(glass(14).inner_margin(20)).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(egui::RichText::new(format!("Move “{}” to the Trash?", name(&p))).font(semibold(14.0)));
+                ui.label(egui::RichText::new("You can restore it from the Trash in Finder.").size(12.0).color(Color32::from_gray(160)));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new("Move to Trash").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                            self.loader.push(Job::Trash(p.clone()), true);
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Cancel").corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            if close {
+                self.confirm_trash = None;
+            }
+        }
+        if let Some(mut d) = self.export.take() {
+            let mut keep = true;
+            let src = self.current().cloned();
+            egui::Modal::new(Id::unique("export")).frame(glass(14).inner_margin(20)).show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(egui::RichText::new("Export").font(semibold(14.0)));
+                ui.add_space(6.0);
+                egui::Grid::new("export_grid").num_columns(2).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                    ui.label("Format");
+                    ui.horizontal(|ui| {
+                        for (i, t) in ["JPEG", "TIFF 16-bit", "PNG"].into_iter().enumerate() {
+                            ui.selectable_value(&mut d.fmt, i, t);
+                        }
+                    });
+                    ui.end_row();
+                    if d.fmt == 0 {
+                        ui.label("Quality");
+                        ui.add(egui::Slider::new(&mut d.quality, 50..=100));
+                        ui.end_row();
+                    }
+                    ui.label("Max edge");
+                    egui::ComboBox::from_id_salt("maxedge").selected_text(if d.max_edge == 0 { "Original size".to_string() } else { format!("{} px", d.max_edge) }).show_ui(ui, |ui| {
+                        for v in [0, 8192, 6000, 4096, 3000, 2048, 1024] {
+                            ui.selectable_value(&mut d.max_edge, v, if v == 0 { "Original size".to_string() } else { format!("{v} px") });
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new("Export…").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked() {
+                        let ext = ["jpg", "tif", "png"][d.fmt];
+                        if let Some(src) = &src {
+                            let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            if let Some(out) = rfd::FileDialog::new().set_file_name(format!("{stem}.{ext}")).save_file() {
+                                let fmt = match d.fmt {
+                                    0 => ExportFormat::Jpeg { quality: d.quality },
+                                    1 => ExportFormat::Tiff16,
+                                    _ => ExportFormat::Png,
+                                };
+                                let max_edge = (d.max_edge > 0).then_some(d.max_edge);
+                                self.loader.push(Job::Export { src: src.clone(), out, fmt, max_edge, adj: self.adj.clone() }, true);
+                                self.toast = Some(("Exporting…".into(), f64::NAN));
+                                keep = false;
+                            }
+                        }
+                    }
+                    if ui.add(egui::Button::new("Cancel").corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                        keep = false;
+                    }
+                });
+            });
+            if keep {
+                self.export = Some(d);
+            }
+        }
+    }
+
+    fn draw_toast(&mut self, ui: &mut Ui, img: Rect) {
+        let now = ui.input(|i| i.time);
+        if let Some((msg, until)) = &mut self.toast {
+            if until.is_nan() {
+                *until = now + 3.5;
+            }
+            if now >= *until {
+                self.toast = None;
+                return;
+            }
+            let pos = pos2(img.center().x, img.bottom() - STATUS_H - 110.0);
+            let msg = msg.clone();
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(*until - now));
+            egui::Area::new(Id::unique("toast")).fixed_pos(pos).pivot(Align2::CENTER_CENTER).order(egui::Order::Tooltip).interactable(false).show(ui.ctx(), |ui| {
+                glass(16).inner_margin(egui::Margin::symmetric(14, 7)).show(ui, |ui| ui.label(egui::RichText::new(msg).size(12.0)));
+            });
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        let full = ui.max_rect();
+        ui.painter().rect_filled(full, 0.0, Color32::BLACK);
+        let film = self.filmstrip && !self.grid && !self.files.is_empty();
+        let img = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - if film { FILM_H } else { 0.0 }));
+        self.keys(&ctx, img);
+
+        if let Some(t0) = self.slideshow {
+            let now = ctx.input(|i| i.time);
+            if now - t0 >= SLIDE_SECS {
+                let i = if self.idx + 1 >= self.files.len() { 0 } else { self.idx + 1 };
+                self.go(i);
+                self.slideshow = Some(now);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(SLIDE_SECS - (now - self.slideshow.unwrap_or(now)).min(SLIDE_SECS)));
+        }
+
+        if self.grid {
+            self.grid_view(ui, full);
+        } else {
+            self.viewer(ui, img);
+            if !self.files.is_empty() {
+                if film {
+                    self.filmstrip(ui, Rect::from_min_max(pos2(full.left(), img.bottom()), full.max));
+                }
+                self.status_bar(ui, img);
+                self.bottom_bar(ui, img, full);
+                self.toolbar(ui, full);
+                if self.show_info {
+                    self.info_panel(ui, full);
+                }
+            }
+            if self.show_adjust {
+                self.adjust_panel(ui, full, img.bottom());
+            }
+        }
+        self.title_bar(ui, full);
+        self.dialogs(&ctx);
+        self.draw_toast(ui, img);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "recent", &self.recent);
+        eframe::set_value(storage, "filmstrip", &self.filmstrip);
+    }
+}
+
+// --- small widgets & helpers ---------------------------------------------------
+
+fn bar_frame() -> egui::Frame {
+    egui::Frame::new().fill(BAR).stroke(Stroke::new(1.0, Color32::from_white_alpha(18))).corner_radius(12).inner_margin(egui::Margin::symmetric(6, 5))
+}
+
+fn tool(ui: &mut Ui, icon: &str, active: bool, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
+    let resp = resp.on_hover_text(tip);
+    if active || resp.hovered() {
+        ui.painter().rect_filled(r, 7.0, Color32::from_white_alpha(if active { 34 } else { 18 }));
+    }
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), Color32::from_gray(if active { 255 } else { 225 }));
+    resp
+}
+
+fn text_button(ui: &mut Ui, r: Rect, t: &str, primary: bool) -> egui::Response {
+    let resp = ui.interact(r, Id::unique(("tb", t)), Sense::click());
+    let fill = if primary { BLUE } else { Color32::from_white_alpha(30) };
+    ui.painter().rect_filled(r, 7.0, if resp.hovered() { fill.gamma_multiply(1.2) } else { fill });
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, t, semibold(12.5), Color32::WHITE);
+    resp
+}
+
+fn pill_text(ui: &mut Ui, center: Pos2, t: &str) {
+    let g = ui.painter().layout_no_wrap(t.to_string(), FontId::proportional(11.5), Color32::from_gray(220));
+    let r = Rect::from_center_size(center, g.size() + vec2(22.0, 10.0));
+    ui.painter().rect_filled(r, r.height() / 2.0, GLASS);
+    ui.painter().galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
+fn name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// UV sub-rect that crops `size` to a square (aspect "cover").
+fn cover_uv(size: Vec2) -> Rect {
+    let a = size.x / size.y;
+    if a > 1.0 {
+        let w = 1.0 / a;
+        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = a;
+        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
+    }
+}
+
+fn contain(size: Vec2, b: Rect) -> Rect {
+    let s = (b.width() / size.x).min(b.height() / size.y);
+    Rect::from_center_size(b.center(), size * s)
+}
+
+fn fmt_bytes(b: u64) -> String {
+    match b {
+        0 => String::new(),
+        b if b >= 1_000_000_000 => format!("{:.2} GB", b as f64 / 1e9),
+        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
+        b => format!("{:.0} KB", b as f64 / 1e3),
+    }
+}
+
+fn fmt_shutter(t: f64) -> String {
+    if t > 0.0 && t < 0.5 {
+        format!("1/{:.0} s", 1.0 / t)
+    } else {
+        format!("{t:.1} s")
+    }
+}
+
+/// EXIF "YYYY:MM:DD HH:MM:SS" -> "Nov 27, 2026 at 11:06:41".
+fn fmt_date(s: &str) -> Option<String> {
+    let (d, t) = s.trim().split_once(' ')?;
+    let mut it = d.split(':');
+    let (y, m, day) = (it.next()?, it.next()?.parse::<usize>().ok()?, it.next()?.parse::<u32>().ok()?);
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].get(m.checked_sub(1)?)?;
+    Some(format!("{mon} {day}, {y} at {t}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn formats() {
+        assert_eq!(super::fmt_date("2026:11:27 11:06:41").as_deref(), Some("Nov 27, 2026 at 11:06:41"));
+        assert_eq!(super::fmt_date("garbage"), None);
+        assert_eq!(super::fmt_bytes(92_400_000), "92.4 MB");
+        assert_eq!(super::fmt_shutter(1.0 / 250.0), "1/250 s");
+    }
+}
