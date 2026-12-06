@@ -4,7 +4,7 @@
 use crate::adjust::{self, AdjustUi};
 use crate::canvas;
 use crate::crop::{self, Crop};
-use crate::loader::{self, Done, Job, Loader};
+use crate::loader::{self, Done, Job, Loader, Tier};
 use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use pipeline::gpu::{ImageId, View};
@@ -42,9 +42,26 @@ struct Cached {
 }
 
 enum Raw {
-    Loading,
+    /// Submitted at (for timing).
+    Loading(std::time::Instant),
     Ready(ImageId, Vec2),
     Failed(String),
+}
+
+/// Dwell before decoding the current image's half-res / full RAW: skipped-past images are never decoded.
+const HALF_DWELL: f64 = 0.25;
+const FULL_DWELL: f64 = 0.6;
+
+/// Full RAW textures kept (current + next while inspecting); only the current one under 16 GB RAM.
+fn full_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let ram = objc2_foundation::NSProcessInfo::processInfo().physicalMemory();
+        #[cfg(not(target_os = "macos"))]
+        let ram = 16u64 << 30;
+        if ram < 16 << 30 { 1 } else { 2 }
+    })
 }
 
 struct ExportDlg {
@@ -64,7 +81,16 @@ pub struct App {
     pending: HashSet<PathBuf>,
     errors: HashMap<PathBuf, String>,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
-    raw: Option<(PathBuf, Raw)>,
+    /// Half-res / full RAW textures (and in-flight decodes) of the current and next image only.
+    hires: HashMap<(PathBuf, Tier), Raw>,
+    /// When the current image was first shown (egui time, wall clock): drives the dwell gates.
+    arrived: Option<(f64, std::time::Instant)>,
+    /// Browsing direction (+1 / -1): which neighbour gets prefetched.
+    step_dir: isize,
+    /// P1_TIMING: textures not painted yet -> (decode submitted, label).
+    fresh: HashMap<ImageId, (std::time::Instant, String)>,
+    /// P1_TIMING: tier the view needed last frame (logs the moment full res becomes needed).
+    last_need: Option<Tier>,
     /// Screen points per full-res pixel; None = fit.
     zoom: Option<f32>,
     offset: Vec2,
@@ -106,7 +132,11 @@ impl App {
             pending: HashSet::new(),
             errors: HashMap::new(),
             thumbs: HashMap::new(),
-            raw: None,
+            hires: HashMap::new(),
+            arrived: None,
+            step_dir: 1,
+            fresh: HashMap::new(),
+            last_need: None,
             zoom: None,
             offset: Vec2::ZERO,
             turns: 0,
@@ -154,6 +184,11 @@ impl App {
     }
 
     fn go(&mut self, i: usize) {
+        self.go_view(i, false);
+    }
+
+    /// `inspect`: keep the zoom, rotation and relative position (stepping frame by frame while zoomed in).
+    fn go_view(&mut self, i: usize, inspect: bool) {
         if self.files.is_empty() {
             return;
         }
@@ -161,28 +196,108 @@ impl App {
         if self.dirty() {
             self.toast("Unapplied adjustments discarded");
         }
+        let old = self.full_size();
+        if i != self.idx {
+            self.arrived = None;
+        }
         self.idx = i;
         self.crop = None;
-        self.zoom = None;
-        self.offset = Vec2::ZERO;
-        self.turns = 0;
+        if inspect && self.zoom.is_some() {
+            // same points-per-pixel scale; offset rescaled so the normalised centre stays put
+            if let (Some(a), Some(b)) = (old, self.full_size()) {
+                self.offset = self.offset * (b / a);
+            }
+        } else {
+            self.zoom = None;
+            self.offset = Vec2::ZERO;
+            self.turns = 0;
+        }
         self.adj_for = None;
         self.grid_scroll = true;
-        if let Some((p, Raw::Ready(id, _))) = &self.raw {
-            if Some(p) != self.files.get(i) {
-                canvas::release(*id);
-            }
-        }
-        if self.raw.as_ref().is_some_and(|(p, _)| Some(p) != self.files.get(i)) {
-            self.raw = None;
-        }
+        self.evict_hires();
         self.request_window();
     }
 
     fn step(&mut self, d: isize) {
         let n = self.files.len() as isize;
         if n > 0 {
-            self.go((self.idx as isize + d).clamp(0, n - 1) as usize);
+            self.step_dir = d.signum();
+            self.go_view((self.idx as isize + d).clamp(0, n - 1) as usize, self.crop.is_none());
+        }
+    }
+
+    /// (path, tier) worth keeping: current half + full, next (browsing direction) half, and next full while
+    /// zoomed in (inspection) when RAM allows.
+    fn hires_keep(&self) -> Vec<(PathBuf, Tier)> {
+        let Some(cur) = self.current().cloned() else { return vec![] };
+        let mut v = vec![(cur, Tier::Half)];
+        let next = self.idx as isize + self.step_dir;
+        let next = (next >= 0).then(|| self.files.get(next as usize)).flatten().cloned();
+        if let Some(n) = &next {
+            v.push((n.clone(), Tier::Half));
+        }
+        v.insert(1, (v[0].0.clone(), Tier::Full));
+        if let Some(n) = next.filter(|_| full_cap() >= 2 && self.zoom.is_some()) {
+            v.push((n, Tier::Full));
+        }
+        v
+    }
+
+    /// Release every RAW texture outside `hires_keep` (in-flight ones are released when they land).
+    fn evict_hires(&mut self) {
+        let keep = self.hires_keep();
+        self.hires.retain(|k, r| match r {
+            Raw::Ready(id, _) if !keep.contains(k) => {
+                canvas::release(*id);
+                false
+            }
+            Raw::Failed(_) => keep.contains(k),
+            _ => true,
+        });
+    }
+
+    /// Start the decodes the current view wants, nearest-first per lane, gated by dwell time.
+    /// `need`: the tier the current view would like to show (None = preview is enough).
+    fn request_hires(&mut self, ctx: &egui::Context, need: Option<Tier>) {
+        let Some(cur) = self.current().cloned() else { return };
+        let Some((t0, _)) = self.arrived else { return };
+        let dwell = ctx.input(|i| i.time) - t0;
+        self.evict_hires(); // e.g. zoomed back to fit: the neighbour's full RAW goes
+        let ready = |k: &(PathBuf, Tier)| matches!(self.hires.get(k), Some(Raw::Ready(..)));
+        let keep = self.hires_keep();
+        let mut want: Vec<(PathBuf, Tier)> = Vec::new();
+        if dwell >= HALF_DWELL {
+            want.push((cur.clone(), Tier::Half));
+        }
+        if dwell >= FULL_DWELL || dwell >= HALF_DWELL && need == Some(Tier::Full) {
+            want.push((cur.clone(), Tier::Full));
+        }
+        // neighbour prefetch only once the current tier above it is in
+        let next = keep.iter().find(|(p, _)| *p != cur).map(|(p, _)| p.clone());
+        if let Some(n) = next {
+            if dwell >= HALF_DWELL && ready(&(cur.clone(), Tier::Half)) {
+                want.push((n.clone(), Tier::Half));
+            }
+            if dwell >= HALF_DWELL && self.zoom.is_some() && full_cap() >= 2 && ready(&(cur.clone(), Tier::Full)) {
+                want.push((n, Tier::Full));
+            }
+        }
+        for tier in [Tier::Half, Tier::Full] {
+            // per lane: the first wanted item not done yet; if it's already submitted, leave the lane alone
+            let Some(k) = want.iter().find(|k| k.1 == tier && !matches!(self.hires.get(*k), Some(Raw::Ready(..) | Raw::Failed(_)))).cloned() else { continue };
+            if self.hires.contains_key(&k) {
+                continue;
+            }
+            if let Some(dropped) = self.loader.push_raw(k.0.clone(), tier) {
+                self.hires.remove(&(dropped, tier));
+            }
+            self.hires.insert(k, Raw::Loading(std::time::Instant::now()));
+        }
+        for d in [HALF_DWELL, FULL_DWELL] {
+            if dwell < d {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(d - dwell));
+                break;
+            }
         }
     }
 
@@ -268,7 +383,8 @@ impl App {
                     match r {
                         Ok(l) => {
                             self.tick += 1;
-                            if let Some(old) = self.cache.insert(p, Cached { id: l.id, size: l.size, meta: l.meta, adj: l.adj, used: self.tick }) {
+                            let (id, size) = loader::upload(&l.img);
+                            if let Some(old) = self.cache.insert(p, Cached { id, size, meta: l.meta, adj: l.adj, used: self.tick }) {
                                 canvas::release(old.id);
                             }
                         }
@@ -282,13 +398,29 @@ impl App {
                         self.thumbs.insert(p, t);
                     }
                 }
-                Done::Raw(p, r) => match (&self.raw, r) {
-                    (Some((cur, Raw::Loading)), r) if *cur == p => {
-                        self.raw = Some((p, r.map_or_else(Raw::Failed, |(id, s)| Raw::Ready(id, s))));
+                Done::Raw(p, tier, r) => {
+                    let k = (p, tier);
+                    let wanted = self.hires_keep().contains(&k);
+                    match (self.hires.get(&k), r) {
+                        (Some(Raw::Loading(t)), Ok(img)) if wanted => {
+                            let (id, size) = loader::upload(&img);
+                            drop(img);
+                            if loader::timing() {
+                                self.fresh.insert(id, (*t, format!("{tier:?} {}", name(&k.0))));
+                            }
+                            self.hires.insert(k, Raw::Ready(id, size));
+                        }
+                        (Some(Raw::Loading(_)), Err(e)) if wanted => {
+                            self.hires.insert(k, Raw::Failed(e));
+                        }
+                        _ => {
+                            // stale (user moved on): never uploaded, pixels dropped here
+                            if matches!(self.hires.get(&k), Some(Raw::Loading(_))) {
+                                self.hires.remove(&k);
+                            }
+                        }
                     }
-                    (_, Ok((id, _))) => canvas::release(id),
-                    _ => {}
-                },
+                }
                 Done::Exported(r) => self.toast(r.unwrap_or_else(|e| format!("Export failed: {e}"))),
                 Done::Saved(p, r) => match r {
                     Ok(a) => {
@@ -583,28 +715,54 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let mut hint = None;
         self.painted = None;
+        if self.arrived.is_none() {
+            self.arrived = Some((ui.input(|i| i.time), std::time::Instant::now()));
+        }
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
             c.used = self.tick;
             let (cid, csize) = (c.id, c.size);
-            let magnified = self.crop.is_none() && self.zoom.is_some() && s > self.last_fit * 1.01 && s * full.x / csize.x * ppp > 1.01 && full.x > csize.x + 1.0;
-            let (id, size) = match &self.raw {
-                Some((p, Raw::Ready(id, size))) if magnified && *p == path => (*id, *size),
-                _ => (cid, csize),
+            // screen pixels per pixel of a texture `w` wide
+            let density = |w: f32| s * full.x / w * ppp;
+            let half_w = (full.x / 2.0).floor();
+            let need = if full.x <= csize.x + 1.0 || density(csize.x) <= 1.1 {
+                None
+            } else if density(half_w) <= 1.01 && loader::is_iiq(&path) {
+                Some(Tier::Half)
+            } else {
+                Some(Tier::Full)
             };
+            let get = |t| match self.hires.get(&(path.clone(), t)) {
+                Some(Raw::Ready(id, size)) => Some((*id, *size)),
+                _ => None,
+            };
+            // the tier needed if ready, else the best one in (higher beats lower), else the preview
+            let (id, size) = match need {
+                None => None,
+                Some(Tier::Half) => get(Tier::Half).or(get(Tier::Full)),
+                Some(Tier::Full) => get(Tier::Full).or(get(Tier::Half)),
+            }
+            .unwrap_or((cid, csize));
             canvas::paint(ui, rect, id, view(size), &adj);
             self.painted = Some((id, adj.clone()));
-            if magnified {
-                match &self.raw {
-                    None => {
-                        self.raw = Some((path.clone(), Raw::Loading));
-                        self.loader.push(Job::Raw(path.clone()), true);
-                    }
-                    Some((_, Raw::Loading)) => hint = Some(format!("{}  Loading full resolution…", ph::SPINNER_GAP)),
-                    Some((_, Raw::Failed(e))) => hint = Some(format!("Preview resolution · full RAW unavailable ({e})")),
-                    _ => {}
+            if let Some((t, what)) = self.fresh.remove(&id) {
+                let since = self.arrived.map_or(0.0, |a| a.1.elapsed().as_secs_f64() * 1e3);
+                eprintln!("TIMING {what}: first paint {:.0} ms after submit, {since:.0} ms after arriving", t.elapsed().as_secs_f64() * 1e3);
+            }
+            if loader::timing() && need == Some(Tier::Full) && self.last_need != need {
+                let ready = matches!(self.hires.get(&(path.clone(), Tier::Full)), Some(Raw::Ready(..)));
+                let since = self.arrived.map_or(0.0, |a| a.1.elapsed().as_secs_f64() * 1e3);
+                eprintln!("TIMING {}: full res needed {since:.0} ms after arriving, already loaded: {ready}", name(&path));
+            }
+            self.last_need = need;
+            if need == Some(Tier::Full) {
+                match self.hires.get(&(path.clone(), Tier::Full)) {
+                    Some(Raw::Ready(..)) => {}
+                    Some(Raw::Failed(e)) => hint = Some(format!("Preview resolution · full RAW unavailable ({e})")),
+                    _ => hint = Some(format!("{}  Loading full resolution…", ph::SPINNER_GAP)),
                 }
             }
+            self.request_hires(&ui.ctx().clone(), need);
         } else if let Some(t) = self.thumb(&path) {
             canvas::paint_placeholder(ui, rect, t.id(), full, view(full));
         }

@@ -2,6 +2,8 @@
 
 mod adjust;
 mod app;
+#[cfg(target_os = "macos")]
+mod bigalloc;
 mod canvas;
 mod crop;
 mod loader;
@@ -10,6 +12,10 @@ mod notes;
 mod macos;
 
 use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+#[global_allocator]
+static ALLOC: bigalloc::BigMmap = bigalloc::BigMmap;
 
 fn main() -> eframe::Result {
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
