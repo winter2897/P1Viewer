@@ -99,9 +99,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     return vec4<f32>(e, 1.0);
 }
 
-// ---- mipmap generation: 2x2 box in linear light, re-encoded to sRGB.
+// ---- mipmap generation: 2x2 box in linear light, re-encoded to sRGB, rendered
+// in row bands into a small scratch target (then copied into the mip level).
 
 @group(0) @binding(0) var mip_src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> mip_y0: vec4<u32>; // x: first row of this band
 
 @vertex
 fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -112,7 +114,7 @@ fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_mip(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let d = vec2<i32>(textureDimensions(mip_src)) - 1;
-    let b = vec2<i32>(pos.xy) * 2;
+    let b = (vec2<i32>(pos.xy) + vec2<i32>(0, i32(mip_y0.x))) * 2;
     var acc = vec3<f32>(0.0);
     for (var k = 0; k < 4; k++) {
         acc += srgb_to_lin(textureLoad(mip_src, min(b + vec2<i32>(k & 1, k >> 1), d), 0).rgb);
