@@ -19,6 +19,12 @@ static ALLOC: bigalloc::BigMmap = bigalloc::BigMmap;
 
 fn main() -> eframe::Result {
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // Empty icon = eframe leaves the Dock icon alone (else it swaps in the egui logo at launch).
+    #[cfg(not(windows))]
+    let icon = egui::IconData::default();
+    // Windows has no bundle icon for the window: set the title-bar / taskbar icon explicitly.
+    #[cfg(windows)]
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../packaging/AppIcon-1024.png")).unwrap_or_default();
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         // Raises the 8192 px texture cap so a full 11664 px RAW fits one texture.
@@ -28,8 +34,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 480.0])
             .with_title("P1Viewer")
             .with_app_id("P1Viewer")
-            // Empty icon = eframe leaves the Dock icon alone (else it swaps in the egui logo at launch).
-            .with_icon(egui::IconData::default())
+            .with_icon(icon)
+            // macOS only (winit ignores these elsewhere): content under the traffic lights; Windows keeps a normal title bar.
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
@@ -52,11 +58,13 @@ fn main() -> eframe::Result {
 }
 
 fn setup_style(ctx: &egui::Context) {
+    #[cfg(not(windows))]
     use egui::epaint::text::{FontTweak, VariationCoords};
     use egui::{FontData, FontFamily};
     let mut fonts = egui::FontDefinitions::default();
     let mut semibold = fonts.families[&FontFamily::Proportional].clone();
     // System font (San Francisco, variable): regular + a semibold instance of the same bytes.
+    #[cfg(not(windows))]
     if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
         let b: &'static [u8] = Box::leak(bytes.into_boxed_slice());
         let inst = |w: f32| Arc::new(FontData::from_static(b).tweak(FontTweak { coords: VariationCoords::new([(b"wght", w)]), ..Default::default() }));
@@ -64,6 +72,19 @@ fn setup_style(ctx: &egui::Context) {
         fonts.font_data.insert("sf-semibold".into(), inst(600.0));
         fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "sf".into());
         semibold.insert(0, "sf-semibold".into());
+    }
+    // Windows: Segoe UI (static faces, one file per weight); egui defaults if missing.
+    #[cfg(windows)]
+    {
+        let dir = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+        if let Ok(b) = std::fs::read(dir.join("segoeui.ttf")) {
+            fonts.font_data.insert("sf".into(), Arc::new(FontData::from_owned(b)));
+            fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "sf".into());
+        }
+        if let Ok(b) = std::fs::read(dir.join("seguisb.ttf")) {
+            fonts.font_data.insert("sf-semibold".into(), Arc::new(FontData::from_owned(b)));
+            semibold.insert(0, "sf-semibold".into());
+        }
     }
     fonts.families.insert(FontFamily::Name("semibold".into()), semibold);
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);

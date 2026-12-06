@@ -22,6 +22,9 @@ const TITLE_H: f32 = 30.0;
 const FILM_H: f32 = 76.0;
 const STATUS_H: f32 = 24.0;
 const SLIDE_SECS: f64 = 3.0;
+/// Shortcut modifier and bin name as the platform spells them.
+const CMD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
+const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))
@@ -60,7 +63,17 @@ fn full_cap() -> usize {
     *CAP.get_or_init(|| {
         #[cfg(target_os = "macos")]
         let ram = objc2_foundation::NSProcessInfo::processInfo().physicalMemory();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        let ram = {
+            #[repr(C)]
+            struct MemoryStatusEx { len: u32, load: u32, total_phys: u64, rest: [u64; 6] }
+            extern "system" {
+                fn GlobalMemoryStatusEx(m: *mut MemoryStatusEx) -> i32; // kernel32, linked by std
+            }
+            let mut m = MemoryStatusEx { len: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, rest: [0; 6] };
+            if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.total_phys } else { 16 << 30 }
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
         let ram = 16u64 << 30;
         if ram < 16 << 30 { 1 } else { 2 }
     })
@@ -471,9 +484,9 @@ impl App {
                             self.idx = usize::MAX;
                             self.go(i);
                         }
-                        self.toast(format!("Moved {} to Trash", name(&p)));
+                        self.toast(format!("Moved {} to {TRASH}", name(&p)));
                     }
-                    Err(e) => self.toast(format!("Move to Trash failed: {e}")),
+                    Err(e) => self.toast(format!("Move to {TRASH} failed: {e}")),
                 },
             }
         }
@@ -1002,7 +1015,7 @@ impl App {
                             self.enter_crop();
                         }
                     }
-                    if tool(ui, ph::RESIZE, self.export.is_some(), "Resize / Export (⌘E)").clicked() && self.current().is_some() {
+                    if tool(ui, ph::RESIZE, self.export.is_some(), &format!("Resize / Export ({CMD}E)")).clicked() && self.current().is_some() {
                         self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
                     }
                     if tool(ui, ph::ARROW_CLOCKWISE, self.turns != 0, "Rotate 90° (R)").clicked() {
@@ -1029,10 +1042,10 @@ impl App {
                 ui.set_width(w - 12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if tool(ui, ph::MAGNIFYING_GLASS_MINUS, false, "Zoom out (⌘−)").clicked() {
+                    if tool(ui, ph::MAGNIFYING_GLASS_MINUS, false, &format!("Zoom out ({CMD}−)")).clicked() {
                         self.zoom_to(self.scale() / 1.25, None, img);
                     }
-                    if tool(ui, ph::MAGNIFYING_GLASS_PLUS, false, "Zoom in (⌘+)").clicked() {
+                    if tool(ui, ph::MAGNIFYING_GLASS_PLUS, false, &format!("Zoom in ({CMD}+)")).clicked() {
                         self.zoom_to(self.scale() * 1.25, None, img);
                     }
                     ui.add_space(52.0);
@@ -1244,12 +1257,12 @@ impl App {
             let mut close = false;
             egui::Modal::new(Id::unique("trash")).frame(glass(14).inner_margin(20)).show(ctx, |ui| {
                 ui.set_width(320.0);
-                ui.label(egui::RichText::new(format!("Move “{}” to the Trash?", name(&p))).font(semibold(14.0)));
-                ui.label(egui::RichText::new("You can restore it from the Trash in Finder.").size(12.0).color(Color32::from_gray(160)));
+                ui.label(egui::RichText::new(format!("Move “{}” to the {TRASH}?", name(&p))).font(semibold(14.0)));
+                ui.label(egui::RichText::new(if cfg!(windows) { "You can restore it from the Recycle Bin." } else { "You can restore it from the Trash in Finder." }).size(12.0).color(Color32::from_gray(160)));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new("Move to Trash").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if ui.add(egui::Button::new(egui::RichText::new(format!("Move to {TRASH}")).color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
                             self.loader.push(Job::Trash(p.clone()), true);
                             close = true;
                         }

@@ -295,9 +295,9 @@ pub fn export(img: &iiq::Image, adj: &Adjustments, path: &Path, fmt: ExportForma
     })
 }
 
-/// Named presets stored as JSON in ~/Library/Application Support/P1Viewer/presets/.
+/// Named presets stored as JSON in <iiq::user_dir>/presets/.
 pub fn presets_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/P1Viewer/presets")
+    iiq::user_dir(false).join("presets")
 }
 pub fn list_presets() -> Vec<String> {
     list_presets_in(&presets_dir())
