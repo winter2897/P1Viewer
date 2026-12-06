@@ -551,8 +551,10 @@ impl App {
             ((area.width() / shown.x).min(area.height() / shown.y), area.center() - rect.center())
         } else {
             // input
-            if resp.hovered() {
-                let (zd, scroll, pos) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+            // wheel over a floating panel (adjustments, info…) must not zoom the image under it
+            let pos = ui.input(|i| i.pointer.hover_pos());
+            if resp.hovered() && pos.and_then(|p| ui.ctx().layer_id_at(p)) == Some(ui.layer_id()) {
+                let (zd, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
                 let f = zd * (scroll.y * 0.004).exp();
                 if (f - 1.0).abs() > 1e-4 {
                     self.zoom_to(self.scale() * f, pos, rect);
