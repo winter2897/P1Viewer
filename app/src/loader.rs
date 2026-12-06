@@ -46,7 +46,8 @@ pub enum Done {
     Listed { dir: PathBuf, files: Vec<PathBuf>, select: Option<PathBuf> },
     Preview(PathBuf, Result<Loaded, String>),
     Thumb(PathBuf, Option<egui::TextureHandle>),
-    Raw(PathBuf, Tier, Result<iiq::Image, String>),
+    /// Packed for the GPU (`canvas::prepare`); the UI thread `canvas::commit`s it slice by slice.
+    Raw(PathBuf, Tier, Result<(crate::canvas::Prepared, egui::Vec2), String>),
     Exported(Result<String, String>),
     Saved(PathBuf, Result<Adjustments, String>),
     Trashed(PathBuf, Result<(), String>),
@@ -145,9 +146,13 @@ impl Loader {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// UI thread only (see `Loaded`). The pixels are dropped by the caller right after: only the texture stays.
+pub fn new_id() -> ImageId {
+    ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+/// UI thread only (see `Loaded`): previews, small enough to upload in one go.
 pub fn upload(img: &iiq::Image) -> (ImageId, egui::Vec2) {
-    let id = ImageId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    let id = new_id();
     let t = std::time::Instant::now();
     crate::canvas::upload(id, img);
     if timing() && img.width > 4000 {
@@ -174,12 +179,22 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
                 Tier::Half => Err("half-res is IIQ only".into()),
                 Tier::Full => load(&p, true).map(|(img, _)| img),
             };
+            let t_dec = t0.elapsed();
+            let r = img.and_then(|img| {
+                let size = egui::vec2(img.width as f32, img.height as f32);
+                crate::canvas::prepare(&img).map(|prep| (prep, size)).ok_or_else(|| "no GPU renderer".to_string())
+            }); // decoded pixels dropped here: they now live in GPU staging
             if timing() {
                 let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
                 let name = p.file_name().unwrap_or_default().to_string_lossy();
-                eprintln!("TIMING {tier:?} {name}: read {:.0} ms, decode {:.0} ms", ms(t_read), ms(t0.elapsed() - t_read));
+                eprintln!(
+                    "TIMING {tier:?} {name}: read {:.0} ms, decode {:.0} ms, prepare {:.0} ms",
+                    ms(t_read),
+                    ms(t_dec - t_read),
+                    ms(t0.elapsed() - t_dec)
+                );
             }
-            Done::Raw(p, tier, img)
+            Done::Raw(p, tier, r)
         }
         Job::Thumb(p) => {
             let t = thumb(&p).map(|rgb| {
