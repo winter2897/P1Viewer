@@ -44,6 +44,8 @@ struct Cached {
 enum Raw {
     /// Submitted at (for timing).
     Loading(std::time::Instant),
+    /// Decoded and packed; `canvas::commit` runs one slice per frame until drawable.
+    Committing { id: ImageId, size: Vec2, prep: Box<canvas::Prepared>, t: std::time::Instant, frames: u32, max_ms: f64 },
     Ready(ImageId, Vec2),
     Failed(String),
 }
@@ -246,14 +248,40 @@ impl App {
     /// Release every RAW texture outside `hires_keep` (in-flight ones are released when they land).
     fn evict_hires(&mut self) {
         let keep = self.hires_keep();
+        let full: HashSet<PathBuf> = self.hires.iter().filter(|(k, r)| k.1 == Tier::Full && matches!(r, Raw::Ready(..))).map(|(k, _)| k.0.clone()).collect();
+        // a drawable full RAW covers every zoom (mipmaps): its half-res is dead weight
+        let drop = |k: &(PathBuf, Tier)| !keep.contains(k) || k.1 == Tier::Half && full.contains(&k.0);
         self.hires.retain(|k, r| match r {
-            Raw::Ready(id, _) if !keep.contains(k) => {
+            Raw::Ready(id, _) if drop(k) => {
                 canvas::release(*id);
                 false
             }
+            Raw::Committing { .. } => !drop(k), // dropping the Prepared frees its staging
             Raw::Failed(_) => keep.contains(k),
             _ => true,
         });
+    }
+
+    /// One upload slice per frame for the most wanted pending texture (current image first).
+    fn commit_hires(&mut self, ctx: &egui::Context) {
+        let Some(k) = self.hires_keep().into_iter().find(|k| matches!(self.hires.get(k), Some(Raw::Committing { .. }))) else { return };
+        let Some(Raw::Committing { id, size, prep, t, frames, max_ms }) = self.hires.get_mut(&k) else { return };
+        let t0 = std::time::Instant::now();
+        let done = canvas::commit(*id, prep);
+        *frames += 1;
+        *max_ms = max_ms.max(t0.elapsed().as_secs_f64() * 1e3);
+        if done {
+            let (id, size, t) = (*id, *size, *t);
+            if loader::timing() {
+                if let Some(Raw::Committing { frames, max_ms, .. }) = self.hires.get(&k) {
+                    eprintln!("TIMING {:?} {}: commit {frames} frames, max {max_ms:.1} ms/frame", k.1, name(&k.0));
+                }
+                self.fresh.insert(id, (t, format!("{:?} {}", k.1, name(&k.0))));
+            }
+            self.hires.insert(k, Raw::Ready(id, size));
+            self.evict_hires();
+        }
+        ctx.request_repaint();
     }
 
     /// Start the decodes the current view wants, nearest-first per lane, gated by dwell time.
@@ -264,6 +292,7 @@ impl App {
         let dwell = ctx.input(|i| i.time) - t0;
         self.evict_hires(); // e.g. zoomed back to fit: the neighbour's full RAW goes
         let ready = |k: &(PathBuf, Tier)| matches!(self.hires.get(k), Some(Raw::Ready(..)));
+        let full_ready = |p: &PathBuf| ready(&(p.clone(), Tier::Full));
         let keep = self.hires_keep();
         let mut want: Vec<(PathBuf, Tier)> = Vec::new();
         if dwell >= HALF_DWELL {
@@ -275,13 +304,14 @@ impl App {
         // neighbour prefetch only once the current tier above it is in
         let next = keep.iter().find(|(p, _)| *p != cur).map(|(p, _)| p.clone());
         if let Some(n) = next {
-            if dwell >= HALF_DWELL && ready(&(cur.clone(), Tier::Half)) {
+            if dwell >= HALF_DWELL && (ready(&(cur.clone(), Tier::Half)) || full_ready(&cur)) {
                 want.push((n.clone(), Tier::Half));
             }
             if dwell >= HALF_DWELL && self.zoom.is_some() && full_cap() >= 2 && ready(&(cur.clone(), Tier::Full)) {
                 want.push((n, Tier::Full));
             }
         }
+        want.retain(|k| !(k.1 == Tier::Half && full_ready(&k.0))); // full res already drawable
         for tier in [Tier::Half, Tier::Full] {
             // per lane: the first wanted item not done yet; if it's already submitted, leave the lane alone
             let Some(k) = want.iter().find(|k| k.1 == tier && !matches!(self.hires.get(*k), Some(Raw::Ready(..) | Raw::Failed(_)))).cloned() else { continue };
@@ -400,21 +430,18 @@ impl App {
                 }
                 Done::Raw(p, tier, r) => {
                     let k = (p, tier);
-                    let wanted = self.hires_keep().contains(&k);
+                    let full_ready = matches!(self.hires.get(&(k.0.clone(), Tier::Full)), Some(Raw::Ready(..)));
+                    let wanted = self.hires_keep().contains(&k) && !(tier == Tier::Half && full_ready);
                     match (self.hires.get(&k), r) {
-                        (Some(Raw::Loading(t)), Ok(img)) if wanted => {
-                            let (id, size) = loader::upload(&img);
-                            drop(img);
-                            if loader::timing() {
-                                self.fresh.insert(id, (*t, format!("{tier:?} {}", name(&k.0))));
-                            }
-                            self.hires.insert(k, Raw::Ready(id, size));
+                        (Some(Raw::Loading(t)), Ok((prep, size))) if wanted => {
+                            let t = *t;
+                            self.hires.insert(k, Raw::Committing { id: loader::new_id(), size, prep: Box::new(prep), t, frames: 0, max_ms: 0.0 });
                         }
                         (Some(Raw::Loading(_)), Err(e)) if wanted => {
                             self.hires.insert(k, Raw::Failed(e));
                         }
                         _ => {
-                            // stale (user moved on): never uploaded, pixels dropped here
+                            // stale (user moved on): never committed; dropping the Prepared frees its staging
                             if matches!(self.hires.get(&k), Some(Raw::Loading(_))) {
                                 self.hires.remove(&k);
                             }
@@ -1317,7 +1344,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let frame_t0 = std::time::Instant::now();
         self.poll(&ctx);
+        self.commit_hires(&ctx);
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, Color32::BLACK);
         let film = self.filmstrip && !self.grid && !self.files.is_empty();
@@ -1376,6 +1405,10 @@ impl eframe::App for App {
             self.toast(t);
         }
         self.draw_toast(ui, img);
+        let ms = frame_t0.elapsed().as_secs_f64() * 1e3;
+        if loader::timing() && ms > 8.0 {
+            eprintln!("TIMING slow frame: {ms:.1} ms in ui()");
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

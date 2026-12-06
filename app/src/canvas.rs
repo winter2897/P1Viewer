@@ -22,6 +22,18 @@ pub fn upload(id: ImageId, img: &iiq::Image) {
     }
 }
 
+pub use pipeline::gpu::Prepared;
+
+/// Any thread: pack `img` for the GPU (never submits). None without a wgpu renderer.
+pub fn prepare(img: &iiq::Image) -> Option<Prepared> {
+    Some(pipeline::gpu::prepare(RS.get()?, img))
+}
+
+/// UI thread only: next upload slice of `p`; true once `id` is drawable.
+pub fn commit(id: ImageId, p: &mut Prepared) -> bool {
+    RS.get().is_none_or(|rs| pipeline::gpu::commit(rs, id, p))
+}
+
 pub fn release(id: ImageId) {
     if let Some(rs) = RS.get() {
         pipeline::gpu::release(rs, id);
