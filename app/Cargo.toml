@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 iiq.workspace = true
 pipeline.workspace = true
+notes = { path = "../crates/notes" }
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

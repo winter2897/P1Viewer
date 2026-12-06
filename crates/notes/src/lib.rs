@@ -1,0 +1,300 @@
+//! Image notes (annotations): data model, per-image JSON storage and folder
+//! export to CSV / JSON. Owner: notes session. UI lives in `app/src/notes.rs`.
+//!
+//! Positions are in SOURCE image coordinates normalised to 0..=1 (before any
+//! adjustment or geometry), so a note stays on the same pixels whatever the
+//! crop / straighten / perspective.
+
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Preset colours (macOS system palette), name used in exports.
+pub const PALETTE: [(&str, [u8; 4]); 8] = [
+    ("red", [255, 69, 58, 255]),
+    ("orange", [255, 159, 10, 255]),
+    ("yellow", [255, 214, 10, 255]),
+    ("green", [48, 209, 88, 255]),
+    ("cyan", [100, 210, 255, 255]),
+    ("blue", [10, 132, 255, 255]),
+    ("purple", [191, 90, 242, 255]),
+    ("white", [255, 255, 255, 255]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Pin,
+    Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    /// Unique within its image.
+    pub id: u64,
+    pub kind: Kind,
+    /// `[x0, y0, x1, y1]`, source image, normalised 0..=1. A pin has x1 == x0, y1 == y0.
+    pub pos: [f32; 4],
+    /// RGBA.
+    pub color: [u8; 4],
+    /// Multi-line.
+    pub text: String,
+    /// Unix seconds.
+    pub created: u64,
+    pub modified: u64,
+}
+
+impl Note {
+    pub fn new(id: u64, kind: Kind, pos: [f32; 4], color: [u8; 4]) -> Self {
+        let t = now();
+        Note { id, kind, pos, color, text: String::new(), created: t, modified: t }
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn next_id(notes: &[Note]) -> u64 {
+    notes.iter().map(|n| n.id).max().unwrap_or(0) + 1
+}
+
+// --- storage -----------------------------------------------------------------
+
+#[derive(Serialize, Deserialize)]
+struct NotesFile {
+    path: PathBuf,
+    notes: Vec<Note>,
+}
+
+/// `~/Library/Application Support/P1Viewer/notes/` (never next to the IIQ files).
+pub fn dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into());
+    home.join("Library/Application Support/P1Viewer/notes")
+}
+
+fn abs(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `<dir>/<fnv1a64(absolute path)>.json`, same keying as the adjustment sidecars.
+pub fn file_for(img: &Path) -> PathBuf {
+    let key = abs(img).to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3));
+    dir().join(format!("{key:016x}.json"))
+}
+
+/// Notes of `img`; empty when there are none. A file that doesn't parse is
+/// moved aside to `*.json.corrupt` (never silently overwritten).
+pub fn load(img: &Path) -> Vec<Note> {
+    let f = file_for(img);
+    let Ok(bytes) = std::fs::read(&f) else { return Vec::new() };
+    match serde_json::from_slice::<NotesFile>(&bytes) {
+        Ok(nf) => nf.notes,
+        Err(_) => {
+            let _ = std::fs::rename(&f, f.with_extension("json.corrupt"));
+            Vec::new()
+        }
+    }
+}
+
+/// Atomic (temp file + rename). No notes = no file.
+pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
+    let f = file_for(img);
+    if notes.is_empty() {
+        return match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(dir())?;
+    let json = serde_json::to_vec_pretty(&NotesFile { path: abs(img), notes: notes.to_vec() })?;
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &f)
+}
+
+// --- export ------------------------------------------------------------------
+
+/// One exported note. Pixel coordinates are in the full RAW resolution
+/// (`image_width` x `image_height`); a pin leaves `x2_px`/`y2_px` empty.
+#[derive(Clone, Debug, Serialize)]
+pub struct Row {
+    pub file: String,
+    pub note_id: u64,
+    pub kind: Kind,
+    pub text: String,
+    pub color: String,
+    pub color_name: String,
+    pub x_px: i64,
+    pub y_px: i64,
+    pub x2_px: Option<i64>,
+    pub y2_px: Option<i64>,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub altitude_m: Option<f64>,
+    pub yaw_deg: Option<f64>,
+    pub pitch_deg: Option<f64>,
+    pub roll_deg: Option<f64>,
+    pub created_utc: String,
+    pub modified_utc: String,
+}
+
+pub const CSV_HEADER: &str = "file,note_id,kind,text,color,color_name,x_px,y_px,x2_px,y2_px,image_width,image_height,latitude,longitude,altitude_m,yaw_deg,pitch_deg,roll_deg,created_utc,modified_utc";
+
+/// `meta` gives the RAW size (`width`/`height`) and GPS/attitude.
+pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta) -> Vec<Row> {
+    let (w, h) = (meta.width as f32, meta.height as f32);
+    let px = |v: f32, s: f32| (v * s).round() as i64;
+    notes
+        .iter()
+        .map(|n| {
+            let [x0, y0, x1, y1] = n.pos;
+            let rect = n.kind == Kind::Rect;
+            let [r, g, b, a] = n.color;
+            Row {
+                file: file.to_string(),
+                note_id: n.id,
+                kind: n.kind,
+                text: n.text.clone(),
+                color: if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") },
+                color_name: PALETTE.iter().find(|(_, c)| *c == n.color).map(|(s, _)| s.to_string()).unwrap_or_else(|| "custom".into()),
+                x_px: px(x0, w),
+                y_px: px(y0, h),
+                x2_px: rect.then(|| px(x1, w)),
+                y2_px: rect.then(|| px(y1, h)),
+                image_width: meta.width,
+                image_height: meta.height,
+                latitude: meta.gps_latitude,
+                longitude: meta.gps_longitude,
+                altitude_m: meta.gps_altitude,
+                yaw_deg: meta.yaw,
+                pitch_deg: meta.pitch,
+                roll_deg: meta.roll,
+                created_utc: iso_utc(n.created),
+                modified_utc: iso_utc(n.modified),
+            }
+        })
+        .collect()
+}
+
+/// All notes of `files` (in order). Reads metadata only for images that have notes.
+pub fn collect(files: &[PathBuf]) -> Vec<Row> {
+    let mut out = Vec::new();
+    for f in files {
+        let notes = load(f);
+        if notes.is_empty() {
+            continue;
+        }
+        let is_iiq = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("iiq"));
+        let meta = if is_iiq { iiq::read_meta(f).ok() } else { None }.unwrap_or_else(|| {
+            let (width, height) = image::image_dimensions(f).unwrap_or((0, 0));
+            iiq::Meta { width, height, ..Default::default() }
+        });
+        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        out.extend(rows(&name, &notes, &meta));
+    }
+    out
+}
+
+pub fn to_csv(rows: &[Row]) -> String {
+    fn q(s: &str) -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    }
+    fn o<T: ToString>(v: Option<T>) -> String {
+        v.map(|v| v.to_string()).unwrap_or_default()
+    }
+    let mut s = String::from(CSV_HEADER);
+    s.push('\n');
+    for r in rows {
+        let kind = if r.kind == Kind::Rect { "rect" } else { "pin" };
+        let cols = [
+            q(&r.file),
+            r.note_id.to_string(),
+            kind.into(),
+            q(&r.text),
+            r.color.clone(),
+            r.color_name.clone(),
+            r.x_px.to_string(),
+            r.y_px.to_string(),
+            o(r.x2_px),
+            o(r.y2_px),
+            r.image_width.to_string(),
+            r.image_height.to_string(),
+            o(r.latitude),
+            o(r.longitude),
+            o(r.altitude_m),
+            o(r.yaw_deg),
+            o(r.pitch_deg),
+            o(r.roll_deg),
+            r.created_utc.clone(),
+            r.modified_utc.clone(),
+        ];
+        s.push_str(&cols.join(","));
+        s.push('\n');
+    }
+    s
+}
+
+/// Export the notes of `files` to `out`: JSON (array of rows) if it ends in
+/// `.json`, CSV otherwise. Returns the number of notes written.
+pub fn export(files: &[PathBuf], out: &Path) -> io::Result<usize> {
+    let rows = collect(files);
+    let json = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let bytes = if json { serde_json::to_vec_pretty(&rows)? } else { to_csv(&rows).into_bytes() };
+    std::fs::write(out, bytes)?;
+    Ok(rows.len())
+}
+
+/// Unix seconds -> "YYYY-MM-DDTHH:MM:SSZ".
+pub fn iso_utc(t: u64) -> String {
+    let (days, secs) = ((t / 86_400) as i64, t % 86_400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_csv() {
+        let home = std::env::temp_dir().join(format!("p1v-notes-test-{}", std::process::id()));
+        std::env::set_var("HOME", &home); // only test touching HOME
+        let img = Path::new("/nonexistent/IMG_0001.IIQ");
+        let mut pin = Note::new(1, Kind::Pin, [0.25, 0.5, 0.25, 0.5], PALETTE[0].1);
+        pin.text = "Crack, \"hairline\"\nnear joint".into();
+        pin.created = 1_764_241_601; // 2025-11-27T11:06:41Z
+        let rect = Note::new(2, Kind::Rect, [0.1, 0.2, 0.3, 0.4], [1, 2, 3, 255]);
+        save(img, &[pin.clone(), rect.clone()]).unwrap();
+        assert!(file_for(img).starts_with(&home));
+        assert_eq!(load(img), vec![pin.clone(), rect]);
+        assert_eq!(next_id(&load(img)), 3);
+
+        let meta = iiq::Meta { width: 11664, height: 8750, gps_latitude: Some(52.5), gps_altitude: Some(120.25), yaw: Some(-3.5), ..Default::default() };
+        let csv = to_csv(&rows("IMG_0001.IIQ", &load(img), &meta));
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines[0], CSV_HEADER);
+        assert_eq!(lines[1], "IMG_0001.IIQ,1,pin,\"Crack, \"\"hairline\"\"");
+        assert!(lines[2].starts_with("near joint\",#FF453A,red,2916,4375,,,11664,8750,52.5,,120.25,-3.5,,,2025-11-27T11:06:41Z,"), "{}", lines[2]);
+        assert!(lines[3].starts_with("IMG_0001.IIQ,2,rect,,#010203,custom,1166,1750,3499,3500,11664,8750,"), "{}", lines[3]);
+
+        save(img, &[]).unwrap(); // no notes = no file
+        assert!(!file_for(img).exists());
+        let _ = std::fs::remove_dir_all(home);
+    }
+}
