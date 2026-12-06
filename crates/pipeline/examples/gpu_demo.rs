@@ -5,6 +5,7 @@
 //!
 //! Automation (env vars): P1_ADJ='{"exposure":1}' initial adjustments (JSON);
 //! P1_VIEW=scale,turns fixed zoom (1.0 = 100%) and quarter turns;
+//! P1_EDIT_CROP=1 show the uncropped image with the crop drawn as an overlay;
 //! P1_BIG=1 upscale to 11664x8750 U16 (RAW-size upload test);
 //! P1_BENCH=1 animate sliders for 300 frames and print frame times;
 //! P1_SHOT=out.png save a window screenshot, export the same adjustments at the
@@ -63,6 +64,7 @@ fn main() -> eframe::Result {
                 shot_img: Arc::new(Mutex::new(None)),
                 shot_rect: egui::Rect::NOTHING,
                 bench: std::env::var_os("P1_BENCH").is_some(),
+                edit_crop: std::env::var_os("P1_EDIT_CROP").is_some(),
             }))
         }),
     )
@@ -84,6 +86,7 @@ struct Demo {
     shot_img: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
     shot_rect: egui::Rect,
     bench: bool,
+    edit_crop: bool,
 }
 
 impl eframe::App for Demo {
@@ -119,6 +122,20 @@ impl Demo {
         s(ui, &mut a.angle, -45.0..=45.0, "Straighten °");
         s(ui, &mut a.perspective_h, -30.0..=30.0, "Perspective H");
         s(ui, &mut a.perspective_v, -30.0..=30.0, "Perspective V");
+        let mut on = a.crop.is_some();
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut on, "Crop");
+            ui.checkbox(&mut self.edit_crop, "edit (overlay on uncropped)");
+        });
+        if on != a.crop.is_some() {
+            a.crop = on.then_some([0.1, 0.1, 0.9, 0.9]);
+            self.scale = None;
+        }
+        if let Some(c) = &mut a.crop {
+            for (v, name) in c.iter_mut().zip(["Crop x0", "Crop y0", "Crop x1", "Crop y1"]) {
+                s(ui, v, 0.0..=1.0, name);
+            }
+        }
         ui.horizontal(|ui| {
             ui.label("LUT");
             if ui.text_edit_singleline(&mut self.lut).changed() {
@@ -175,11 +192,11 @@ impl Demo {
 
     fn canvas(&mut self, ui: &mut egui::Ui) {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), egui::Sense::drag());
-        let (mut iw, mut ih) = (self.img.width as f32, self.img.height as f32);
-        if self.turns % 2 == 1 {
-            (iw, ih) = (ih, iw);
-        }
-        let scale = self.scale.unwrap_or((rect.width() / iw).min(rect.height() / ih)); // None = fit
+        // While editing, paint uncropped; the crop rect maps 1:1 onto that image's uv.
+        let shown = Adjustments { crop: if self.edit_crop { None } else { self.adj.crop }, ..self.adj.clone() };
+        let size = pipeline::output_size(self.img.width, self.img.height, &shown);
+        let fit = View { scale: 1.0, offset: egui::Vec2::ZERO, quarter_turns: self.turns }.image_rect(rect, size);
+        let scale = self.scale.unwrap_or((rect.width() / fit.width()).min(rect.height() / fit.height())); // None = fit
         if let Some(pos) = resp.hover_pos() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let f = pinch * (scroll * 0.003).exp();
@@ -192,9 +209,13 @@ impl Demo {
         self.offset += resp.drag_delta();
         let view = View { scale: self.scale.unwrap_or(scale), offset: self.offset, quarter_turns: self.turns };
         ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
-        gpu::paint(ui, rect, ID, view, &self.adj);
+        gpu::paint(ui, rect, ID, view, &shown);
+        if let (true, Some([x0, y0, x1, y1])) = (self.edit_crop, self.adj.crop) {
+            let pts = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(u, v)| view.uv_to_screen(rect, size, egui::pos2(u, v))).to_vec();
+            ui.painter().with_clip_rect(rect).add(egui::Shape::closed_line(pts, egui::Stroke::new(2.0, egui::Color32::YELLOW)));
+        }
         ui.painter().text(rect.left_top() + egui::vec2(8.0, 8.0), egui::Align2::LEFT_TOP, format!("{:.0}%", view.scale * 100.0), egui::FontId::proportional(13.0), egui::Color32::WHITE);
-        self.shot_rect = egui::Rect::from_center_size(rect.center() + self.offset, egui::vec2(iw, ih) * view.scale);
+        self.shot_rect = view.image_rect(rect, size);
     }
 
     fn automate(&mut self, ctx: &egui::Context) {

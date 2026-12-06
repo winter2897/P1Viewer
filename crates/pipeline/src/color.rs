@@ -82,7 +82,12 @@ impl Params {
             std::array::from_fn(|i| std::array::from_fn(|j| (1.0 - sat) * LUMA[j] + if i == j { sat } else { 0.0 }));
         let mat = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| satm[i][k] * hue[k][j]).sum()));
 
-        let (geom, zoom) = geometry(a, w, h);
+        let (mut geom, zoom) = geometry(a, w, h);
+        if let Some([x0, y0, x1, y1]) = crop_rect(a) {
+            // Output uv -> crop region of the post-geometry frame, then the geometry map.
+            let c = [[x1 - x0, 0.0, x0], [0.0, y1 - y0, y0], [0.0, 0.0, 1.0]];
+            geom = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| geom[i][k] * c[k][j]).sum()));
+        }
         Params {
             gain,
             shadows: (a.shadows - 100.0) / 100.0,
@@ -92,9 +97,17 @@ impl Params {
             mat,
             lut_strength: a.lut_strength / 100.0,
             geom,
-            geom_identity: a.angle == 0.0 && a.perspective_h == 0.0 && a.perspective_v == 0.0,
+            geom_identity: a.angle == 0.0 && a.perspective_h == 0.0 && a.perspective_v == 0.0 && a.crop.is_none(),
             zoom,
         }
+    }
+
+    /// Inverse of `map_uv`: source uv -> output uv (None behind the camera plane).
+    pub fn unmap_uv(&self, u: f32, v: f32) -> Option<(f32, f32)> {
+        let m = inv(&self.geom.map(|r| r.map(|x| x as f64)));
+        let (u, v) = (u as f64, v as f64);
+        let z = m[2][0] * u + m[2][1] * v + m[2][2];
+        (z.abs() > 1e-12).then(|| (((m[0][0] * u + m[0][1] * v + m[0][2]) / z) as f32, ((m[1][0] * u + m[1][1] * v + m[1][2]) / z) as f32))
     }
 
     pub fn map_uv(&self, u: f32, v: f32) -> (f32, f32) {
@@ -102,6 +115,12 @@ impl Params {
         let z = g[2][0] * u + g[2][1] * v + g[2][2];
         ((g[0][0] * u + g[0][1] * v + g[0][2]) / z, (g[1][0] * u + g[1][1] * v + g[1][2]) / z)
     }
+}
+
+/// `adj.crop` ordered (x0 < x1, y0 < y1) and clamped to 0..=1.
+pub(crate) fn crop_rect(a: &Adjustments) -> Option<[f32; 4]> {
+    let [x0, y0, x1, y1] = a.crop?.map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
+    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
