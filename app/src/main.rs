@@ -28,6 +28,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([760.0, 480.0])
             .with_title("P1Viewer")
             .with_app_id("P1Viewer")
+            // Empty icon = eframe leaves the Dock icon alone (else it swaps in the egui logo at launch).
+            .with_icon(egui::IconData::default())
             .with_fullsize_content_view(true)
             .with_titlebar_shown(false)
             .with_title_shown(false)
