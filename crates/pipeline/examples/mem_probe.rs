@@ -94,30 +94,57 @@ impl Gfx {
         (cpu, t.elapsed())
     }
 
-    fn upload(&self, id: u64, img: &iiq::Image) -> Duration {
+    /// prepare, then commit calls back to back, each waited on; reports the
+    /// prepare time, the commit calls with their worst CPU and CPU+GPU time, total.
+    fn upload(&self, id: u64, img: &iiq::Image) -> String {
         let t = Instant::now();
-        gpu::upload(&self.rs, ImageId(id), img);
-        self.rs.device.poll(wgpu::PollType::wait_indefinitely()).unwrap(); // GPU work (mips) done too
-        t.elapsed()
+        let mut p = gpu::prepare(&self.rs, img);
+        let tp = t.elapsed();
+        let (mut n, mut cpu, mut all) = (0, Duration::ZERO, Duration::ZERO);
+        loop {
+            let t = Instant::now();
+            let done = gpu::commit(&self.rs, ImageId(id), &mut p);
+            let c = t.elapsed();
+            self.rs.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            (n, cpu, all) = (n + 1, cpu.max(c), all.max(t.elapsed()));
+            if std::env::var_os("STEPS").is_some() {
+                eprint!("[{:.1} ms] ", t.elapsed().as_secs_f64() * 1e3);
+            }
+            if done {
+                break;
+            }
+        }
+        format!("prepare {} / {n} commits, worst cpu {} / incl. GPU {} / total {}", ms(tp), ms(cpu), ms(all), ms(t.elapsed()))
     }
 
-    /// Frames at 60 Hz on this thread while `work` runs on another; worst frame.
-    fn frames_during(&self, id: ImageId, work: impl FnOnce() + Send) -> (Duration, Duration, usize) {
-        let done = std::sync::atomic::AtomicBool::new(false);
-        let (mut cpu, mut all, mut n) = (Duration::ZERO, Duration::ZERO, 0);
+    /// Frames at 60 Hz on this thread while `work` prepares an image on another;
+    /// the frame after it lands also commits it as `new` (as the app's UI thread
+    /// would), one commit call per frame. Worst frame (cpu incl. commit, gpu done)
+    /// and the worst commit call.
+    fn frames_during(&self, id: ImageId, new: ImageId, work: impl FnOnce() -> gpu::Prepared + Send) -> (Duration, Duration, Duration, usize) {
+        let slot = std::sync::Mutex::new(None);
+        let (mut cpu, mut all, mut commit, mut n) = (Duration::ZERO, Duration::ZERO, Duration::ZERO, 0usize);
+        let mut pending: Option<gpu::Prepared> = None;
         std::thread::scope(|s| {
-            s.spawn(|| {
-                work();
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            s.spawn(|| *slot.lock().unwrap() = Some(work()));
+            loop {
                 let t = Instant::now();
+                pending = pending.take().or_else(|| slot.lock().unwrap().take());
+                let mut last = false;
+                if let Some(p) = pending.as_mut() {
+                    last = gpu::commit(&self.rs, new, p);
+                    commit = commit.max(t.elapsed());
+                }
+                let before = t.elapsed(); // commit, if any
                 let (c, a) = self.frame(id, 1.0);
-                (cpu, all, n) = (cpu.max(c), all.max(a), n + 1);
+                (cpu, all, n) = (cpu.max(before + c), all.max(before + a), n + 1);
                 std::thread::sleep(Duration::from_micros(16_667).saturating_sub(t.elapsed()));
+                if last {
+                    break;
+                }
             }
         });
-        (cpu, all, n)
+        (cpu, all, commit, n)
     }
 }
 
@@ -130,9 +157,9 @@ fn main() {
     report("start");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
-    let mut limits = wgpu::Limits::default();
-    limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+    // The device the app gets with `wgpu_options: gpu::wgpu_configuration()`.
+    let egui_wgpu::WgpuSetup::CreateNew(setup) = gpu::wgpu_configuration().wgpu_setup else { unreachable!() };
+    let (device, queue) = block_on(adapter.request_device(&(setup.device_descriptor)(&adapter))).unwrap();
     let format = wgpu::TextureFormat::Bgra8Unorm;
     let renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
     let rs = egui_wgpu::RenderState {
@@ -169,7 +196,7 @@ fn main() {
     report("decoded");
 
     // --- one full RAW: cold upload, first paint, release.
-    println!("upload #1 (cold): {}", ms(g.upload(1, &img)));
+    println!("upload #1 (cold): {}", g.upload(1, &img));
     let (c, a) = g.frame(ImageId(1), 0.12);
     println!("first paint: cpu {} / gpu done {}", ms(c), ms(a));
     report("uploaded");
@@ -185,7 +212,7 @@ fn main() {
     report("released");
     std::thread::sleep(Duration::from_secs(2));
     report("released + 2 s");
-    println!("upload #2 (warm): {}", ms(g.upload(2, &img)));
+    println!("upload #2 (warm): {}", g.upload(2, &img));
     gpu::release(&g.rs, ImageId(2));
 
     // --- working set the app keeps: 2 full + 2 half.
@@ -204,18 +231,21 @@ fn main() {
     }
     println!("idle frames: worst cpu {} / gpu done {}", ms(base.0), ms(base.1));
     gpu::release(&g.rs, ImageId(11));
-    let (c, a, n) = g.frames_during(ImageId(10), || {
-        println!("  bg upload: {}", ms(g.upload(13, &img)));
+    let (c, a, k, n) = g.frames_during(ImageId(10), ImageId(13), || {
+        let t = Instant::now();
+        let p = gpu::prepare(&g.rs, &img);
+        println!("  bg prepare: {}", ms(t.elapsed()));
+        p
     });
-    println!("frames during bg upload: {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
-    let (c, a, n) = g.frames_during(ImageId(10), || {
+    println!("frames during bg prepare + UI commits: {n}, worst commit call {}, worst frame cpu {} / gpu done {}", ms(k), ms(c), ms(a));
+    gpu::release(&g.rs, ImageId(13));
+    let (c, a, k, n) = g.frames_during(ImageId(10), ImageId(14), || {
         let t = Instant::now();
         let im = iiq::decode_raw(&path).unwrap();
         println!("  bg decode: {}", ms(t.elapsed()));
-        gpu::release(&g.rs, ImageId(13));
-        println!("  bg upload: {}", ms(g.upload(14, &im)));
+        gpu::prepare(&g.rs, &im)
     });
-    println!("frames during bg decode + upload: {n}, worst cpu {} / gpu done {}", ms(c), ms(a));
+    println!("frames during bg decode + prepare + UI commits: {n}, worst commit call {}, worst frame cpu {} / gpu done {}", ms(k), ms(c), ms(a));
     drop(img);
     drop(half);
 

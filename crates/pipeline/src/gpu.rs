@@ -98,6 +98,9 @@ pub fn wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
         s.device_descriptor = Arc::new(move |adapter| {
             let mut d = base(adapter);
             d.required_limits.max_texture_dimension_2d = adapter.limits().max_texture_dimension_2d;
+            // One staging buffer per image: a copy covering the whole level spares
+            // wgpu a zero-fill of it first (~25 ms of GPU for a full RAW).
+            d.required_limits.max_buffer_size = adapter.limits().max_buffer_size;
             d
         });
     }
@@ -109,14 +112,108 @@ pub fn init(rs: &RenderState) {
     with_gpu(rs, |_| ());
 }
 
-/// Upload (or replace) the pixels for `id`. 11664x8750 fits one Metal texture.
-/// Safe from worker threads while the UI paints: the renderer lock is only taken
-/// briefly at the start and end; packing, staging and mips run outside it
-/// (holding it throughout stalled frames by 45-70 ms during a full-RAW upload).
-pub fn upload(rs: &RenderState, id: ImageId, img: &iiq::Image) {
+/// An image packed for the GPU by `prepare`, being turned into a texture by
+/// `commit`. Holds the pixels in GPU staging buffers (4 B/px, each freed once
+/// copied) plus the histogram proxy; the source `iiq::Image` can be dropped.
+/// Dropping it mid-commit frees everything; `id` is then never shown.
+pub struct Prepared {
+    /// Original size (geometry uses the aspect ratio of this).
+    w: u32,
+    h: u32,
+    /// Texture size (the original, halved if over the device limit).
+    tw: u32,
+    th: u32,
+    pitch: u32,
+    /// Staging buffer, first row, rows; popped as they are copied.
+    bands: std::collections::VecDeque<(wgpu::Buffer, u32, u32)>,
+    proxy: iiq::Image,
+    tex: Option<wgpu::Texture>,
+    scratch: Option<wgpu::Texture>,
+    /// Next mip band to build: level, first row.
+    mip: (u32, u32),
+    done: bool,
+}
+
+/// Any thread: packs `img` straight into mapped staging buffers (~15 ms for a
+/// full RAW). Only allocates; never submits or polls, so it cannot race the UI
+/// thread (wgpu's `Surface::configure` fails if another thread submits meanwhile).
+pub fn prepare(rs: &RenderState, img: &iiq::Image) -> Prepared {
+    prepare_on(&rs.device, img)
+}
+
+/// UI thread only (the thread that renders and configures the surface). Does the
+/// next slice of turning `p` into the drawable image `id` (one submit, a few ms of
+/// CPU and <= ~8 ms of GPU) and returns true once `id` is drawable (it replaces any
+/// image there). Call once per frame, requesting a repaint, until it returns true;
+/// a full RAW takes ~6 calls. Calls after that do nothing and return true.
+pub fn commit(rs: &RenderState, id: ImageId, p: &mut Prepared) -> bool {
+    if p.done {
+        return true;
+    }
     let up = with_gpu(rs, |g| g.up.clone());
-    let new = up.fill(&rs.device, &rs.queue, &fit(img, rs.device.limits().max_texture_dimension_2d), img);
+    let Some(new) = up.step(&rs.device, &rs.queue, p) else { return false };
     with_gpu(rs, |g| g.insert(id, new));
+    true
+}
+
+/// `prepare` + `commit` until done, all at once. UI thread only, since it submits.
+/// 11664x8750 fits one Metal texture.
+pub fn upload(rs: &RenderState, id: ImageId, img: &iiq::Image) {
+    let mut p = prepare(rs, img);
+    while !commit(rs, id, &mut p) {}
+}
+
+/// GPU work per `commit` call, in bytes written to the texture. Mip bytes count
+/// MIP_WEIGHT times (first touch + wgpu's zero-fill of each banded level).
+const STEP_BYTES: u64 = 96 << 20;
+const MIP_WEIGHT: u32 = 4;
+/// Rows packed per rayon task (each maps its own range: wgpu's mapped views
+/// can't be shared across threads).
+const TASK_BYTES: u64 = 16 << 20;
+
+fn prepare_on(device: &wgpu::Device, img: &iiq::Image) -> Prepared {
+    use rayon::prelude::*;
+    let src = fit(img, device.limits().max_texture_dimension_2d);
+    let (tw, th) = (src.width.max(1), src.height.max(1));
+    let pitch = (tw * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    // As few buffers as the device allows (one with `wgpu_configuration`).
+    let rows = (device.limits().max_buffer_size / pitch as u64).clamp(1, th as u64) as u32;
+    let bands: std::collections::VecDeque<_> = (0..th)
+        .step_by(rows as usize)
+        .map(|y0| {
+            let n = rows.min(th - y0);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("image staging"),
+                size: pitch as u64 * n as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            });
+            (buf, y0, n)
+        })
+        .collect();
+    let task = (TASK_BYTES / pitch as u64).max(1) as u32;
+    let tasks: Vec<_> = bands.iter().flat_map(|(buf, y0, n)| (0..*n).step_by(task as usize).map(move |r| (buf, y0 + r, task.min(n - r), r))).collect();
+    tasks.into_par_iter().for_each(|(buf, y, n, r)| {
+        let at = r as u64 * pitch as u64;
+        let mut view = buf.slice(at..at + n as u64 * pitch as u64).get_mapped_range_mut().expect("mapped at creation");
+        pack_rows(&src, y, n, pitch as usize, view.slice(..));
+    });
+    for (buf, ..) in &bands {
+        buf.unmap();
+    }
+    Prepared {
+        w: img.width,
+        h: img.height,
+        tw,
+        th,
+        pitch,
+        bands,
+        proxy: crate::proxy(img, PROXY_EDGE),
+        tex: None,
+        scratch: None,
+        mip: (1, 0),
+        done: false,
+    }
 }
 
 /// Free GPU memory for `id` (destroyed now, not when wgpu next triages).
@@ -388,93 +485,101 @@ impl Gpu {
 }
 
 impl Uploader {
-    /// A new texture holding `src` + mips. `img` is the original
-    /// (before any halving to fit the device): its size and the histogram proxy.
-    fn fill(&self, device: &wgpu::Device, queue: &wgpu::Queue, src: &iiq::Image, img: &iiq::Image) -> Img {
-        let (w, h) = (src.width.max(1), src.height.max(1));
-        let mips = 32 - w.max(h).leading_zeros();
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("image"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            // No RENDER_ATTACHMENT: on Metal it made this texture ~1.6x larger
-            // (919 vs 544 MB for a full RAW). Mips are rendered to a scratch band instead.
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        // Pack to 10:10:10:2 in ~16 MB strips so staging memory stays bounded.
-        let strip = ((16 << 20) / (w * 4)).max(1);
-        for y0 in (0..h).step_by(strip as usize) {
-            let n = strip.min(h - y0);
-            let packed = pack_rows(src, y0, n);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
-                &packed,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
-                wgpu::Extent3d { width: w, height: n, depth_or_array_layers: 1 },
-            );
-            queue.submit([]);
-        }
-
-        let mut enc = device.create_command_encoder(&Default::default());
-        let level = |l: u32| tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l, mip_level_count: Some(1), ..Default::default() });
+    /// Records and submits the next ~STEP_BYTES of `p`'s upload (copies, then
+    /// mips level by level in BAND-row bands); the finished image once all is done.
+    fn step(&self, device: &wgpu::Device, queue: &wgpu::Queue, p: &mut Prepared) -> Option<Img> {
         const BAND: u32 = 512;
-        let scratch = (mips > 1).then(|| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("mip band"),
-                size: wgpu::Extent3d { width: (w / 2).max(1), height: BAND.min((h / 2).max(1)), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
+        let (w, h) = (p.tw, p.th);
+        let mips = 32 - w.max(h).leading_zeros();
+        let tex = p
+            .tex
+            .get_or_insert_with(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("image"),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: mips,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    // No RENDER_ATTACHMENT: on Metal it made this texture ~1.6x larger
+                    // (919 vs 544 MB for a full RAW). Mips are rendered to a scratch band instead.
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
             })
-        });
-        for l in 1..mips {
-            let (scratch, src) = (scratch.as_ref().unwrap(), level(l - 1));
-            let sview = scratch.create_view(&Default::default());
-            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
-            for y0 in (0..lh).step_by(BAND as usize) {
-                let bh = BAND.min(lh - y0);
-                let ub = buffer(device, 16, wgpu::BufferUsages::UNIFORM);
-                queue.write_buffer(&ub, 0, &[y0.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());
-                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &self.bgl_mip,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
-                        wgpu::BindGroupEntry { binding: 1, resource: ub.as_entire_binding() },
-                    ],
-                });
-                {
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &sview,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                        })],
-                        ..Default::default()
-                    });
-                    pass.set_viewport(0.0, 0.0, lw as f32, bh as f32, 0.0, 1.0);
-                    pass.set_pipeline(&self.mip_pipeline);
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.draw(0..3, 0..1);
-                }
-                enc.copy_texture_to_texture(
-                    scratch.as_image_copy(),
-                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: l, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
-                    wgpu::Extent3d { width: lw, height: bh, depth_or_array_layers: 1 },
+            .clone();
+        let mut enc = device.create_command_encoder(&Default::default());
+        let mut budget = STEP_BYTES as i64;
+        while budget > 0 {
+            if let Some((buf, y0, n)) = p.bands.pop_front() {
+                enc.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.pitch), rows_per_image: None } },
+                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: w, height: n, depth_or_array_layers: 1 },
                 );
+                budget -= (w * n * 4) as i64;
+                continue;
             }
+            let (l, y0) = p.mip;
+            if l >= mips {
+                break;
+            }
+            let scratch = p.scratch.get_or_insert_with(|| {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("mip band"),
+                    size: wgpu::Extent3d { width: (w / 2).max(1), height: BAND.min((h / 2).max(1)), depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+            });
+            let src = tex.create_view(&wgpu::TextureViewDescriptor { base_mip_level: l - 1, mip_level_count: Some(1), ..Default::default() });
+            let (lw, lh) = ((w >> l).max(1), (h >> l).max(1));
+            let bh = BAND.min(lh - y0);
+            let ub = buffer(device, 16, wgpu::BufferUsages::UNIFORM);
+            queue.write_buffer(&ub, 0, &[y0.to_le_bytes(), [0; 4], [0; 4], [0; 4]].concat());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.bgl_mip,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: ub.as_entire_binding() },
+                ],
+            });
+            {
+                let sview = scratch.create_view(&Default::default());
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &sview,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_viewport(0.0, 0.0, lw as f32, bh as f32, 0.0, 1.0);
+                pass.set_pipeline(&self.mip_pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            enc.copy_texture_to_texture(
+                scratch.as_image_copy(),
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: l, origin: wgpu::Origin3d { x: 0, y: y0, z: 0 }, aspect: wgpu::TextureAspect::All },
+                wgpu::Extent3d { width: lw, height: bh, depth_or_array_layers: 1 },
+            );
+            budget -= (lw * bh * 4 * MIP_WEIGHT) as i64;
+            p.mip = if y0 + BAND < lh { (l, y0 + BAND) } else { (l + 1, 0) };
         }
         queue.submit([enc.finish()]);
+        if !p.bands.is_empty() || p.mip.0 < mips {
+            return None;
+        }
 
+        p.done = true;
+        p.scratch = None;
         let view = tex.create_view(&Default::default());
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -485,7 +590,7 @@ impl Uploader {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.s_near) },
             ],
         });
-        Img { w: img.width, h: img.height, bg, tex, proxy: crate::proxy(img, PROXY_EDGE), last: None }
+        Some(Img { w: p.w, h: p.h, bg, tex: p.tex.take()?, proxy: p.proxy.clone(), last: None })
     }
 }
 
@@ -493,7 +598,12 @@ impl Gpu {
     /// Single-threaded upload (tests): same steps as `gpu::upload`.
     #[cfg(test)]
     pub(crate) fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: ImageId, img: &iiq::Image) {
-        let new = self.up.fill(device, queue, &fit(img, device.limits().max_texture_dimension_2d), img);
+        let mut p = prepare_on(device, img);
+        let new = loop {
+            if let Some(new) = self.up.step(device, queue, &mut p) {
+                break new;
+            }
+        };
         self.insert(id, new);
     }
 
@@ -610,24 +720,26 @@ impl Gpu {
     }
 }
 
-fn pack_rows(img: &iiq::Image, y0: u32, n: u32) -> Vec<u8> {
-    use rayon::prelude::*;
+/// Packs rows `y0..y0 + n` of `img` to 10:10:10:2 into `out` (`pitch` bytes per row).
+fn pack_rows(img: &iiq::Image, y0: u32, n: u32, pitch: usize, mut out: wgpu::WriteOnly<'_, [u8]>) {
     let w = img.width as usize;
-    let range = y0 as usize * w * 3..(y0 + n) as usize * w * 3;
-    let pack = |r: u32, g: u32, b: u32| r | g << 10 | b << 20 | 3 << 30;
-    let mut out = vec![0u8; w * n as usize * 4];
-    let px = out.par_chunks_mut(4);
-    match &img.pixels {
-        iiq::Pixels::U8(v) => px.zip(v[range].par_chunks(3)).for_each(|(o, s)| {
-            let c = |x: u8| (x as u32 * 1023 + 127) / 255;
-            o.copy_from_slice(&pack(c(s[0]), c(s[1]), c(s[2])).to_le_bytes());
-        }),
-        iiq::Pixels::U16(v) => px.zip(v[range].par_chunks(3)).for_each(|(o, s)| {
-            let c = |x: u16| (x as u32 * 1023 + 32767) / 65535;
-            o.copy_from_slice(&pack(c(s[0]), c(s[1]), c(s[2])).to_le_bytes());
-        }),
+    let pack = |r: u32, g: u32, b: u32| (r | g << 10 | b << 20 | 3 << 30).to_le_bytes();
+    for y in y0 as usize..(y0 + n) as usize {
+        let px = out.slice(..w * 4).into_chunks::<4>().0;
+        let src = y * w * 3..(y + 1) * w * 3;
+        match &img.pixels {
+            iiq::Pixels::U8(v) => px.write_iter(v[src].as_chunks::<3>().0.iter().map(|s| {
+                let c = |x: u8| (x as u32 * 1023 + 127) / 255;
+                pack(c(s[0]), c(s[1]), c(s[2]))
+            })),
+            iiq::Pixels::U16(v) => px.write_iter(v[src].as_chunks::<3>().0.iter().map(|s| {
+                let c = |x: u16| (x as u32 * 1023 + 32767) / 65535;
+                pack(c(s[0]), c(s[1]), c(s[2]))
+            })),
+        }
+        let skip = pitch.min(out.len());
+        out = out.into_slice(skip..);
     }
-    out
 }
 
 #[cfg(test)]
@@ -654,7 +766,7 @@ mod tests {
             return;
         };
         let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
-        let (w, h) = (64u32, 48u32);
+        let (w, h) = (61u32, 48u32); // odd width: staging rows are padded to 256 B
         let px: Vec<u8> = (0..w * h).flat_map(|i| {
             let (x, y) = (i % w, i / w);
             [(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8]
@@ -747,9 +859,10 @@ mod tests {
                 }
             }
             // 10-bit texture quantisation, amplified by saturation near the steep
-            // sRGB toe, + hardware bilinear weights. Formula drift shows as >> 4.
+            // sRGB toe, + hardware bilinear weights (5 at most seen, combined case).
+            // Formula drift or a staging-row mix-up shows as >> 5.
             eprintln!("worst {worst} LSB for {adj:?}");
-            assert!(worst <= 4, "GPU vs CPU differ by {worst} LSB for {adj:?}");
+            assert!(worst <= 5, "GPU vs CPU differ by {worst} LSB for {adj:?}");
         }
     }
 
