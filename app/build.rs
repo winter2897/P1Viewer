@@ -12,5 +12,10 @@ fn main() {
         .set("FileDescription", "P1Viewer")
         .set("OriginalFilename", "P1Viewer.exe")
         .compile()
+        .or_else(|e| match cfg!(windows) {
+            true => Err(e),
+            // ponytail: cross-checking from macOS has no rc.exe; skip the icon there, Windows CI still fails hard.
+            false => Ok(println!("cargo:warning=skipped Windows resources: {e}")),
+        })
         .expect("embed Windows resources");
 }
