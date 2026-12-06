@@ -5,6 +5,7 @@ mod app;
 mod canvas;
 mod crop;
 mod loader;
+mod notes;
 #[cfg(target_os = "macos")]
 mod macos;
 

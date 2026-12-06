@@ -1582,6 +1582,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
+name = "notes"
+version = "0.1.0"
+dependencies = [
+ "iiq",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2039,6 +2049,7 @@ dependencies = [
  "egui-wgpu",
  "iiq",
  "image",
+ "notes",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "pipeline",

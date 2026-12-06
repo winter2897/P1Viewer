@@ -88,6 +88,7 @@ pub struct App {
     /// What the canvas painted this frame (image, adjustments), for the histogram.
     painted: Option<(ImageId, Adjustments)>,
     hist: Option<((ImageId, Adjustments), Hist)>,
+    notes: crate::notes::Notes,
 }
 
 impl App {
@@ -126,6 +127,7 @@ impl App {
             crop: None,
             painted: None,
             hist: None,
+            notes: crate::notes::Notes::new(&cc.egui_ctx),
         };
         if let Some(p) = arg {
             app.open(p);
@@ -556,7 +558,7 @@ impl App {
                     self.zoom_to(self.scale() * f, pos, rect);
                 }
             }
-            if resp.dragged() {
+            if resp.dragged() && !self.notes.owns_pointer() {
                 if self.zoom.is_none() {
                     self.zoom = Some(self.last_fit);
                 }
@@ -589,7 +591,7 @@ impl App {
                 _ => (cid, csize),
             };
             canvas::paint(ui, rect, id, view(size), &adj);
-            self.painted = Some((id, adj));
+            self.painted = Some((id, adj.clone()));
             if magnified {
                 match &self.raw {
                     None => {
@@ -606,6 +608,10 @@ impl App {
         }
         if self.crop.is_some() {
             self.crop_overlay(ui, rect, &resp, full, view(full));
+        }
+        if self.crop.is_none() {
+            // notes map source <-> output themselves: SOURCE size, the painted view and adjustments
+            self.notes.canvas(ui, &resp, rect, full, view(full), &adj, &path);
         }
         if let Some(h) = hint {
             let pos = pos2(rect.center().x, rect.bottom() - STATUS_H - 86.0);
@@ -793,7 +799,7 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut Ui, full: Rect) {
         let ctx = ui.ctx().clone();
-        egui::Area::new(Id::unique("toolbar")).fixed_pos(pos2(full.center().x - 120.0, full.top() + 46.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
+        egui::Area::new(Id::unique("toolbar")).fixed_pos(pos2(full.center().x, full.top() + 46.0)).pivot(Align2::CENTER_TOP).order(egui::Order::Foreground).show(&ctx, |ui| {
             bar_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -821,6 +827,7 @@ impl App {
                     if tool(ui, ph::SLIDERS_HORIZONTAL, self.show_adjust, "Adjustments (E)").clicked() {
                         self.show_adjust = !self.show_adjust;
                     }
+                    self.notes.toolbar(ui);
                 });
             });
         });
@@ -902,6 +909,7 @@ impl App {
             let p = self.files[i].clone();
             if let Some(t) = self.thumb(&p) {
                 ui.painter().with_clip_rect(r).image(t.id(), r, cover_uv(t.resolution_vec2()), Color32::WHITE);
+                self.notes.badge(ui, r, &p);
             } else {
                 ui.painter().rect_filled(r, 2.0, Color32::from_gray(30));
             }
@@ -945,6 +953,7 @@ impl App {
                     if let Some(t) = self.thumb(&p) {
                         let fit = contain(t.resolution_vec2(), img_box);
                         ui.painter().image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                        self.notes.badge(ui, fit, &p);
                         if sel {
                             ui.painter().rect_stroke(fit.expand(2.0), 3.0, Stroke::new(2.0, BLUE), egui::StrokeKind::Outside);
                         }
@@ -1193,6 +1202,9 @@ impl eframe::App for App {
                 if self.show_info {
                     self.info_panel(ui, full);
                 }
+                if let Some((z, o)) = self.notes.panel(ui, full, if self.show_adjust { adjust::WIDTH + 10.0 } else { 0.0 }, &self.files) {
+                    (self.zoom, self.offset) = (Some(z), o);
+                }
             }
             if self.show_adjust {
                 self.adjust_panel(ui, full, img.bottom());
@@ -1200,6 +1212,9 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
+        if let Some(t) = self.notes.take_toast() {
+            self.toast(t);
+        }
         self.draw_toast(ui, img);
     }
 
@@ -1215,7 +1230,7 @@ fn bar_frame() -> egui::Frame {
     egui::Frame::new().fill(BAR).stroke(Stroke::new(1.0, Color32::from_white_alpha(18))).corner_radius(12).inner_margin(egui::Margin::symmetric(6, 5))
 }
 
-fn tool(ui: &mut Ui, icon: &str, active: bool, tip: &str) -> egui::Response {
+pub fn tool(ui: &mut Ui, icon: &str, active: bool, tip: &str) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(32.0, 30.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     if active || resp.hovered() {
