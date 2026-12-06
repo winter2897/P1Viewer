@@ -1,0 +1,67 @@
+; Inno Setup 6.3+ script for P1Viewer (x64).
+; Build: iscc /DMyAppVersion=0.1.0 packaging\windows\P1Viewer.iss
+;   expects target\release\P1Viewer.exe; writes target\installer\P1Viewer-<version>-Setup.exe
+
+#ifndef MyAppVersion
+  #define MyAppVersion "0.0.0"
+#endif
+#define MyAppName "P1Viewer"
+#define MyAppExe "P1Viewer.exe"
+#define ProgId "P1Viewer.iiq"
+
+[Setup]
+AppId={{67686B1E-2712-45DC-B33A-29BDCBEBB9FA}
+AppName={#MyAppName}
+AppVersion={#MyAppVersion}
+AppVerName={#MyAppName} {#MyAppVersion}
+AppPublisher=P1Viewer
+AppPublisherURL=https://github.com/winter2897/P1Viewer
+AppSupportURL=https://github.com/winter2897/P1Viewer/issues
+VersionInfoVersion={#MyAppVersion}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+; Per-user install by default; the dialog lets the user pick "all users" (admin).
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0
+LicenseFile=..\..\LICENSE
+SetupIconFile=P1Viewer.ico
+UninstallDisplayIcon={app}\{#MyAppExe}
+OutputDir=..\..\target\installer
+OutputBaseFilename={#MyAppName}-{#MyAppVersion}-Setup
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+ChangesAssociations=yes
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+Source: "..\..\target\release\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
+Source: "..\..\README.md"; DestDir: "{app}"
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
+
+[Registry]
+; "Open with P1Viewer" for .iiq without taking over the default handler.
+; Extensions are case-insensitive in the registry, so this also covers .IIQ.
+Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "Phase One IIQ RAW image"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExe},0"
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\.iiq\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#MyAppName}"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\SupportedTypes"; ValueType: string; ValueName: ".iiq"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExe}\shell\open\command"; ValueType: string; ValueData: """{app}\{#MyAppExe}"" ""%1"""
+
+[Run]
+Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent

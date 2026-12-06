@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! P1Viewer: native macOS viewer for Phase One IIQ files.
 
 mod adjust;
