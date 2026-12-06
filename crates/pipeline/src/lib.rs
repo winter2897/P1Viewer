@@ -42,6 +42,10 @@ pub struct Adjustments {
     /// %, 0..=100, default 100.
     pub lut_strength: f32,
     pub curves: Curves,
+    /// Crop rect `[x0, y0, x1, y1]`, normalised 0..=1, in the image *after*
+    /// straighten/perspective. None = no crop. Applied last in geometry; the
+    /// view and export show only this region (see `output_size`).
+    pub crop: Option<[f32; 4]>,
 }
 
 /// Control points in 0..=1 (x = input, y = output), sorted by x, always
@@ -80,6 +84,7 @@ impl Default for Adjustments {
             lut: None,
             lut_strength: 100.0,
             curves: Curves::default(),
+            crop: None,
         }
     }
 }
@@ -87,6 +92,16 @@ impl Default for Adjustments {
 impl Adjustments {
     pub fn is_identity(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Pixel size of what `gpu::paint` / `export` show for a `w`x`h` source:
+/// the crop region if any, else the full size. With a crop, `gpu::View`
+/// scale/offset refer to this region (its centre is the view centre).
+pub fn output_size(w: u32, h: u32, adj: &Adjustments) -> (u32, u32) {
+    match adj.crop {
+        Some([x0, y0, x1, y1]) => ((((x1 - x0).abs() * w as f32).round() as u32).max(1), (((y1 - y0).abs() * h as f32).round() as u32).max(1)),
+        None => (w, h),
     }
 }
 
