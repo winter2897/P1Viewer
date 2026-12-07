@@ -109,13 +109,15 @@ pub struct Notes {
     new_project: Option<(String, bool, bool)>,
     /// View to centre on a note (next suggestion), handed to app.rs by `panel`.
     jump: Option<(f32, Vec2)>,
+    /// Left edge of the open notes panel (last frame): the popover stays left of it.
+    panel_left: Option<f32>,
 }
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, panel, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { tool: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: None, jump: None }
+        Notes { tool: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: None, jump: None, panel_left: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -445,10 +447,12 @@ impl Notes {
         let (mut class, mut review) = (None, None);
         let set = self.set.clone().filter(|s| n.kind == Kind::Rect && !s.classes.is_empty());
         let suggestion = match &n.status {
-            Status::Suggested { model, score } => Some(format!("{model} · {:.0}%", score * 100.0)),
+            Status::Suggested { model, score } => Some((format!("{:.0}%", score * 100.0), model.clone())),
             _ => None,
         };
-        egui::Area::new(Id::unique(("note_edit", id))).fixed_pos(anchor).order(egui::Order::Foreground).constrain(true).show(ctx, |ui| {
+        let mut room = ctx.content_rect();
+        room.max.x = self.panel_left.map_or(room.max.x, |x| x - 8.0);
+        egui::Area::new(Id::unique(("note_edit", id))).fixed_pos(anchor).order(egui::Order::Foreground).constrain_to(room).show(ctx, |ui| {
             glass(12).inner_margin(12).show(ui, |ui| {
                 ui.set_width(250.0);
                 ui.horizontal(|ui| {
@@ -456,8 +460,8 @@ impl Notes {
                     ui.label(egui::RichText::new(icon).color(c32(n.color)).size(15.0));
                     let title = if suggestion.is_some() { "Suggestion" } else if n.kind == Kind::Pin { "Pin note" } else { "Region note" };
                     ui.label(egui::RichText::new(title).font(semibold(13.0)));
-                    if let Some(s) = &suggestion {
-                        ui.label(egui::RichText::new(s).size(11.0).color(Color32::from_gray(150)));
+                    if let Some((score, model)) = &suggestion {
+                        ui.label(egui::RichText::new(score).size(11.0).color(Color32::from_gray(150))).on_hover_text(format!("Model: {model}"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let b = egui::Button::new(egui::RichText::new(ph::TRASH).size(14.0)).frame(false);
@@ -516,7 +520,7 @@ impl Notes {
                     ui.label(egui::RichText::new(notes::iso_utc(n.modified).replace('T', " ").replace('Z', " UTC")).size(10.5).color(Color32::from_gray(130)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if suggestion.is_some() {
-                            if ui.add(egui::Button::new(egui::RichText::new(format!("{} Accept", ph::CHECK)).color(Color32::WHITE)).fill(BLUE).corner_radius(6)).on_hover_text("Keep as a label (↩)").clicked() {
+                            if ui.add(egui::Button::new(egui::RichText::new(format!("{} Accept", ph::CHECK)).color(Color32::WHITE)).fill(BLUE).corner_radius(6)).on_hover_text("Keep as a label (Enter)").clicked() {
                                 review = Some(true);
                             }
                             if ui.add(egui::Button::new(format!("{} Reject", ph::X)).corner_radius(6)).on_hover_text(if cfg!(target_os = "macos") { "Not a defect (⌫)" } else { "Not a defect (Del)" }).clicked() {
@@ -579,12 +583,14 @@ impl Notes {
     /// other panels. Returns a view (zoom, offset) to centre on a clicked note.
     pub fn panel(&mut self, ui: &mut Ui, full: Rect, right_inset: f32, folder: &[PathBuf]) -> Option<(f32, Vec2)> {
         let jump = self.jump.take();
+        self.panel_left = None;
         if !self.panel {
             return jump;
         }
         let ctx = ui.ctx().clone();
         let mut focus = None;
         let pos = pos2(full.right() - PANEL_W - 12.0 - right_inset, full.top() + 44.0);
+        self.panel_left = Some(pos.x);
         egui::Area::new(Id::unique("notes_panel")).fixed_pos(pos).order(egui::Order::Foreground).show(&ctx, |ui| {
             glass(12).inner_margin(12).show(ui, |ui| {
                 ui.set_width(PANEL_W - 24.0);
@@ -624,7 +630,7 @@ impl Notes {
                 let k = self.list.iter().filter(|n| matches!(n.status, Status::Suggested { .. })).count();
                 if k > 0 {
                     let del = if cfg!(target_os = "macos") { "⌫" } else { "Del" };
-                    ui.label(egui::RichText::new(format!("{} {k} suggestion{} · S next · ↩ accept · {del} reject", ph::SPARKLE, if k == 1 { "" } else { "s" })).size(11.0).color(BLUE));
+                    ui.label(egui::RichText::new(format!("{} {k} suggestion{} · S next · Enter accept · {del} reject", ph::SPARKLE, if k == 1 { "" } else { "s" })).size(11.0).color(BLUE));
                 }
                 ui.separator();
                 if !self.list.iter().any(|n| n.status != Status::Rejected) {
@@ -736,10 +742,10 @@ impl Notes {
                     c.color = col.to_array();
                     changed = true;
                 }
-                changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(ui.available_width() - 48.0)).changed();
+                changed |= ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(ui.available_width() - 60.0)).changed();
                 let mut k = c.key.map(String::from).unwrap_or_default();
                 let tip = format!("Shortcut: 0–9 or a letter (not {})", RESERVED.chars().map(String::from).collect::<Vec<_>>().join(" "));
-                if ui.add(egui::TextEdit::singleline(&mut k).char_limit(1).desired_width(14.0).align(Align2::CENTER_CENTER)).on_hover_text(tip).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut k).char_limit(1).desired_width(20.0).margin(egui::Margin::symmetric(2, 4)).align(Align2::CENTER_CENTER)).on_hover_text(tip).changed() {
                     key = Some((i, k.chars().next().map(|c| c.to_ascii_uppercase())));
                 }
                 if ui.add(egui::Button::new(egui::RichText::new(ph::TRASH).size(13.0)).frame(false)).on_hover_text("Delete class (its notes keep the class id)").clicked() {
