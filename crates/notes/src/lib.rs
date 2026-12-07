@@ -415,12 +415,18 @@ pub struct Row {
     pub class: Option<String>,
     /// `manual` | `suggested` | `rejected`.
     pub status: String,
+    /// Class name in the project (the id when the project doesn't have it).
+    pub label: Option<String>,
+    /// Model confidence of a suggestion, 0..1.
+    pub score: Option<f32>,
+    /// Capture time from the image metadata.
+    pub captured: Option<String>,
 }
 
-pub const CSV_HEADER: &str = "file,note_id,kind,text,color,color_name,x_px,y_px,x2_px,y2_px,image_width,image_height,latitude,longitude,altitude_m,yaw_deg,pitch_deg,roll_deg,created_utc,modified_utc,class,status";
+pub const CSV_HEADER: &str = "file,note_id,kind,text,color,color_name,x_px,y_px,x2_px,y2_px,image_width,image_height,latitude,longitude,altitude_m,yaw_deg,pitch_deg,roll_deg,created_utc,modified_utc,class,status,label,score,captured";
 
-/// `meta` gives the RAW size (`width`/`height`) and GPS/attitude.
-pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta) -> Vec<Row> {
+/// `meta` gives the RAW size (`width`/`height`) and GPS/attitude; `set` the class names.
+pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta, set: Option<&LabelSet>) -> Vec<Row> {
     let (w, h) = (meta.width as f32, meta.height as f32);
     let px = |v: f32, s: f32| (v * s).round() as i64;
     notes
@@ -452,16 +458,23 @@ pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta) -> Vec<Row> {
                 modified_utc: iso_utc(n.modified),
                 class: n.class.clone(),
                 status: n.status.name().into(),
+                label: n.class.as_ref().map(|id| set.and_then(|s| s.class(id)).map_or(id.clone(), |c| c.name.clone())),
+                score: match n.status {
+                    Status::Suggested { score, .. } => Some(score),
+                    _ => None,
+                },
+                captured: meta.datetime.clone(),
             }
         })
         .collect()
 }
 
-/// All notes of `files` (in order). Reads metadata only for images that have notes.
-pub fn collect(files: &[PathBuf]) -> Vec<Row> {
+/// All notes of `files` (in order) but rejected suggestions ("not a defect"). Reads metadata only
+/// for images that have notes.
+pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
     let mut out = Vec::new();
     for f in files {
-        let notes = load(f);
+        let notes: Vec<Note> = load(f).into_iter().filter(|n| n.status != Status::Rejected).collect();
         if notes.is_empty() {
             continue;
         }
@@ -471,7 +484,7 @@ pub fn collect(files: &[PathBuf]) -> Vec<Row> {
             iiq::Meta { width, height, ..Default::default() }
         });
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        out.extend(rows(&name, &notes, &meta));
+        out.extend(rows(&name, &notes, &meta, set));
     }
     out
 }
@@ -514,6 +527,9 @@ pub fn to_csv(rows: &[Row]) -> String {
             r.modified_utc.clone(),
             q(r.class.as_deref().unwrap_or("")),
             r.status.clone(),
+            q(r.label.as_deref().unwrap_or("")),
+            o(r.score),
+            q(r.captured.as_deref().unwrap_or("")),
         ];
         s.push_str(&cols.join(","));
         s.push('\n');
@@ -521,14 +537,96 @@ pub fn to_csv(rows: &[Row]) -> String {
     s
 }
 
-/// Export the notes of `files` to `out`: JSON (array of rows) if it ends in
-/// `.json`, CSV otherwise. Returns the number of notes written.
-pub fn export(files: &[PathBuf], out: &Path) -> io::Result<usize> {
-    let rows = collect(files);
-    let json = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let bytes = if json { serde_json::to_vec_pretty(&rows)? } else { to_csv(&rows).into_bytes() };
-    std::fs::write(out, bytes)?;
+/// Export the notes of `files` to `out` by its extension: `.json` (array of rows), `.xlsx`, else
+/// CSV. `set` names the classes. Returns the number of notes written.
+pub fn export(files: &[PathBuf], out: &Path, set: Option<&LabelSet>) -> io::Result<usize> {
+    let rows = collect(files, set);
+    let ext = out.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "json" => std::fs::write(out, serde_json::to_vec_pretty(&rows)?)?,
+        "xlsx" => std::fs::write(out, to_xlsx(&rows)?)?,
+        _ => std::fs::write(out, to_csv(&rows))?,
+    }
     Ok(rows.len())
+}
+
+/// One sheet "Notes": bold frozen header with filters, a row per note, numbers as numbers.
+// ponytail: hand-written SpreadsheetML (5 small parts); rust_xlsxwriter if it ever needs charts or formats
+pub fn to_xlsx(rows: &[Row]) -> io::Result<Vec<u8>> {
+    enum C {
+        S(String),
+        N(f64),
+    }
+    let s = |v: &str| C::S(v.to_string());
+    let n = |v: Option<f64>| v.map_or(C::S(String::new()), C::N);
+    let head = [
+        ("Image", 22), ("Label", 18), ("Note", 36), ("Status", 10), ("Score", 7), ("x1 px", 8), ("y1 px", 8), ("x2 px", 8), ("y2 px", 8), ("Box width px", 8),
+        ("Box height px", 8), ("Image width", 8), ("Image height", 8), ("Latitude", 12), ("Longitude", 12), ("Altitude m", 9), ("Yaw °", 7), ("Pitch °", 7), ("Roll °", 7),
+        ("Captured", 19), ("Created UTC", 20), ("Modified UTC", 20), ("Kind", 6), ("Note ID", 7),
+    ];
+    let body = rows.iter().map(|r| {
+        let rect = r.kind == Kind::Rect;
+        let f = |v: Option<i64>| v.map(|v| v as f64);
+        vec![
+            s(&r.file), s(r.label.as_deref().unwrap_or("")), s(&r.text), s(&r.status), n(r.score.map(|v| (v as f64 * 100.0).round() / 100.0)),
+            C::N(r.x_px as f64), C::N(r.y_px as f64), n(f(r.x2_px)), n(f(r.y2_px)),
+            n(f(r.x2_px.map(|x| x - r.x_px))), n(f(r.y2_px.map(|y| y - r.y_px))), C::N(r.image_width.into()), C::N(r.image_height.into()),
+            n(r.latitude), n(r.longitude), n(r.altitude_m), n(r.yaw_deg), n(r.pitch_deg), n(r.roll_deg),
+            s(r.captured.as_deref().unwrap_or("")), s(&r.created_utc), s(&r.modified_utc), s(if rect { "box" } else { "pin" }), C::N(r.note_id as f64),
+        ]
+    });
+    fn col(mut i: usize) -> String {
+        let mut c = String::new();
+        loop {
+            c.insert(0, (b'A' + (i % 26) as u8) as char);
+            if i < 26 {
+                return c;
+            }
+            i = i / 26 - 1;
+        }
+    }
+    fn esc(t: &str) -> String {
+        t.chars().filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r')).fold(String::new(), |mut o, c| {
+            match c {
+                '&' => o.push_str("&amp;"),
+                '<' => o.push_str("&lt;"),
+                '>' => o.push_str("&gt;"),
+                '"' => o.push_str("&quot;"),
+                c => o.push(c),
+            }
+            o
+        })
+    }
+    let cell = |c: &C, r: usize, i: usize, style: &str| match c {
+        C::S(t) if t.is_empty() => String::new(),
+        C::S(t) => format!(r#"<c r="{}{r}" t="inlineStr"{style}><is><t xml:space="preserve">{}</t></is></c>"#, col(i), esc(t)),
+        C::N(v) => format!(r#"<c r="{}{r}"{style}><v>{v}</v></c>"#, col(i)),
+    };
+    let mut data = format!("<row r=\"1\">{}</row>", head.iter().enumerate().map(|(i, h)| cell(&s(h.0), 1, i, r#" s="1""#)).collect::<String>());
+    let mut last = 1;
+    for (k, cells) in body.enumerate() {
+        last = k + 2;
+        data += &format!("<row r=\"{last}\">{}</row>", cells.iter().enumerate().map(|(i, c)| cell(c, last, i, "")).collect::<String>());
+    }
+    let range = format!("A1:{}{last}", col(head.len() - 1));
+    let cols: String = head.iter().enumerate().map(|(i, h)| format!(r#"<col min="{0}" max="{0}" width="{1}" customWidth="1"/>"#, i + 1, h.1 + 2)).collect();
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let parts = [
+        ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#.to_string()),
+        ("_rels/.rels", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#)),
+        ("xl/workbook.xml", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="{NS}" xmlns:r="{REL}"><sheets><sheet name="Notes" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="0" hidden="1">Notes!$A$1:${}${last}</definedName></definedNames></workbook>"#, col(head.len() - 1))),
+        ("xl/_rels/workbook.xml.rels", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{REL}/styles" Target="styles.xml"/></Relationships>"#)),
+        ("xl/styles.xml", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="{NS}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs></styleSheet>"#)),
+        ("xl/worksheets/sheet1.xml", format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{NS}" xmlns:r="{REL}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>{cols}</cols><sheetData>{data}</sheetData><autoFilter ref="{range}"/></worksheet>"#)),
+    ];
+    let mut z = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, xml) in parts {
+        z.start_file(name, o).map_err(io::Error::other)?;
+        io::Write::write_all(&mut z, xml.as_bytes())?;
+    }
+    Ok(z.finish().map_err(io::Error::other)?.into_inner())
 }
 
 /// Unix seconds -> "YYYY-MM-DDTHH:MM:SSZ".
@@ -598,12 +696,17 @@ mod tests {
         assert_eq!(next_id(&load(img)), 3);
 
         let meta = iiq::Meta { width: 11664, height: 8750, gps_latitude: Some(52.5), gps_altitude: Some(120.25), yaw: Some(-3.5), ..Default::default() };
-        let csv = to_csv(&rows("IMG_0001.IIQ", &load(img), &meta));
+        let csv = to_csv(&rows("IMG_0001.IIQ", &load(img), &meta, None));
+        let xlsx = to_xlsx(&rows("IMG_0001.IIQ", &load(img), &meta, None)).unwrap();
+        let mut sheet = String::new();
+        io::Read::read_to_string(&mut zip::ZipArchive::new(io::Cursor::new(xlsx)).unwrap().by_name("xl/worksheets/sheet1.xml").unwrap(), &mut sheet).unwrap();
+        assert!(sheet.contains(r#"<autoFilter ref="A1:X3"/>"#), "{sheet}");
+        assert!(sheet.contains("Crack, &quot;hairline&quot;\nnear joint") && sheet.contains(r#"<c r="N2"><v>52.5</v></c>"#), "{sheet}");
         let lines: Vec<&str> = csv.lines().collect();
         assert_eq!(lines[0], CSV_HEADER);
         assert_eq!(lines[1], "IMG_0001.IIQ,1,pin,\"Crack, \"\"hairline\"\"");
         assert!(lines[2].starts_with("near joint\",#FF453A,red,2916,4375,,,11664,8750,52.5,,120.25,-3.5,,,2025-11-27T11:06:41Z,"), "{}", lines[2]);
-        assert!(lines[2].ends_with(",,manual"), "{}", lines[2]);
+        assert!(lines[2].ends_with(",,manual,,,"), "{}", lines[2]);
         assert!(lines[3].starts_with("IMG_0001.IIQ,2,rect,,#010203,custom,1166,1750,3499,3500,11664,8750,"), "{}", lines[3]);
 
         save(img, &[]).unwrap(); // no notes = no file

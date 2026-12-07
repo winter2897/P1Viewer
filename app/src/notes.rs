@@ -956,7 +956,7 @@ impl Notes {
         ui.painter().text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::EXPORT, FontId::proportional(13.0), DIM);
         ui.painter().text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Export folder annotations…", FontId::proportional(11.5), Color32::from_gray(200));
         egui::Popup::menu(&resp).show(|ui| {
-            for (label, ext) in [("As CSV (with GPS)…", "csv"), ("As JSON…", "json")] {
+            for (label, ext) in [("As Excel (.xlsx)…", "xlsx"), ("As CSV…", "csv"), ("As JSON…", "json")] {
                 if ui.button(label).clicked() {
                     self.export(folder, ext);
                 }
@@ -1528,7 +1528,7 @@ impl Notes {
             return None;
         }
         let ctx = ui.ctx().clone();
-        let mut focus = None;
+        let (mut focus, mut remove) = (None, None);
         let rows: Vec<Note> = self.list.iter().filter(|n| self.shown(n)).cloned().collect();
         for n in rows {
             let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::click());
@@ -1537,14 +1537,23 @@ impl Notes {
             if sel || resp.hovered() {
                 ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if sel { 26 } else { 12 }));
             }
-            let p = ui.painter();
+            let p = ui.painter().clone();
             p.circle_filled(pos2(r.left() + 12.0, r.center().y), 4.0, c32(n.color));
             let icon = if score(&n).is_some() { ph::SPARKLE } else if n.kind == Kind::Pin { ph::MAP_PIN } else { ph::BOUNDING_BOX };
             p.text(pos2(r.left() + 26.0, r.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(12.0), DIM);
+            // hover: a trash button replaces the score (a suggestion is rejected, like Delete)
+            let hover = ui.rect_contains_pointer(row);
             let right = match score(&n) {
-                Some(s) => p.text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, format!("{:.0}%", s * 100.0), FontId::proportional(11.0), DIM).left() - 6.0,
-                None => r.right() - 8.0,
+                Some(s) if !hover => p.text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, format!("{:.0}%", s * 100.0), FontId::proportional(11.0), DIM).left() - 6.0,
+                _ if hover => r.right() - 30.0,
+                _ => r.right() - 8.0,
             };
+            if hover {
+                let tip = if score(&n).is_some() { "Reject (Delete)" } else { "Delete (⌫)" };
+                if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 22.0)), ph::TRASH, tip).clicked() {
+                    remove = Some((n.id, score(&n).is_some()));
+                }
+            }
             let (t, col) = match self.label(&n) {
                 Some(t) => (t, Color32::from_gray(230)),
                 None => ((if n.kind == Kind::Pin { "Pin note" } else { "Note" }).to_string(), Color32::from_gray(150)),
@@ -1565,6 +1574,11 @@ impl Notes {
                 }
                 focus = self.focus_view(&n);
             }
+        }
+        match remove {
+            Some((id, true)) => self.review(id, false),
+            Some((id, false)) => self.delete(id),
+            None => {}
         }
         focus
     }
@@ -1589,12 +1603,13 @@ impl Notes {
     fn export(&mut self, folder: &[PathBuf], ext: &str) {
         let dir = folder.first().and_then(|f| f.parent());
         let stem = dir.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "notes".into());
-        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{stem} notes.{ext}")).add_filter(ext.to_uppercase(), &[ext]);
+        let kind = if ext == "xlsx" { "Excel".to_string() } else { ext.to_uppercase() };
+        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{stem} notes.{ext}")).add_filter(kind, &[ext]);
         if let Some(d) = dir {
             dlg = dlg.set_directory(d);
         }
         if let Some(out) = dlg.save_file() {
-            self.toast = Some(match notes::export(folder, &out) {
+            self.toast = Some(match notes::export(folder, &out, self.set.as_ref()) {
                 Ok(n) => format!("Exported {n} notes to {}", out.display()),
                 Err(e) => format!("Notes export failed: {e}"),
             });

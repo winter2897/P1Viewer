@@ -8,3 +8,4 @@ iiq.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
+zip = { version = "2", default-features = false } # .xlsx export (stored)
