@@ -2,6 +2,7 @@
 //! P1Viewer: native macOS viewer for Phase One IIQ files.
 
 mod adjust;
+mod ai;
 mod app;
 #[cfg(target_os = "macos")]
 mod bigalloc;
