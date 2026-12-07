@@ -168,19 +168,12 @@ impl Notes {
         self.tool || self.press.is_some() || self.label && self.space.is_none()
     }
 
-    /// Label mode keys app.rs must not handle itself; call before its own keys. Esc leaves
-    /// Label mode, Space held = pan (see `owns_pointer`). True = Space tapped (fit / 100 %).
+    /// Label mode's Space, before app.rs's own keys: held = pan (see `owns_pointer`).
+    /// True = Space tapped (fit / 100 %). Esc is handled in `canvas` (app.rs leaves it alone in Label mode).
     pub fn keys(&mut self, ctx: &egui::Context) -> bool {
         if !self.label {
             self.space = None;
             return false;
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if self.pick.is_some() {
-                self.close_pick(true);
-            } else {
-                self.label = false;
-            }
         }
         ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
         let (down, drag) = ctx.input(|i| (i.key_down(Key::Space), i.pointer.primary_down()));
@@ -437,6 +430,13 @@ impl Notes {
                 if k(Key::H) {
                     self.show = !self.show;
                     self.persist(&ctx);
+                }
+                if k(Key::Escape) {
+                    if self.pick.is_some() {
+                        self.close_pick(true);
+                    } else {
+                        self.label = false;
+                    }
                 }
             }
             let sel = self.sel.and_then(|id| self.list.iter().find(|n| n.id == id)).map(|n| (n.id, n.kind, matches!(n.status, Status::Suggested { .. })));
