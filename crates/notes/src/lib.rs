@@ -218,7 +218,7 @@ impl LabelSet {
     }
 }
 
-/// Example the user can copy into a new project (classes are customer-defined).
+/// Sample label set for tests (the app starts every project empty: classes are customer-defined).
 pub fn power_pole_template() -> LabelSet {
     let c = |id: &str, name: &str, color: [u8; 4], key| Class { id: id.into(), name: name.into(), color, key: Some(key) };
     LabelSet {

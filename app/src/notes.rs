@@ -127,8 +127,8 @@ pub struct Notes {
     rename: Option<String>,
     /// Delete project asked: (its boxes, images with them, delete them too).
     del_confirm: Option<(usize, usize, bool)>,
-    /// "New project" form: name, start from the Power pole template.
-    new_project: (String, bool),
+    /// "New project" form: its name.
+    new_project: String,
     /// View to centre on a note (next suggestion), handed to app.rs by `panel`.
     jump: Option<(f32, Vec2)>,
     /// Left edge of the open notes panel (last frame): the popover stays left of it.
@@ -161,7 +161,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: String::new(), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -1060,39 +1060,37 @@ impl Notes {
         }
     }
 
-    /// "New project" form under `resp` (name, start from the Power pole template); creates and activates it.
+    /// "New project" form under `resp` (a name); creates and activates it, classes editor open.
     fn new_project_menu(&mut self, resp: &egui::Response) {
         let mut create = None;
         egui::Popup::menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(230.0);
             ui.label(egui::RichText::new("New project").font(semibold(12.5)));
             ui.add_space(6.0);
-            let (name, template) = &mut self.new_project;
-            let te = ui.add(egui::TextEdit::singleline(name).hint_text("e.g. Power poles – Customer A").margin(vec2(8.0, 5.0)).desired_width(230.0));
+            let name = &mut self.new_project;
+            let te = ui.add(egui::TextEdit::singleline(name).hint_text("e.g. Site survey – Customer A").margin(vec2(8.0, 5.0)).desired_width(230.0));
             if !te.has_focus() && name.is_empty() {
                 te.request_focus();
             }
-            ui.add_space(4.0);
-            switch(ui, template, "Start from the Power pole template");
             ui.add_space(6.0);
             let ok = !name.trim().is_empty();
             let (r, _) = ui.allocate_exact_size(vec2(230.0, 26.0), Sense::hover());
             if pill(ui, Rect::from_min_max(pos2(r.right() - 76.0, r.top()), r.max), "Create", BLUE, ok).clicked() || ok && te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                create = Some((name.trim().to_string(), *template));
+                create = Some(name.trim().to_string());
                 ui.close();
             }
         });
-        if let Some((name, template)) = create {
+        if let Some(name) = create {
             if notes::list_projects().contains(&name) {
                 self.toast = Some(format!("A project named {name} already exists"));
                 return;
             }
-            let set = LabelSet { name: name.clone(), classes: if template { notes::power_pole_template().classes } else { Vec::new() }, ..Default::default() };
+            let set = LabelSet { name: name.clone(), ..Default::default() };
             match notes::save_project(&set).and_then(|_| notes::set_active_project(&name)) {
                 Ok(()) => {
                     self.set = Some(set);
-                    self.labels = !template;
-                    self.new_project.0.clear();
+                    self.labels = true; // straight to adding classes
+                    self.new_project.clear();
                 }
                 Err(e) => self.toast = Some(format!("Could not create project: {e}")),
             }
