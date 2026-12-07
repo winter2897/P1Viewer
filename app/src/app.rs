@@ -1405,10 +1405,12 @@ impl eframe::App for App {
                 self.status_bar(ui, img);
                 if self.crop.is_some() {
                     self.crop_bar(ui, img, full);
-                } else {
+                } else if !self.ai.open {
                     self.bottom_bar(ui, img, full);
                 }
-                self.toolbar(ui, full);
+                if !self.ai.open {
+                    self.toolbar(ui, full);
+                }
                 if self.show_info {
                     self.info_panel(ui, full);
                 }

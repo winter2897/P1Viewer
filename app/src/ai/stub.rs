@@ -229,8 +229,12 @@ pub mod train {
             }
             let t = super::notes::iso_utc(super::notes::now());
             let model = out_dir.join(format!("{}{}{}-{}{}.p1model", &t[0..4], &t[5..7], &t[8..10], &t[11..13], &t[14..16]));
-            let meta = serde_json::json!({"format":1,"arch":"rfdetr-m","resolution":1120,"tile":1120,"overlap":0.2,"classes":[],
-                "metrics":{"map50":0.79,"map50_95":0.49,"per_class":{}},"project":"","trained_at":t});
+            let project = ds.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let classes = super::notes::load_project(&project).map(|s| s.classes).unwrap_or_default();
+            let per_class: serde_json::Map<String, serde_json::Value> = classes.iter().enumerate().map(|(i, c)| (c.id.clone(), (0.9 - 0.11 * i as f32).into())).collect();
+            let classes: Vec<_> = classes.iter().map(|c| serde_json::json!({"id":c.id,"name":c.name,"color":c.color})).collect();
+            let meta = serde_json::json!({"format":1,"arch":"rfdetr-m","resolution":1120,"tile":1120,"overlap":0.2,"classes":classes,
+                "metrics":{"map50":0.79,"map50_95":0.49,"per_class":per_class},"project":project,"trained_at":t});
             let r = std::fs::create_dir_all(&out_dir).and_then(|_| std::fs::write(&model, meta.to_string()));
             let _ = tx.send(match r {
                 Ok(()) => Event::Done { model },
