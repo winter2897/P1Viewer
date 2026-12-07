@@ -713,7 +713,8 @@ impl Notes {
         room.max.y -= 28.0;
         let iw = POPOVER_W - 2.0 * PAD;
         egui::Area::new(Id::unique(("note_edit", id))).fixed_pos(anchor).order(egui::Order::Foreground).constrain_to(room).show(ctx, |ui| {
-            glass(14).inner_margin(egui::Margin { left: PAD as i8, right: PAD as i8, top: 0, bottom: PAD as i8 }).show(ui, |ui| {
+            // opaque: the bottom bar and photo read as noise through 85 % glass
+            glass(14).fill(Color32::from_rgb(30, 30, 30)).inner_margin(egui::Margin { left: PAD as i8, right: PAD as i8, top: 0, bottom: PAD as i8 }).show(ui, |ui| {
                 ui.set_width(iw);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
 
@@ -1088,6 +1089,7 @@ impl Notes {
             }
         }
         let Some(set) = set else {
+            ui.add_space(6.0);
             hint(ui, "Boxes are plain notes. A project adds defect classes for AI training.", PAD);
             let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
             let resp = pill(ui, Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD, r.bottom())), "New project…", Color32::from_white_alpha(28), true);
