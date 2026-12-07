@@ -1690,10 +1690,10 @@ impl Notes {
 /// Hover reason on rename / delete while `Studio::busy`.
 const BUSY: &str = "Wait for training / detection to finish";
 
-/// A project other than `except` already has this name, ignoring case (the file system does).
+/// A project other than `except` already has this name: same file ignoring case and the
+/// characters file names can't hold (`notes::project_name_taken`).
 fn taken(name: &str, except: Option<&str>) -> bool {
-    let low = name.trim().to_lowercase();
-    notes::list_projects().iter().any(|n| Some(n.as_str()) != except && n.to_lowercase() == low)
+    notes::project_name_taken(name.trim(), except)
 }
 
 // --- drawing -----------------------------------------------------------------
