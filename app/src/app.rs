@@ -124,18 +124,18 @@ fn reject_below(list: &mut [::notes::Note], min: f32) -> bool {
 enum Filter {
     #[default]
     All,
-    ToLabel,
+    ToDo,
     Done,
     Suggest,
 }
 
 impl Filter {
-    const ALL: [Filter; 4] = [Filter::All, Filter::ToLabel, Filter::Done, Filter::Suggest];
+    const ALL: [Filter; 4] = [Filter::All, Filter::ToDo, Filter::Done, Filter::Suggest];
 
     fn keep(self, s: St) -> bool {
         match self {
             Filter::All => true,
-            Filter::ToLabel => !s.done,
+            Filter::ToDo => !s.done,
             Filter::Done => s.done,
             Filter::Suggest => s.suggested > 0,
         }
@@ -144,7 +144,7 @@ impl Filter {
     fn label(self) -> String {
         match self {
             Filter::All => "All".into(),
-            Filter::ToLabel => "To label".into(),
+            Filter::ToDo => "To do".into(),
             Filter::Done => format!("{} Done", ph::CHECK_CIRCLE),
             Filter::Suggest => format!("{} Suggestions", ph::SPARKLE),
         }
@@ -179,7 +179,7 @@ struct Flow {
     gen: u64,
     tx: std::sync::mpsc::Sender<Scan>,
     rx: std::sync::mpsc::Receiver<Scan>,
-    /// Go to the first "To label" image once the statuses are in (AI Studio's "Start labelling").
+    /// Go to the first "To do" image once the statuses are in (AI Studio's "Start labelling").
     jump: bool,
 }
 
@@ -432,12 +432,12 @@ impl App {
     }
 
     /// D: mark / unmark the current image done in the active project; marking moves on to the next
-    /// image still to label (within the filter). Pending suggestions: those under the slider are
+    /// image still to do (within the filter). Pending suggestions: those under the slider are
     /// rejected; shown ones are rejected only after a yes (`reject_shown`), else the question is asked.
     fn toggle_done(&mut self, reject_shown: bool) {
         let Some(p) = self.current().cloned() else { return };
         let Some(project) = self.notes.project().map(str::to_owned) else {
-            self.toast("Choose a project first (Annotate panel)");
+            self.toast("Choose a project first (Annotate, N)");
             return;
         };
         let done = !::notes::is_done(&p, &project);
@@ -468,7 +468,7 @@ impl App {
         let s = label_state(&p, Some(&project), self.notes.min_score());
         self.flow.st.insert(p, s);
         if !done {
-            self.toast("Back to To label");
+            self.toast("Marked not done");
             return;
         }
         let msg = match s.labels {
@@ -1044,6 +1044,9 @@ impl App {
         self.painted = None;
         if self.arrived.is_none() {
             self.arrived = Some((ui.input(|i| i.time), std::time::Instant::now()));
+            // CTO: wire notes.select_first_suggestion() — first frame on a new image (S jump, filter switch,
+            // Review / picked, arrows), before notes.canvas sees `path`:
+            // if self.notes.label && self.flow.filter == Filter::Suggest { self.notes.select_first_suggestion(); }
         }
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
@@ -1314,10 +1317,10 @@ impl App {
                     if tool(ui, ph::SLIDERS_HORIZONTAL, self.show_adjust, "Adjustments (E)").clicked() {
                         self.show_adjust = !self.show_adjust;
                     }
-                    if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box, click to pin a note").clicked() {
+                    if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box to add a label, click to add a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::SPARKLE, self.ai.open, "AI Studio (A)").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.open, "AI Studio (A): train a model, find defects").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });
@@ -1533,7 +1536,7 @@ impl App {
         ui.painter().galley(b.min + vec2(5.0, 2.0), g, Color32::WHITE);
     }
 
-    /// All · To label · Done · Suggestions (with counts) + progress, Label mode only.
+    /// All · To do · Done · Suggestions (with counts) + the folder's done progress (its only copy), Label mode only.
     fn filter_bar(&mut self, ui: &mut Ui, band: Rect) {
         ui.painter().rect_filled(band, 0.0, Color32::from_gray(14));
         let mut counts = [0usize; 4];
@@ -1560,20 +1563,21 @@ impl App {
                 return;
             }
             let (n, done) = (self.files.len(), counts[2]);
-            let (r, _) = ui.allocate_exact_size(vec2(90.0, 4.0), Sense::hover());
-            ui.painter().rect_filled(r, 2.0, Color32::from_white_alpha(28));
-            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * done as f32 / n.max(1) as f32, r.height())), 2.0, GREEN);
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(format!("{done} / {n} done")).size(11.5).color(Color32::from_gray(200)));
+            let (r, _) = ui.allocate_exact_size(vec2(120.0, 6.0), Sense::hover());
+            ui.painter().rect_filled(r, 3.0, Color32::from_white_alpha(36));
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * done as f32 / n.max(1) as f32, r.height())), 3.0, GREEN);
+            ui.add_space(6.0);
+            let c = if done == n { GREEN } else { Color32::WHITE };
+            ui.label(egui::RichText::new(format!("{done} / {n} done")).font(semibold(12.5)).color(c));
         });
         // An empty filter would show nothing: stay, and say why instead.
         if let Some(f) = pick.filter(|&f| scanned && counts[f as usize] == 0 && f != Filter::All) {
             pick = None;
             self.toast(match f {
-                Filter::Suggest if self.ai.model().is_none() => "No suggestions: there is no model yet. Next, in Annotate (N), says what training needs.",
-                Filter::Suggest => "No suggestions here yet: press Find in this folder (Annotate › AI).",
-                Filter::ToLabel => "Every image here is done.",
-                _ => "No image is done yet: press D once an image is labeled.",
+                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in AI Studio (A).",
+                Filter::Suggest => "No suggestions yet: press Find defects in Annotate (N).",
+                Filter::ToDo => "Every image here is done.",
+                _ => "No image is done yet: press D when an image is finished.",
             });
         }
         if let Some(f) = pick {
@@ -1581,8 +1585,10 @@ impl App {
             let vis = self.visible();
             if !vis.contains(&self.idx) {
                 if let Some(i) = step_in(&vis, self.idx, 1) {
-                    self.go(i);
+                    self.go(i); // lands via the `arrived` hook in the canvas
                 }
+            } else if f == Filter::Suggest {
+                // CTO: wire notes.select_first_suggestion() — switched to Suggestions, staying on this image
             }
         }
     }
@@ -1863,6 +1869,7 @@ impl eframe::App for App {
         }
         if std::mem::take(&mut self.ai.found) {
             self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
+            // CTO: wire notes.select_first_suggestion() — Find finished, staying on this image
         }
         if std::mem::take(&mut self.ai.start_labeling) {
             self.set_label(true);
