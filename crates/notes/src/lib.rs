@@ -179,7 +179,7 @@ pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
 pub const MIN_PER_CLASS: usize = 100;
 
 /// One customer-defined defect type.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Class {
     /// Stable slug (kept when the class is renamed).
     pub id: String,
@@ -310,6 +310,36 @@ pub fn rename_project(old: &str, new: &str) -> io::Result<()> {
         std::fs::rename(&tmp, &f)?;
     }
     Ok(())
+}
+
+/// Remove `project`'s boxes (classes no other project has) and its done marks from every image,
+/// copying each notes file it changes into `backup` first. `None` only counts.
+/// Returns (boxes, images with boxes). Pins and note boxes (no class) stay.
+pub fn strip_project(project: &str, backup: Option<&Path>) -> io::Result<(usize, usize)> {
+    let set = load_project(project)?;
+    let others: std::collections::BTreeSet<String> =
+        list_projects().iter().filter(|n| *n != project).filter_map(|n| load_project(n).ok()).flat_map(|s| s.classes).map(|c| c.id).collect();
+    let ids: Vec<&str> = set.classes.iter().map(|c| c.id.as_str()).filter(|id| !others.contains(*id)).collect();
+    let (mut boxes, mut images) = (0, 0);
+    // ponytail: scans every notes file once, like rename_project
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let f = e.path();
+        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
+        let before = nf.notes.len();
+        nf.notes.retain(|n| !n.class.as_deref().is_some_and(|c| ids.contains(&c)));
+        let n = before - nf.notes.len();
+        if n == 0 && nf.done.remove(project).is_none() {
+            continue;
+        }
+        nf.done.remove(project);
+        (boxes, images) = (boxes + n, images + usize::from(n > 0));
+        if let Some(b) = backup {
+            std::fs::create_dir_all(b)?;
+            std::fs::copy(&f, b.join(e.file_name()))?;
+            write(&nf.path, &nf.notes, nf.done)?;
+        }
+    }
+    Ok((boxes, images))
 }
 
 /// Forget the active project if it is `name` (after deleting it).
@@ -533,6 +563,27 @@ mod tests {
         .clone()
     }
 
+    /// Called from the projects test (they share HOME and the projects folder).
+    fn strip_check() {
+        let mut a = LabelSet { name: "Strip A".into(), classes: vec![Class { id: "rust".into(), ..Default::default() }, Class { id: "nest".into(), ..Default::default() }], ..Default::default() };
+        save_project(&a).unwrap();
+        a.name = "Strip B".into();
+        a.classes.truncate(1); // "rust" shared: Strip A's rust boxes stay
+        save_project(&a).unwrap();
+        let img = Path::new("/nonexistent/strip/IMG_1.IIQ");
+        let boxed = |id, class: Option<&str>| Note { class: class.map(Into::into), ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
+        save(img, &[boxed(1, Some("rust")), boxed(2, Some("nest")), boxed(3, None), Note::new(4, Kind::Pin, [0.5; 4], [0; 4])]).unwrap();
+        set_done(img, "Strip A", true).unwrap();
+        assert_eq!(strip_project("Strip A", None).unwrap(), (1, 1));
+        assert_eq!(load(img).len(), 4, "counting changes nothing");
+        let backup = home().join("strip-backup");
+        assert_eq!(strip_project("Strip A", Some(&backup)).unwrap(), (1, 1));
+        assert_eq!(load(img).iter().map(|n| n.id).collect::<Vec<_>>(), vec![1, 3, 4]);
+        assert!(!is_done(img, "Strip A"));
+        assert!(backup.join(file_for(img).file_name().unwrap()).exists());
+        assert_eq!(strip_project("Strip A", None).unwrap(), (0, 0));
+    }
+
     #[test]
     fn roundtrip_and_csv() {
         let home = home();
@@ -610,6 +661,7 @@ mod tests {
         let img = Path::new("/nonexistent/rename.IIQ");
         set_done(img, &set.name, true).unwrap();
         rename_project(&set.name, "Pole B").unwrap();
+        strip_check();
         assert!(is_done(img, "Pole B") && !is_done(img, &set.name));
         assert_eq!(active_project().as_deref(), Some("Pole B"));
         assert!(!project_file(&set.name).exists() && load_project("Pole B").unwrap().folders.len() == 1);

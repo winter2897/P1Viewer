@@ -125,7 +125,8 @@ pub struct Notes {
     labels: bool,
     /// Project name being edited (edit mode), and "delete project?" asked.
     rename: Option<String>,
-    del_confirm: bool,
+    /// Delete project asked: (its boxes, images with them, delete them too).
+    del_confirm: Option<(usize, usize, bool)>,
     /// "New project" form: name, start from the Power pole template.
     new_project: (String, bool),
     /// View to centre on a note (next suggestion), handed to app.rs by `panel`.
@@ -160,7 +161,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -974,7 +975,7 @@ impl Notes {
         let field = Rect::from_min_max(pos2(r.left() + PAD, r.top() + 5.0), pos2(r.right() - 36.0, r.bottom() - 5.0));
         let cur = self.set.as_ref().map(|s| s.name.clone());
         if !self.labels {
-            (self.rename, self.del_confirm) = (None, false);
+            (self.rename, self.del_confirm) = (None, None);
         }
         if let (true, Some(old)) = (self.labels, cur.clone()) {
             // edit mode: the name is a text field, renamed on Enter / leaving it
@@ -1033,9 +1034,18 @@ impl Notes {
         }
     }
 
-    /// Move the project, its models and dataset versions to the Trash. Annotations stay on the images.
-    fn delete_project(&mut self, name: &str) {
-        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), iiq::user_dir(false).join("datasets").join(name)].into_iter().filter(|p| p.exists()).collect();
+    /// Move the project, its models and dataset versions to the Trash; with `labels`, also its
+    /// boxes on the images (their notes files are copied to a "Labels of …" folder in the Trash).
+    fn delete_project(&mut self, name: &str, labels: bool) {
+        let backup = iiq::user_dir(false).join(format!("Labels of {}", train::dir_name(name)));
+        if labels {
+            if let Err(e) = notes::strip_project(name, Some(&backup)) {
+                self.toast = Some(format!("Could not delete the labels: {e}"));
+                return;
+            }
+            (self.cache, self.path) = (HashMap::new(), None); // reload the open image
+        }
+        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), iiq::user_dir(false).join("datasets").join(name), backup].into_iter().filter(|p| p.exists()).collect();
         match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
             Ok(()) => {
                 (self.set, self.labels) = (None, false);
@@ -1162,11 +1172,22 @@ impl Notes {
         let name = set.name.clone();
         let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::click());
         let mut delete = false;
-        if self.del_confirm {
-            ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Move to Trash? Image annotations stay.", FontId::proportional(11.5), DIM);
+        if let Some((boxes, images, mut labels)) = self.del_confirm {
+            ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Move to the Trash?", FontId::proportional(11.5), DIM);
             delete = pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 128.0, r.top() + 4.0), pos2(r.right() - PAD - 66.0, r.bottom() - 4.0)), "Delete", red, true).clicked();
             if pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 60.0, r.top() + 4.0), pos2(r.right() - PAD, r.bottom() - 4.0)), "Cancel", Color32::from_white_alpha(28), true).clicked() {
-                self.del_confirm = false;
+                self.del_confirm = None;
+            }
+            if boxes > 0 {
+                ui.horizontal(|ui| {
+                    ui.add_space(PAD);
+                    switch(ui, &mut labels, &format!("Also delete its {boxes} labels in {images} images"));
+                })
+                .response
+                .on_hover_text("A copy goes to the Trash too. Pins and note boxes stay.");
+                if let Some(c) = &mut self.del_confirm {
+                    c.2 = labels;
+                }
             }
         } else {
             if resp.hovered() {
@@ -1175,13 +1196,17 @@ impl Notes {
             ui.painter().text(pos2(r.left() + PAD + 9.0, r.center().y), Align2::CENTER_CENTER, ph::TRASH, FontId::proportional(13.0), red);
             ui.painter().text(pos2(r.left() + PAD + 26.0, r.center().y), Align2::LEFT_CENTER, "Delete project…", semibold(12.0), red);
             let resp = resp.on_hover_text("Moves the project, its models and dataset versions to the Trash");
-            self.del_confirm = resp.clicked();
+            if resp.clicked() {
+                let (boxes, images) = notes::strip_project(&name, None).unwrap_or_default();
+                self.del_confirm = Some((boxes, images, true));
+            }
         }
         if changed {
             self.save_set();
         }
         if delete {
-            self.delete_project(&name);
+            let labels = self.del_confirm.take().is_some_and(|c| c.0 > 0 && c.2);
+            self.delete_project(&name, labels);
         }
     }
 
