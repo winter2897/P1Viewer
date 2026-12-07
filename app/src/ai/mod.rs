@@ -165,6 +165,8 @@ pub struct Studio {
     pub start_labeling: bool,
     /// One-line message for the viewer's toast (training finished, Find finished); app.rs takes it.
     pub toast: Option<String>,
+    /// Set when a folder Find finishes; app.rs switches the filter to Suggestions and clears it.
+    pub found: bool,
     p: Prefs,
     tab: Tab,
     jobs: HashMap<J, Job>,
@@ -206,6 +208,7 @@ impl Studio {
             touched: Vec::new(),
             start_labeling: false,
             toast: None,
+            found: false,
             p,
             tab: Tab::Train,
             jobs: HashMap::new(),
@@ -387,7 +390,10 @@ impl Studio {
                 Msg::Detected(n, r) => {
                     // One image: the panel shows its suggestions; a folder run reports here.
                     match r {
-                        Ok(s) if n > 1 => self.toast = Some(s),
+                        Ok(s) if n > 1 => {
+                            self.found = !s.starts_with("Found 0 "); // ponytail: count via the message, it's ours
+                            self.toast = Some(s);
+                        }
                         Ok(_) => {}
                         Err(e) => self.toast = Some(e),
                     }

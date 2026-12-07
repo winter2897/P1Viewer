@@ -423,7 +423,10 @@ impl Studio {
                 _ => None,
             }
         };
-        let new = self.since_model().map_or(0, |m| m.1);
+        let since = self.since_model();
+        let new = since.map_or(0, |m| m.1);
+        // had == 0: the model's dataset is unknown here (imported, deleted), so retraining may help
+        let blocked = blocked.or_else(|| since.filter(|&(had, new)| had > 0 && new == 0).map(|_| "Your model already uses every label. Label more images, then retrain.".to_string()));
         let (mut start, mut stop) = (false, false);
         ui.add_space(14.0);
         kit::group(ui, |ui| {

@@ -1844,6 +1844,9 @@ impl eframe::App for App {
         if !touched.is_empty() {
             self.scan(&ctx, touched);
         }
+        if std::mem::take(&mut self.ai.found) {
+            self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
+        }
         if std::mem::take(&mut self.ai.start_labeling) {
             self.set_label(true);
             self.flow.jump = true;
