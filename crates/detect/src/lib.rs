@@ -26,8 +26,8 @@ pub struct Meta {
     /// Tile size (px of the source image) and overlap: same as the dataset.
     pub tile: u32,
     pub overlap: f32,
-    pub classes: Vec<Class>,
-    pub metrics: serde_json::Value,
+    pub classes: Vec<MetaClass>,
+    pub metrics: Metrics,
     pub project: String,
     pub trained_at: String,
     pub dataset: serde_json::Value,
@@ -36,15 +36,37 @@ pub struct Meta {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Class {
+pub struct MetaClass {
     pub id: String,
     pub name: String,
     pub color: [u8; 4],
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    pub map50: f32,
+    pub map50_95: f32,
+    /// Class id → mAP50.
+    pub per_class: std::collections::BTreeMap<String, f32>,
+}
+
+/// `meta.json` of a `.p1model` only, without loading the network (for model lists).
+pub fn read_meta(p1model: &Path) -> io::Result<Meta> {
+    serde_json::from_slice(&read_entry(p1model, "meta.json")?).map_err(err)
+}
+
+fn read_entry(p1model: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(p1model)?).map_err(err)?;
+    let mut f = zip.by_name(name).map_err(|e| err(format!("{name}: {e}")))?;
+    let mut v = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut v)?;
+    Ok(v)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detection {
-    /// `Class::id`.
+    /// `MetaClass::id`.
     pub class: String,
     pub score: f32,
     /// `[x0, y0, x1, y1]` normalised to the source image, like `Note.pos`.
@@ -87,15 +109,8 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 impl Model {
     /// Opens a `.p1model`. Set `P1VIEWER_DETECT_CPU=1` to skip the GPU/NPU provider.
     pub fn load(p1model: &Path) -> io::Result<Model> {
-        let mut zip = zip::ZipArchive::new(std::fs::File::open(p1model)?).map_err(err)?;
-        let mut read = |name: &str| -> io::Result<Vec<u8>> {
-            let mut f = zip.by_name(name).map_err(|e| err(format!("{name}: {e}")))?;
-            let mut v = Vec::with_capacity(f.size() as usize);
-            f.read_to_end(&mut v)?;
-            Ok(v)
-        };
-        let meta: Meta = serde_json::from_slice(&read("meta.json")?).map_err(err)?;
-        let onnx = read("model.onnx")?;
+        let meta = read_meta(p1model)?;
+        let onnx = read_entry(p1model, "model.onnx")?;
         if meta.tile < 32 || !(0.0..0.9).contains(&meta.overlap) || meta.classes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -368,7 +383,7 @@ fn decode(
     boxes: &[f32],
     logits: &[f32],
     c: usize,
-    classes: &[Class],
+    classes: &[MetaClass],
     min: f32,
     t: &Tile,
     w: u32,
@@ -526,11 +541,11 @@ mod tests {
     #[test]
     fn decode_maps_to_source() {
         let classes = vec![
-            Class {
+            MetaClass {
                 id: "a".into(),
                 ..Default::default()
             },
-            Class::default(),
+            MetaClass::default(),
         ];
         let t = Tile {
             x: 1000,
