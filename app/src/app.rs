@@ -559,7 +559,7 @@ impl App {
             }
             return;
         }
-        let space_tap = self.notes.keys(ctx); // Label mode takes Esc and Space (held = pan) first
+        let space_tap = self.notes.keys(ctx); // Label mode takes Space first: held = pan, tap = fit / 100 %
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let (mut next, mut prev, mut up, mut down) = (0, 0, 0, 0);
