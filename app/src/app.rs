@@ -136,6 +136,13 @@ fn step_in(vis: &[usize], cur: usize, d: isize) -> Option<usize> {
 }
 
 /// First index of `vis` after `cur` (wrapping) that `todo` accepts.
+/// After D, is the project's changed sentence news? Not while a progress line ticks, and not when
+/// only Find's "not done here" count went down (the D toast already says x / y here).
+fn worth_saying(old: &crate::ai::Status, new: &crate::ai::Status) -> bool {
+    use crate::ai::Action;
+    new.progress.is_none() && !(old.action == Action::Find && new.action == Action::Find)
+}
+
 fn next_todo(vis: &[usize], cur: usize, todo: impl Fn(usize) -> bool) -> Option<usize> {
     let k = vis.partition_point(|&i| i <= cur);
     vis[k..].iter().chain(&vis[..k]).copied().find(|&i| i != cur && todo(i))
@@ -212,6 +219,9 @@ pub struct App {
     confirm_trash: Option<PathBuf>,
     /// D on an image with shown suggestions: (image, how many) waiting for "reject them and mark done?".
     confirm_done: Option<(PathBuf, usize)>,
+    /// After D: the project's `Status` when the image was marked done, and until when to wait for
+    /// the Studio's rescan to change it (then the toast says the new sentence).
+    after_done: Option<(crate::ai::Status, f64)>,
     toast: Option<(String, f64)>,
     crop: Option<Crop>,
     /// What the canvas painted this frame (image, adjustments), for the histogram.
@@ -260,6 +270,7 @@ impl App {
             export: None,
             confirm_trash: None,
             confirm_done: None,
+            after_done: None,
             toast: None,
             crop: None,
             painted: None,
@@ -410,10 +421,10 @@ impl App {
     /// D: mark / unmark the current image done in the active project; marking moves on to the next
     /// image still to do (within the filter). Pending suggestions: those under the slider are
     /// rejected; shown ones are rejected only after a yes (`reject_shown`), else the question is asked.
-    fn toggle_done(&mut self, reject_shown: bool) {
+    fn toggle_done(&mut self, ctx: &egui::Context, reject_shown: bool) {
         let Some(p) = self.current().cloned() else { return };
         let Some(project) = self.notes.project().map(str::to_owned) else {
-            self.toast("Choose a project first (Annotate, N)");
+            self.toast("Choose a project first (Annotate, N).");
             return;
         };
         let done = !::notes::is_done(&p, &project);
@@ -444,26 +455,42 @@ impl App {
         let s = label_state(&p, Some(&project), self.notes.min_score());
         self.flow.st.insert(p, s);
         if !done {
+            self.after_done = None;
             self.toast("Marked not done");
             return;
         }
-        let msg = match s.labels {
-            0 => "Done · no defects".to_string(),
-            1 => "Done · 1 label".to_string(),
-            n => format!("Done · {n} labels"),
-        };
-        let all = (0..self.files.len()).all(|i| self.state(i).done);
-        self.toast(if all { format!("{msg} · every image is done") } else { msg });
+        let n = (0..self.files.len()).filter(|&i| self.state(i).done).count();
+        self.toast(format!("Done · {n} / {} here", self.files.len()));
+        // ponytail: the Studio rescans within ~1 s of the done mark; 4 s covers a slow scan of a big project
+        self.after_done = Some((self.ai.status(ctx, None), ctx.input(|i| i.time) + 4.0));
         if let Some(i) = next_todo(&self.visible(), self.idx, |i| !self.state(i).done) {
             self.go(i);
         }
     }
 
+    /// D's follow-up toast: once the project's sentence changes in a way worth saying (a new
+    /// action: "Ready to train …", "Every image here is done. …"; or new numbers while labelling:
+    /// "Mark 2 more images done to train."), say it; give up when the wait runs out.
+    fn say_after_done(&mut self, ctx: &egui::Context) {
+        let Some((old, until)) = self.after_done.take() else { return };
+        let new = self.ai.status(ctx, None);
+        if new.sentence == old.sentence {
+            if ctx.input(|i| i.time) < until {
+                self.after_done = Some((old, until));
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            return;
+        }
+        if worth_saying(&old, &new) {
+            self.toast(format!("Done · {}", new.sentence));
+        }
+    }
+
     /// The "reject them and mark done?" answer (still on that image).
-    fn answer_done(&mut self, yes: bool) {
+    fn answer_done(&mut self, ctx: &egui::Context, yes: bool) {
         if let Some((p, _)) = self.confirm_done.take() {
             if yes && self.current() == Some(&p) {
-                self.toggle_done(true);
+                self.toggle_done(ctx, true);
             }
         }
     }
@@ -781,7 +808,7 @@ impl App {
                 r
             });
             if yes || no {
-                self.answer_done(yes);
+                self.answer_done(ctx, yes);
             }
             return;
         }
@@ -829,7 +856,7 @@ impl App {
         // D outside Annotate (with a project) turns it on
         if (self.notes.label || self.notes.project().is_some()) && k(Modifiers::NONE, Key::D) {
             self.set_label(true);
-            self.toggle_done(false);
+            self.toggle_done(ctx, false);
         }
         // S after this image's last shown suggestion: next image with suggestions (else notes.rs's in-image S)
         let s = self.notes.label && !self.grid && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::S));
@@ -837,7 +864,7 @@ impl App {
             k(Modifiers::NONE, Key::S);
             match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
                 Some(i) => self.go(i),
-                None => self.toast("No other image has suggestions"),
+                None => self.toast("No more suggestions here."),
             }
         }
         ctx.input_mut(|i| {
@@ -1678,7 +1705,7 @@ impl App {
                 });
             });
             if yes || no {
-                self.answer_done(yes);
+                self.answer_done(ctx, yes);
             }
         }
         if let Some(mut d) = self.export.take() {
@@ -1841,6 +1868,7 @@ impl eframe::App for App {
         if !touched.is_empty() {
             self.scan(&ctx, touched);
         }
+        self.say_after_done(&ctx);
         if let Some(p) = self.ai.opened.take() {
             self.notes.open_project(&p);
         }
@@ -2019,6 +2047,18 @@ mod tests {
         assert_eq!(super::next_todo(&vis, 3, has), Some(1));
         assert_eq!(super::next_todo(&vis, 4, has), Some(1)); // from an image outside the filter
         assert_eq!(super::next_todo(&[0, 1], 1, has), None);
+    }
+
+    #[test]
+    fn done_toast_news() {
+        use crate::ai::{Action, Status};
+        let st = |s: &str, action| Status { sentence: s.into(), action, ..Default::default() };
+        let find = st("Model ready: find defects in the 3 images not done here (≈ 1 min).", Action::Find);
+        assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Ready to train Rust.", Action::Train)));
+        assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Mark 4 more images done to train.", Action::None)));
+        assert!(super::worth_saying(&find, &st("Every image here is done. Open the next flight.", Action::None)));
+        assert!(!super::worth_saying(&find, &st("Model ready: find defects in the 2 images not done here (≈ 1 min).", Action::Find)));
+        assert!(!super::worth_saying(&find, &Status { progress: Some(0.1), ..st("Training… round 1 of 50.", Action::Stop) }));
     }
 
     #[test]
