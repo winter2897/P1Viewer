@@ -4,3 +4,16 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+iiq.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# ONNX Runtime, linked statically from pyke's prebuilt binaries (downloaded at build time).
+# macOS arm64: build with the CoreML EP. Windows x64: pyke builds always carry DirectML
+# (DirectML.dll must sit next to the exe; `copy-dylibs` puts it in target/<profile>).
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-24", "coreml"] }
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "directml"] }
