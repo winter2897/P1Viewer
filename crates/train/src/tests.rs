@@ -53,13 +53,15 @@ fn p1model_round_trip() {
     let metrics = json!({"map50": 0.8, "map50_95": 0.5, "per_class": {"1": 0.6, "2": 0.4}, "best_epoch": 3,
                          "test": {"map50": 0.7, "map50_95": 0.45, "per_class": {"2": 0.3}}});
     set_app_version("0.1.1");
-    let opts = TrainOpts::default();
+    let opts = TrainOpts { arch: "rfdetr-s".into(), ..Default::default() };
     let models = d.join("models");
-    let p = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
+    let weights = d.join("best.pth");
+    fs::write(&weights, b"torch weights").unwrap();
+    let p = package(&models, &dataset_json(), &onnx, Some(&weights), &metrics, 1120, &opts).unwrap();
     assert_eq!(p.parent().unwrap(), models.join("Cột điện – Khách A"));
     let m = read_meta(&p).unwrap();
     assert_eq!(m["format"], 1);
-    assert_eq!(m["arch"], "rfdetr-m");
+    assert_eq!(m["arch"], "rfdetr-s");
     assert_eq!(m["resolution"], 1120);
     assert_eq!(m["tile"], 1120);
     assert_eq!((m["epochs"].as_u64(), m["batch"].as_u64()), (Some(opts.epochs.into()), Some(opts.batch.into())));
@@ -75,18 +77,66 @@ fn p1model_round_trip() {
     let mut onnx_back = Vec::new();
     zip::ZipArchive::new(fs::File::open(&p).unwrap()).unwrap().by_name("model.onnx").unwrap().read_to_end(&mut onnx_back).unwrap();
     assert_eq!(onnx_back, b"not really onnx");
+    assert!(has_weights(&p));
+    assert_eq!(m["start_from"], "coco");
+
+    // start from it: same size extracts its weights; another size or no weights is refused
+    let out = d.join("run");
+    fs::create_dir_all(&out).unwrap();
+    let (w, note) = start_weights(&p, &opts, &dataset_json(), &out).unwrap();
+    assert_eq!(fs::read(w.unwrap()).unwrap(), b"torch weights");
+    assert_eq!(note.unwrap(), format!("Starting from {}", p.file_name().unwrap().to_string_lossy()));
+    let mut other = dataset_json();
+    other["opts"]["classes"] = json!(["rust"]);
+    assert!(start_weights(&p, &opts, &other, &out).unwrap().1.unwrap().ends_with("class head is trained anew"));
+    let medium = TrainOpts { arch: "rfdetr-m".into(), ..opts.clone() };
+    assert!(start_weights(&p, &medium, &dataset_json(), &out).unwrap_err().to_string().contains("Small model; Details is set to Medium"));
+    let started = TrainOpts { start: Some(p.clone()), ..opts.clone() };
+    let bare = package(&models, &dataset_json(), &onnx, None, &metrics, 1120, &started).unwrap();
+    assert!(!has_weights(&bare));
+    assert_eq!(read_meta(&bare).unwrap()["start_from"], json!(p.file_name().unwrap().to_string_lossy()));
+    assert!(start_weights(&bare, &opts, &dataset_json(), &out).unwrap_err().to_string().contains("without training weights"));
+    fs::remove_file(&bare).unwrap();
 
     // same minute: second model gets a suffix; import copies into its project folder
-    let p2 = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
+    let p2 = package(&models, &dataset_json(), &onnx, None, &metrics, 1120, &opts).unwrap();
     assert_ne!(p, p2);
     let other = d.join("other-models");
-    let imported = import_into(&other, &p).unwrap();
+    let imported = import_into(&other, &p, None).unwrap();
+    assert_eq!(import_into(&other, &p, Some("Mine")).unwrap().parent().unwrap(), other.join("Mine"));
     assert_eq!(read_meta(&imported).unwrap(), m);
+    assert!(has_weights(&imported)); // import copies the weights along
     assert_eq!(list_in(&models, "Cột điện – Khách A").len(), 2);
     assert_eq!(list_in(&other, "Cột điện – Khách A"), vec![imported]);
     assert!(list_in(&models, "nope").is_empty());
     assert!(read_meta(&onnx).is_err());
     fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn resolution_per_size() {
+    assert_eq!(resolutions("rfdetr-n"), vec![384, 640, 896, 1120, 1344]);
+    assert_eq!(resolutions("rfdetr-m"), vec![576, 640, 896, 1120, 1344]);
+    assert_eq!(resolutions("rfdetr-l"), vec![704, 896, 1120, 1344]);
+    assert!(resolutions("rfdetr-xl").is_empty()); // never offered (PML)
+    assert_eq!(valid_resolution("rfdetr-m", 1120), 1120);
+    assert_eq!(valid_resolution("rfdetr-m", 384), 576); // N's default isn't an M size
+    assert_eq!(valid_resolution("rfdetr-m", 728), 576); // not divisible by 32
+    assert_eq!(valid_resolution("rfdetr-l", 640), 704);
+    assert_eq!(size_name("rfdetr-s"), "Small");
+}
+
+#[test]
+fn resume_only_with_same_opts() {
+    let out = tmp("resume");
+    let opts = TrainOpts::default();
+    assert!(!resumable(&out, &opts)); // no checkpoint
+    fs::write(out.join("last.ckpt"), b"x").unwrap();
+    assert!(!resumable(&out, &opts)); // checkpoint without its options
+    fs::write(out.join("opts.json"), opts_key(&opts).to_string()).unwrap();
+    assert!(resumable(&out, &opts));
+    assert!(!resumable(&out, &TrainOpts { batch: 1, ..opts }));
+    fs::remove_dir_all(&out).unwrap();
 }
 
 /// Tiny synthetic COCO dataset in the `dataset::export` layout: red/blue boxes on grey.
@@ -146,7 +196,7 @@ fn end_to_end() {
 
     let work = tmp("e2e");
     synthetic_dataset(&work.join("ds"), 576);
-    let opts = TrainOpts { arch: "rfdetr-m".into(), epochs: 1, batch: 2, resolution: 576, device: None }; // the contract's literal
+    let opts = TrainOpts { arch: "rfdetr-m".into(), epochs: 1, batch: 2, resolution: 576, device: None, start: None }; // the contract's literal
     fn send<T: Send>(_: &T) {}
     let run = start(&work.join("ds"), &opts, &work.join("run")).unwrap();
     send(&run);

@@ -49,6 +49,31 @@ pub fn set_app_version(v: &str) {
     *APP_VERSION.lock().unwrap() = v.into();
 }
 
+/// Model sizes offered: (arch, name, default resolution). Only RF-DETR detection sizes whose code
+/// and weights are Apache-2.0 (rfdetr 1.13.0 README "License"); never Atto/Femto/Pico/XL/2XL (PML 1.0).
+pub const SIZES: [(&str, &str, u32); 4] = [("rfdetr-n", "Nano", 384), ("rfdetr-s", "Small", 512), ("rfdetr-m", "Medium", 576), ("rfdetr-l", "Large", 704)];
+
+/// Resolutions a size trains at: its default plus the larger tile sizes, all divisible by
+/// `patch_size * num_windows` (16 * 2 for N/S/M/L in rfdetr 1.13.0 `config.py`).
+pub fn resolutions(arch: &str) -> Vec<u32> {
+    let Some(&(_, _, def)) = SIZES.iter().find(|s| s.0 == arch) else { return Vec::new() };
+    let mut v: Vec<u32> = [def, 640, 896, 1120, 1344].into_iter().filter(|r| r % 32 == 0 && *r >= def).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// `res` if `arch` trains at it, else that size's default (1120-style values stay across sizes).
+pub fn valid_resolution(arch: &str, res: u32) -> u32 {
+    let v = resolutions(arch);
+    if v.contains(&res) { res } else { v.first().copied().unwrap_or(res) }
+}
+
+/// "Medium" for "rfdetr-m"; the arch itself when unknown.
+pub fn size_name(arch: &str) -> &str {
+    SIZES.iter().find(|s| s.0 == arch).map_or(arch, |s| s.1)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvState {
     Missing,
@@ -62,14 +87,17 @@ pub struct TrainOpts {
     pub epochs: u32,
     /// MPS at 1120: batch 2 ≈ 17 GB, batch 1 ≈ 9 GB of unified memory.
     pub batch: u32,
-    /// Divisible by 32 for rfdetr-m. Use the dataset tile size (no downscale).
+    /// One of `resolutions(arch)`. Use the dataset tile size (no downscale).
     pub resolution: u32,
     pub device: Option<String>,
+    /// Weights to start from: a `.p1model` of the same size (its `weights.pth`) or an RF-DETR
+    /// `.pth`; None = RF-DETR's COCO weights. A matching resume checkpoint wins over it.
+    pub start: Option<PathBuf>,
 }
 
 impl Default for TrainOpts {
     fn default() -> Self {
-        TrainOpts { arch: "rfdetr-m".into(), epochs: 50, batch: 2, resolution: 1120, device: None }
+        TrainOpts { arch: "rfdetr-m".into(), epochs: 50, batch: 2, resolution: 1120, device: None, start: None }
     }
 }
 
@@ -237,8 +265,20 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
     let script = env.join("train.py");
     fs::write(&script, TRAIN_PY)?;
     let last = out.join("last.ckpt");
-    let py_opts = json!({"arch": opts.arch, "epochs": opts.epochs, "batch": opts.batch, "resolution": opts.resolution,
-                         "device": opts.device, "resume": last.exists().then_some(&last)});
+    // A checkpoint made with other settings would fail late or ignore them: resume only on a match.
+    let resume = resumable(out, opts);
+    if !resume {
+        let _ = fs::remove_file(&last);
+    }
+    let key = opts_key(opts);
+    let (pretrain, note) = match (&opts.start, resume) {
+        (Some(p), false) => start_weights(p, opts, &ds, out)?,
+        _ => (None, None),
+    };
+    fs::write(out.join("opts.json"), key.to_string())?;
+    let mut py_opts = key;
+    py_opts["resume"] = json!(resume.then_some(&last));
+    py_opts["pretrain"] = json!(pretrain);
     let log_path = out.join("train.log");
     let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut child = python(env)
@@ -253,13 +293,16 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
     let stdout = child.stdout.take().unwrap();
     let stdin = child.stdin.take();
     let (tx, rx) = mpsc::channel();
+    if let Some(n) = note {
+        let _ = tx.send(Event::Log(n));
+    }
     let (models, opts, out) = (models.to_path_buf(), opts.clone(), out.to_path_buf());
     std::thread::spawn(move || {
         let mut finished = false;
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let ev = match parse_line(&line) {
                 Some(Line::Event(e)) => e,
-                Some(Line::Done { onnx, metrics, resolution }) => match package(&models, &ds, &onnx, &metrics, resolution, &opts) {
+                Some(Line::Done { onnx, metrics, resolution }) => match package(&models, &ds, &onnx, Some(&out.join(BEST)).filter(|w| w.exists()).map(PathBuf::as_path), &metrics, resolution, &opts) {
                     Ok(model) => {
                         clean_run(&out);
                         Event::Done { model }
@@ -280,6 +323,50 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
         }
     });
     Ok(Run { rx, stdin: Mutex::new(stdin) })
+}
+
+/// The run's best weights (train.py evaluates and exports them), kept in the `.p1model`.
+const BEST: &str = "checkpoint_best_total.pth";
+/// `.p1model` entry with the PyTorch weights (a start point for later training; detection ignores it).
+const WEIGHTS: &str = "weights.pth";
+
+/// Weights file for `opts.start` (a `.p1model`'s are extracted into `out`) and a line for the log.
+/// Refuses another size, or a model saved without weights.
+fn start_weights(start: &Path, opts: &TrainOpts, ds: &Value, out: &Path) -> io::Result<(Option<PathBuf>, Option<String>)> {
+    let name = start.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if start.extension() != Some(OsStr::new("p1model")) {
+        return Ok((Some(start.to_path_buf()), Some(format!("Starting from {name}"))));
+    }
+    let meta = read_meta(start)?;
+    let arch = meta["arch"].as_str().unwrap_or_default();
+    if arch != opts.arch {
+        let msg = format!("{name} is an RF-DETR {} model; Details is set to {}. Pick the same size to start from it.", size_name(arch), size_name(&opts.arch));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+    }
+    let mut z = zip::ZipArchive::new(fs::File::open(start)?).map_err(io::Error::other)?;
+    let mut w = z.by_name(WEIGHTS).map_err(|_| io::Error::new(io::ErrorKind::NotFound, format!("{name} was saved without training weights: start from RF-DETR base")))?;
+    let dst = out.join("start.pth");
+    io::copy(&mut w, &mut fs::File::create(&dst)?)?;
+    let ids = |v: &Value, k: &str| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|c| (if k.is_empty() { c } else { &c[k] }).as_str().map(String::from)).collect() };
+    let same = ids(&meta["classes"], "id") == ids(&ds["opts"]["classes"], "");
+    let note = if same { format!("Starting from {name}") } else { format!("Starting from {name}; its classes differ, so the class head is trained anew") };
+    Ok((Some(dst), Some(note)))
+}
+
+/// The `.p1model` carries training weights (`start` can use it).
+pub fn has_weights(p1model: &Path) -> bool {
+    fs::File::open(p1model).ok().and_then(|f| zip::ZipArchive::new(f).ok()).is_some_and(|z| z.index_for_name(WEIGHTS).is_some())
+}
+
+/// `out_dir` holds a stopped run's `last.ckpt` made with exactly `opts`: `start` continues it.
+pub fn resumable(out_dir: &Path, opts: &TrainOpts) -> bool {
+    let saved = fs::read(out_dir.join("opts.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    out_dir.join("last.ckpt").exists() && saved == Some(opts_key(opts))
+}
+
+/// The options a checkpoint depends on, as saved next to it (`opts.json`).
+fn opts_key(o: &TrainOpts) -> Value {
+    json!({"arch": o.arch, "epochs": o.epochs, "batch": o.batch, "resolution": o.resolution, "device": o.device})
 }
 
 #[derive(Debug, PartialEq)]
@@ -310,7 +397,7 @@ fn parse_line(line: &str) -> Option<Line> {
 
 /// Write `<models>/<project>/<yyyymmdd-hhmm>.p1model` (UTC) from a finished run. `ds` is the
 /// dataset's `dataset.json` plus `version` (its folder name), kept as `meta.dataset.version`.
-fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: u32, opts: &TrainOpts) -> io::Result<PathBuf> {
+fn package(models: &Path, ds: &Value, onnx: &Path, weights: Option<&Path>, metrics: &Value, resolution: u32, opts: &TrainOpts) -> io::Result<PathBuf> {
     let set = &ds["label_set"];
     let project = set["name"].as_str().unwrap_or_default();
     let ids: Vec<&str> = ds["opts"]["classes"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -340,11 +427,12 @@ fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: 
         "tile": ds["opts"]["tile"], "overlap": ds["opts"]["overlap"], "classes": classes,
         "metrics": {"map50": metrics["map50"], "map50_95": metrics["map50_95"], "per_class": by_class(&metrics["per_class"]),
                     "best_epoch": metrics["best_epoch"], "test": test},
+        "start_from": opts.start.as_ref().and_then(|p| p.file_name()).map_or("coco".into(), |n| n.to_string_lossy().into_owned()),
         "project": project, "trained_at": format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"),
         "dataset": {"tiles": ds["stats"]["tiles"], "per_class": ds["stats"]["per_class"], "version": ds["version"]}, "app_version": APP_VERSION.lock().unwrap().clone(),
     });
     let path = unique(&models.join(dir_name(project)), &format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}"));
-    write_p1model(&path, onnx, &meta)?;
+    write_p1model(&path, onnx, weights, &meta)?;
     Ok(path)
 }
 
@@ -361,8 +449,9 @@ fn clean_run(out: &Path) {
     }
 }
 
-/// `.p1model` = zip of `meta.json` + `model.onnx`, written via a temp file so a crash never leaves half a model.
-pub fn write_p1model(path: &Path, onnx: &Path, meta: &Value) -> io::Result<()> {
+/// `.p1model` = zip of `meta.json` + `model.onnx` (+ `weights.pth`, the PyTorch weights to start
+/// later training from), written via a temp file so a crash never leaves half a model.
+pub fn write_p1model(path: &Path, onnx: &Path, weights: Option<&Path>, meta: &Value) -> io::Result<()> {
     fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     let tmp = path.with_extension("p1model.part");
     let mut z = zip::ZipWriter::new(fs::File::create(&tmp)?);
@@ -371,6 +460,10 @@ pub fn write_p1model(path: &Path, onnx: &Path, meta: &Value) -> io::Result<()> {
     z.write_all(&serde_json::to_vec_pretty(meta)?)?;
     z.start_file("model.onnx", o).map_err(io::Error::other)?;
     io::copy(&mut fs::File::open(onnx)?, &mut z)?;
+    if let Some(w) = weights {
+        z.start_file(WEIGHTS, o).map_err(io::Error::other)?;
+        io::copy(&mut fs::File::open(w)?, &mut z)?;
+    }
     z.finish().map_err(io::Error::other)?;
     fs::rename(&tmp, path)
 }
@@ -387,15 +480,16 @@ pub fn read_meta(p1model: &Path) -> io::Result<Value> {
     Ok(meta)
 }
 
-/// Copy a `.p1model` (e.g. trained on another machine) into `models_dir()/<its project>/`.
-pub fn import_model(path: &Path) -> io::Result<PathBuf> {
-    import_into(&models_dir(), path)
+/// Copy a `.p1model` (e.g. trained on another machine) into `models_dir()/<project>/`: the
+/// project it was trained for, or `to` (another project with the same class ids).
+pub fn import_model(path: &Path, to: Option<&str>) -> io::Result<PathBuf> {
+    import_into(&models_dir(), path, to)
 }
 
-fn import_into(models: &Path, path: &Path) -> io::Result<PathBuf> {
+fn import_into(models: &Path, path: &Path, to: Option<&str>) -> io::Result<PathBuf> {
     let meta = read_meta(path)?;
     let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("model");
-    let dest = unique(&models.join(dir_name(meta["project"].as_str().unwrap_or_default())), stem);
+    let dest = unique(&models.join(dir_name(to.unwrap_or(meta["project"].as_str().unwrap_or_default()))), stem);
     fs::create_dir_all(dest.parent().unwrap())?;
     fs::copy(path, &dest)?;
     Ok(dest)
