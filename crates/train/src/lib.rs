@@ -317,8 +317,10 @@ fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: 
         .enumerate()
         .map(|(i, id)| {
             let c = set["classes"].as_array().and_then(|a| a.iter().find(|c| c["id"] == *id)).cloned().unwrap_or_default();
-            // logit: column of this class in the ONNX `labels` output (COCO category id; 0 = supercategory)
-            json!({"id": id, "name": c["name"].as_str().unwrap_or(id), "color": c.get("color").cloned().unwrap_or(json!([255, 69, 58, 255])), "logit": i + 1})
+            // logit: column of this class in the ONNX `labels` output. rfdetr drops the unused
+            // supercategory (cat 0) and renumbers cats 1..N to columns 0..N-1, so class i = column i
+            // (checked end to end on a trained model: the +1 layout mislabels every class).
+            json!({"id": id, "name": c["name"].as_str().unwrap_or(id), "color": c.get("color").cloned().unwrap_or(json!([255, 69, 58, 255])), "logit": i})
         })
         .collect();
     // train.py keys per-class AP by COCO category id ("1".."N"); the contract keys by class id

@@ -383,7 +383,7 @@ fn split(paths: &[&Path], val_frac: f32) -> Vec<usize> {
             }
         }
     } else {
-        let block = paths.len().div_ceil(20).max(1);
+        let block = paths.len().div_ceil(20).max(5); // ≥ 5 frames: overlapping neighbours stay in one split
         units = idx.chunks(block).map(|c| c.to_vec()).collect();
     }
     let mut rng = Rng(SEED);

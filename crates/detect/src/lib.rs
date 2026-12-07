@@ -40,8 +40,8 @@ pub struct MetaClass {
     pub id: String,
     pub name: String,
     pub color: [u8; 4],
-    /// Column of this class in the ONNX `labels` output (ai-train writes `i + 1`: column 0 is
-    /// the dataset's supercategory). Missing = list position.
+    /// Column of this class in the ONNX `labels` output (ai-train writes `i`: rfdetr drops the
+    /// supercategory). Missing = list position.
     pub logit: Option<usize>,
 }
 
@@ -394,6 +394,12 @@ fn decode(
 ) -> Vec<(String, Raw)> {
     let mut v: Vec<(usize, usize, f32)> = Vec::new(); // query, class, score
     for (q, row) in logits.chunks_exact(c).enumerate() {
+        // A box lying outside its tile clamps to zero area on the edge: never a detection.
+        let b = &boxes[q * 4..q * 4 + 4];
+        let span = |c: f32, s: f32| (c + s / 2.0).clamp(0.0, 1.0) - (c - s / 2.0).clamp(0.0, 1.0);
+        if span(b[0], b[2]) <= 1e-4 || span(b[1], b[3]) <= 1e-4 {
+            continue;
+        }
         for (k, cl) in classes.iter().enumerate() {
             let Some(&l) = row.get(cl.logit.unwrap_or(k)) else { continue };
             let s = 1.0 / (1.0 + (-l).exp());
@@ -577,12 +583,14 @@ mod tests {
             r.pos
         );
         assert!(!r.cut);
-        // ai-train's layout: class 0 lives in logit column 1 (column 0 = supercategory).
+        // An explicit `logit` column is honoured over the list position.
         let shifted = vec![MetaClass { id: "a".into(), logit: Some(1), ..Default::default() }];
         let d = decode(&boxes[..4], &[9.0, -9.0, 0.0], 3, &shifted, 0.3, &t, 4000, 2000);
         assert!(d.is_empty(), "column 0 must not count as class 0");
         let d = decode(&boxes[..4], &[-9.0, 5.0, 0.0], 3, &shifted, 0.3, &t, 4000, 2000);
         assert_eq!(d.len(), 1);
+        // A box wholly outside the tile clamps to zero width: dropped.
+        assert!(decode(&[1.5, 0.5, 0.2, 0.2], &[5.0, -9.0, 0.0], 3, &classes, 0.3, &t, 4000, 2000).is_empty());
         // Touching an inner edge = cut; the same edge at the image border is not.
         let edge = [0.05, 0.5, 0.1, 0.2];
         assert!(

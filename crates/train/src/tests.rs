@@ -63,8 +63,8 @@ fn p1model_round_trip() {
     assert_eq!(m["tile"], 1120);
     assert_eq!(m["project"], "Cột điện – Khách A");
     assert_eq!(m["app_version"], "0.1.1");
-    assert_eq!(m["classes"][0], json!({"id": "broken-insulator", "name": "Sứ vỡ", "color": [255, 69, 58, 255], "logit": 1}));
-    assert_eq!(m["classes"][1]["logit"], 2);
+    assert_eq!(m["classes"][0], json!({"id": "broken-insulator", "name": "Sứ vỡ", "color": [255, 69, 58, 255], "logit": 0}));
+    assert_eq!(m["classes"][1]["logit"], 1);
     assert_eq!(m["metrics"]["per_class"], json!({"broken-insulator": 0.6, "rust": 0.4}));
     assert_eq!(m["metrics"]["test"]["per_class"], json!({"rust": 0.3}));
     assert_eq!(m["dataset"]["tiles"], json!([10, 2, 1]));
