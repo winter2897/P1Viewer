@@ -62,6 +62,7 @@ fn p1model_round_trip() {
     assert_eq!(m["arch"], "rfdetr-m");
     assert_eq!(m["resolution"], 1120);
     assert_eq!(m["tile"], 1120);
+    assert_eq!((m["epochs"].as_u64(), m["batch"].as_u64()), (Some(opts.epochs.into()), Some(opts.batch.into())));
     assert_eq!(m["project"], "Cột điện – Khách A");
     assert_eq!(m["app_version"], "0.1.1");
     assert_eq!(m["classes"][0], json!({"id": "broken-insulator", "name": "Sứ vỡ", "color": [255, 69, 58, 255], "logit": 0}));

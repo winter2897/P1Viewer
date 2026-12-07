@@ -26,6 +26,9 @@ pub struct Meta {
     /// Tile size (px of the source image) and overlap: same as the dataset.
     pub tile: u32,
     pub overlap: f32,
+    /// Training settings (0 = a model made before they were recorded).
+    pub epochs: u32,
+    pub batch: u32,
     pub classes: Vec<MetaClass>,
     pub metrics: Metrics,
     pub project: String,

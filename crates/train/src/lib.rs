@@ -336,7 +336,7 @@ fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: 
     }
     let (y, mo, d, h, mi, s) = civil(now_secs());
     let meta = json!({
-        "format": 1, "arch": opts.arch, "resolution": resolution,
+        "format": 1, "arch": opts.arch, "resolution": resolution, "epochs": opts.epochs, "batch": opts.batch,
         "tile": ds["opts"]["tile"], "overlap": ds["opts"]["overlap"], "classes": classes,
         "metrics": {"map50": metrics["map50"], "map50_95": metrics["map50_95"], "per_class": by_class(&metrics["per_class"]),
                     "best_epoch": metrics["best_epoch"], "test": test},

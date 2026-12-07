@@ -430,6 +430,12 @@ impl Studio {
         Some((had.values().sum(), new))
     }
 
+    /// Training settings (Details) differ from the in-use model's; unknown counts as different.
+    fn settings_changed(&self) -> bool {
+        let m = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).and_then(|r| r.meta.as_ref().ok());
+        m.is_none_or(|m| (m.tile, m.resolution, m.epochs, m.batch) != (self.p.tile, self.p.res, self.p.epochs, self.p.batch))
+    }
+
     // --- actions (all long work on threads) ---------------------------------------
 
     /// Scan the project's folders unless a scan already covers the current generation.
