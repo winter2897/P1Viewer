@@ -146,6 +146,8 @@ pub struct Notes {
     space: Option<bool>,
     /// Why the last Suggest click could not run.
     suggest_err: Option<&'static str>,
+    /// Active project has a trained model: (project, checked at, yes).
+    model: Option<(String, f64, bool)>,
     /// Images of the active project (its folders + the open one), for the class totals.
     proj_files: Option<(String, Vec<PathBuf>)>,
 }
@@ -154,7 +156,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, panel, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, pick: None, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, proj_files: None }
+        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, pick: None, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -1268,15 +1270,22 @@ impl Notes {
             let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
             let p = ui.painter();
             p.circle_filled(pos2(x0 + 4.0, y), 4.5, c32(c.color));
-            let k = c.key.map_or(x1 + 6.0, |k| {
-                let w = (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0);
-                keycap(p, pos2(x1 - w, y), &k.to_string()) - w
-            });
-            let cnt = p.text(pos2(k - 8.0, y), Align2::RIGHT_CENTER, here.to_string(), semibold(12.0), if here > 0 { Color32::WHITE } else { Color32::from_gray(110) });
+            // labels of this class in the image: a tinted pill (dim dash when none)
+            let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
+            let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
+            if here > 0 {
+                p.rect_filled(cnt, 9.0, c32(c.color).gamma_multiply(0.35));
+            }
+            p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
+            let kw = c.key.map_or(0.0, |k| (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0) + 6.0);
             let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
-            job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0 - kw);
             let g = p.layout_job(job);
+            let nx = x0 + 14.0 + g.size().x;
             p.galley(pos2(x0 + 14.0, y - g.size().y / 2.0), g, Color32::WHITE);
+            if let Some(k) = c.key {
+                keycap(p, pos2(nx + 6.0, y), &k.to_string());
+            }
             let green = Color32::from_rgb(48, 209, 88);
             let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { green } else { DIM });
             let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
@@ -1313,6 +1322,13 @@ impl Notes {
     /// Label mode AI card: Suggest (Studio's model on this image), confidence slider, Accept all shown.
     fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio) {
         let ctx = ui.ctx().clone();
+        let Some(project) = self.set.as_ref().map(|s| s.name.clone()) else { return };
+        // a trained model to suggest with? (re-checked every few seconds: training happens in AI Studio)
+        let now = ui.input(|i| i.time);
+        if self.model.as_ref().is_none_or(|(p, t, _)| *p != project || now - t > 3.0) {
+            self.model = Some((project.clone(), now, !train::list_models(&project).is_empty()));
+        }
+        let no_model = self.model.as_ref().is_some_and(|m| !m.2);
         let bar = section(ui, "AI suggestions");
         let all: Vec<f32> = self.list.iter().filter_map(score).collect();
         let shown = all.iter().filter(|s| **s >= self.min_score).count();
@@ -1327,8 +1343,8 @@ impl Notes {
             Some(p) => format!("{}  Detecting… {:.0}%", ph::SPARKLE, p * 100.0),
             None => format!("{}  Suggest boxes", ph::SPARKLE),
         };
-        let ok = running.is_none() && self.suggest_err.is_none();
-        let resp = pill(ui, r, &label, if ok { BLUE } else { Color32::from_white_alpha(28) }, running.is_none());
+        let err = if no_model { Some("No trained model for this project yet") } else { self.suggest_err };
+        let resp = pill(ui, r, &label, if err.is_none() && running.is_none() { BLUE } else { Color32::from_white_alpha(28) }, running.is_none() && !no_model);
         if let Some(p) = running {
             let t = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 3.0), pos2(r.right() - 14.0, r.bottom() - 1.0));
             ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * p.clamp(0.0, 1.0), t.height())), 1.0, Color32::WHITE);
@@ -1339,9 +1355,9 @@ impl Notes {
                 self.suggest_err = ai.suggest(&ctx, &path).err();
             }
         }
-        if let Some(e) = self.suggest_err {
+        if let Some(e) = err {
             ui.add_space(6.0);
-            hint(ui, &format!("{e}. Train one in AI Studio (A)."), PAD);
+            hint(ui, &if no_model { format!("{e}. Train one in AI Studio (A).") } else { format!("{e}.") }, PAD);
         } else {
             ui.add_space(6.0);
         }
@@ -1357,7 +1373,7 @@ impl Notes {
             self.save();
             self.labelled();
         }
-        if !all.is_empty() {
+        if shown > 0 {
             let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
             let p = ui.painter();
             let mut x = r.left() + PAD;
