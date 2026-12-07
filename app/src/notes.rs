@@ -149,7 +149,7 @@ pub struct Notes {
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
+        let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
         Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
     }
