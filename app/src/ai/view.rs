@@ -473,9 +473,10 @@ impl Studio {
                         false => kit::big_button(ui, ph::PLAY, "Train", blocked.as_deref()),
                     };
                     let w = ui.available_width() - if no_classes { 130.0 } else if file.is_some() { 70.0 } else { 0.0 };
-                    ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&line).size(12.5).color(TEXT)).wrap());
-                    });
+                    // painted, so it centres on the button whether it takes one line or two
+                    let g = ui.painter().layout(line.clone(), FontId::proportional(12.5), TEXT, w);
+                    let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y.max(38.0)), Sense::hover());
+                    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, TEXT);
                     if no_classes || file.is_some() {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match no_classes {
                             true => annotate = kit::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Secondary, None),
