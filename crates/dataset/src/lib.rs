@@ -62,6 +62,10 @@ pub struct Stats {
     /// Addition to the contract: jitter multiplier of under-represented classes (train only; absent = 1).
     #[serde(default)]
     pub oversampled: BTreeMap<String, u32>,
+    /// Addition: labels (boxes in the source images) per class id; tells the app how many labels
+    /// were added since a model's dataset. Empty in versions made before it existed.
+    #[serde(default)]
+    pub labels: BTreeMap<String, usize>,
 }
 
 /// Export the done images of `files` (`notes::is_done` in `set.name`; see module doc). Only Rect
@@ -267,6 +271,9 @@ fn run(items: &[(PathBuf, Labels)], set: &LabelSet, opts: &Opts, out: &Path, fin
     }
 
     let mut stats = Stats { images, ..Default::default() };
+    for (c, _) in items.iter().flat_map(|(_, l)| &l.boxes) {
+        *stats.labels.entry(opts.classes[*c].clone()).or_default() += 1;
+    }
     for (c, m) in opts.classes.iter().zip(&mult).filter(|(_, m)| **m > 1) {
         stats.oversampled.insert(c.clone(), *m);
     }

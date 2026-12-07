@@ -134,6 +134,7 @@ fn export_coco() {
     let stats = run(&items, &set(), &opts(), &out, "fp", &|_| Ok(synth(1500, 1000)), &|v| p.set(v), &AtomicBool::new(false)).unwrap();
     assert_eq!(p.get(), 1.0);
     assert_eq!(stats.images, 12);
+    assert_eq!(stats.labels.values().collect::<Vec<_>>(), [&20, &4], "{:?}", stats.labels); // source boxes, not tiles
     assert!(stats.tiles.iter().all(|&n| n > 0), "{stats:?}");
     assert!(stats.negatives >= 12);
 
