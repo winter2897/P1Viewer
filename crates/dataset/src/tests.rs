@@ -9,7 +9,7 @@ fn tmp(name: &str) -> PathBuf {
 
 fn set() -> LabelSet {
     let c = |id: &str, name: &str| notes::Class { id: id.into(), name: name.into(), color: [255, 0, 0, 255], key: None };
-    LabelSet { name: "Poles".into(), classes: vec![c("crack", "Crack"), c("rust", "Rust")] }
+    LabelSet { name: "Poles".into(), classes: vec![c("crack", "Crack"), c("rust", "Rust")], ..Default::default() }
 }
 
 fn opts() -> Opts {

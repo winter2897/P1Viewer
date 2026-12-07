@@ -783,7 +783,7 @@ impl Studio {
             self.cancel(J::Detect);
         }
         if let Some(files) = run {
-            self.start_detect(ui.ctx(), files);
+            self.start_detect(ui.ctx(), files, self.p.min_score);
         }
 
         let with: Vec<(PathBuf, usize)> = self.files.iter().filter(|f| f.pending > 0).map(|f| (f.path.clone(), f.pending)).collect();

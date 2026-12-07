@@ -97,6 +97,54 @@ pub fn next_id(notes: &[Note]) -> u64 {
 struct NotesFile {
     path: PathBuf,
     notes: Vec<Note>,
+    /// Project name -> unix seconds the image was marked done (fully labelled) in it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    done: BTreeMap<String, u64>,
+}
+
+fn read(img: &Path) -> Option<NotesFile> {
+    let f = file_for(img);
+    let bytes = std::fs::read(&f).ok()?;
+    match serde_json::from_slice::<NotesFile>(&bytes) {
+        Ok(nf) => Some(nf),
+        Err(_) => {
+            let _ = std::fs::rename(&f, f.with_extension("json.corrupt"));
+            None
+        }
+    }
+}
+
+fn write(img: &Path, notes: &[Note], done: BTreeMap<String, u64>) -> io::Result<()> {
+    let f = file_for(img);
+    if notes.is_empty() && done.is_empty() {
+        return match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    std::fs::create_dir_all(dir())?;
+    let json = serde_json::to_vec_pretty(&NotesFile { path: abs(img), notes: notes.to_vec(), done })?;
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, &f)
+}
+
+/// Image marked done (every defect of `project` labelled) in `project`. Done with no labels =
+/// "no defects": a negative example for training. Only done images go into a dataset.
+pub fn is_done(img: &Path, project: &str) -> bool {
+    read(img).is_some_and(|nf| nf.done.contains_key(project))
+}
+
+pub fn set_done(img: &Path, project: &str, done: bool) -> io::Result<()> {
+    let nf = read(img);
+    let notes = nf.as_ref().map(|n| n.notes.clone()).unwrap_or_default();
+    let mut d = nf.map(|n| n.done).unwrap_or_default();
+    if done {
+        d.insert(project.to_string(), now());
+    } else {
+        d.remove(project);
+    }
+    write(img, &notes, d)
 }
 
 /// `<iiq::user_dir>/notes/` (never next to the IIQ files).
@@ -117,31 +165,12 @@ pub fn file_for(img: &Path) -> PathBuf {
 /// Notes of `img`; empty when there are none. A file that doesn't parse is
 /// moved aside to `*.json.corrupt` (never silently overwritten).
 pub fn load(img: &Path) -> Vec<Note> {
-    let f = file_for(img);
-    let Ok(bytes) = std::fs::read(&f) else { return Vec::new() };
-    match serde_json::from_slice::<NotesFile>(&bytes) {
-        Ok(nf) => nf.notes,
-        Err(_) => {
-            let _ = std::fs::rename(&f, f.with_extension("json.corrupt"));
-            Vec::new()
-        }
-    }
+    read(img).map(|nf| nf.notes).unwrap_or_default()
 }
 
-/// Atomic (temp file + rename). No notes = no file.
+/// Atomic (temp file + rename). No notes and not done anywhere = no file. Keeps the done marks.
 pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
-    let f = file_for(img);
-    if notes.is_empty() {
-        return match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
-    }
-    std::fs::create_dir_all(dir())?;
-    let json = serde_json::to_vec_pretty(&NotesFile { path: abs(img), notes: notes.to_vec() })?;
-    let tmp = f.with_extension("tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &f)
+    write(img, notes, read(img).map(|n| n.done).unwrap_or_default())
 }
 
 // --- label sets (projects) ----------------------------------------------------
@@ -166,6 +195,10 @@ pub struct Class {
 pub struct LabelSet {
     pub name: String,
     pub classes: Vec<Class>,
+    /// Image folders of this project (added when an image there is labelled or marked done):
+    /// AI Studio counts, exports and detects over these.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
 }
 
 impl LabelSet {
@@ -185,6 +218,7 @@ impl LabelSet {
 pub fn power_pole_template() -> LabelSet {
     let c = |id: &str, name: &str, color: [u8; 4], key| Class { id: id.into(), name: name.into(), color, key: Some(key) };
     LabelSet {
+        folders: Vec::new(),
         name: "Power pole".into(),
         classes: vec![
             c("broken-insulator", "Broken insulator", PALETTE[0].1, '1'),
@@ -234,6 +268,17 @@ pub fn save_project(s: &LabelSet) -> io::Result<()> {
     let tmp = f.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
     std::fs::rename(&tmp, &f)
+}
+
+/// Remember `dir` as one of `project`'s image folders (no-op if already there).
+pub fn add_folder(project: &str, dir: &Path) -> io::Result<()> {
+    let mut s = load_project(project)?;
+    let dir = abs(dir);
+    if s.folders.contains(&dir) {
+        return Ok(());
+    }
+    s.folders.push(dir);
+    save_project(&s)
 }
 
 fn active_file() -> PathBuf {
@@ -462,6 +507,16 @@ mod tests {
 
         save(img, &[]).unwrap(); // no notes = no file
         assert!(!file_for(img).exists());
+
+        // done marks are per project, survive note saves, and keep an empty image's file
+        set_done(img, "P", true).unwrap();
+        assert!(is_done(img, "P") && !is_done(img, "Q") && load(img).is_empty());
+        save(img, &[pin.clone()]).unwrap();
+        assert!(is_done(img, "P"));
+        save(img, &[]).unwrap();
+        assert!(is_done(img, "P"));
+        set_done(img, "P", false).unwrap();
+        assert!(!file_for(img).exists());
     }
 
     #[test]
@@ -499,6 +554,9 @@ mod tests {
         assert_eq!(c, BTreeMap::from([("bird-nest".to_string(), 2), ("corrosion".to_string(), 1)]));
         save(&a, &[]).unwrap();
         save(&b, &[]).unwrap();
+        add_folder(&set.name, Path::new("/nonexistent/f")).unwrap();
+        add_folder(&set.name, Path::new("/nonexistent/f")).unwrap();
+        assert_eq!(load_project(&set.name).unwrap().folders, vec![PathBuf::from("/nonexistent/f")]);
         std::fs::remove_file(project_file(&set.name)).unwrap();
         std::fs::remove_file(active_file()).unwrap();
     }

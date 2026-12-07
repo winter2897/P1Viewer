@@ -195,3 +195,63 @@ impl Model { pub fn load(p1model: &Path) -> io::Result<Model>;
              pub fn detect(&self, img: &iiq::Image, min_score: f32, progress:&dyn Fn(f32), cancel:&AtomicBool) -> io::Result<Vec<Detection>>; }
 ```
 Cắt ô như dataset (cùng `tile`/`overlap` trong meta), gộp khung giữa các ô (NMS theo class). Gọi từ app → tạo `Note { kind: Rect, status: Suggested{..}, class }`.
+
+## 10. Gán nhãn kiểu Roboflow, bản tinh gọn (chốt 2026-12-07)
+
+Anh: "chỉ lấy phần tinh gọn… user friendly nhất", giữ style P1Viewer (nền tối kính mờ, icon Phosphor, font hệ thống, màu nhấn xanh/vàng của app). Tham khảo: trình gán nhãn app.roboflow.com + docs.roboflow.com (bố cục: ảnh ở giữa, cột công cụ, bảng Classes/Layers, thanh zoom, Mark Null, Label Assist, Health Check, Versions).
+
+**Lấy:** chế độ gán nhãn riêng · vẽ box là có loại ngay (nhớ loại vừa dùng) · Undo/Redo · kéo cạnh + góc · giữ Space để kéo ảnh · ẩn/hiện nhãn (H) · trạng thái ảnh Xong/Không lỗi · lọc dải ảnh + tiến độ · AI gợi ý ngay trên ảnh đang gán + thanh ngưỡng tin cậy · Health Check · dataset version (tự tạo, xem, xoá).
+**Không lấy:** giao việc/nhóm/người duyệt, polygon/mask/SAM, tag, bình luận, thước đo, chép nhãn ảnh trước, chọn nhiều box, nhiều định dạng export, tuỳ chỉnh augmentation/tiền xử lý, chia split bằng tay.
+
+Quyết định (CTO chốt mặc định):
+- **Label mode** riêng (phím **L**, nút trên toolbar), tách khỏi Note (N, giữ cho ghi chú khảo sát). Không tạo ghim trong Label mode. Nhãn vẫn lưu là Note Rect có class (dữ liệu cũ dùng tiếp).
+- **Ảnh Xong** (`notes::is_done/set_done`, theo dự án). Xong mà không có box = "Không lỗi" → mẫu âm. **Chỉ ảnh Xong vào dataset.**
+- **Dự án tự nhớ thư mục** (`LabelSet.folders`, `notes::add_folder`): thêm khi đánh dấu Xong hoặc gán box đầu tiên trong thư mục. AI Studio dùng danh sách này, không phụ thuộc thư mục đang mở.
+
+### 10.1 Label mode: trình gán (phiên `label-editor`, sở hữu `app/src/notes.rs`)
+- **Bảng phải** (thay bảng Notes khi ở Label mode), từ trên xuống:
+  - Tên dự án + đổi dự án (có sẵn).
+  - **Classes**: chấm màu · tên · phím · số trong ảnh này · tổng dự án/100 (thanh mảnh). Bấm = loại hiện hành. Nút bút chì sửa loại (có sẵn).
+  - **Nhãn của ảnh này**: danh sách box; bấm = chọn + zoom tới; rê chuột = làm nổi.
+  - **AI gợi ý**: nút "Suggest" (gọi `Studio::suggest`, có tiến độ `suggest_progress`), thanh ngưỡng tin cậy 5–95 % (mặc định 50 %) lọc tức thì, "Accept all shown", đếm số gợi ý. Không có model thì nút mờ + lý do.
+- **Vẽ:** kéo trên ảnh = box mới mang **loại hiện hành** (lần đầu = loại đầu tiên); không bao giờ có box không loại. Popover nhỏ cạnh box mới: danh sách loại + phím, gõ để lọc, ↑↓/1–9 đổi, Enter hoặc bấm ra ngoài = xong, **Esc = huỷ box vừa vẽ**. Đường gióng chữ thập theo con trỏ khi ở Label mode.
+- **Sửa:** bấm box = chọn; kéo **góc và cạnh** để đổi cỡ; kéo thân = di chuyển; 1–9 đổi loại; Delete/Backspace = xoá box (app.rs phải chặn xoá file trong Label mode).
+- **Cmd+Z / Shift+Cmd+Z** undo/redo theo ảnh (tạo/di chuyển/đổi cỡ/đổi loại/xoá/đồng ý/bỏ gợi ý); đổi ảnh thì xoá lịch sử.
+- **Giữ Space + kéo** = kéo ảnh (nhấn nhả Space vẫn là fit/100 %). **H** ẩn/hiện nhãn. **Esc** thoát Label mode (khi không có popover).
+- Gợi ý: nét đứt + điểm; Enter đồng ý, Delete bỏ, S gợi ý kế tiếp (có sẵn).
+- Gán box đầu tiên trong một thư mục → `notes::add_folder`.
+
+### 10.2 Trạng thái ảnh & điều hướng (phiên `label-flow`, sở hữu phần dải ảnh/lưới/phím trong `app/src/app.rs`)
+- Nút **Label** trên toolbar (icon bounding-box) + phím **L** bật/tắt `notes.label`. Đọc `ai.start_labeling` → bật Label mode, nhảy tới ảnh "To label" đầu tiên, xoá cờ.
+- **D** = đánh dấu/bỏ Xong ảnh hiện tại (dự án đang chọn) + `add_folder`; khi đánh dấu thì tự sang ảnh chưa Xong kế tiếp theo bộ lọc. Toast: "Done · 3 labels" hoặc "Done · no defects".
+- **Dải ảnh + lưới** (Label mode): huy hiệu trạng thái: ✓ xanh = Xong có nhãn · ⊘ xám = Không lỗi · ✦ = còn gợi ý chờ duyệt · không gì = chưa gán; kèm số nhãn.
+- **Thanh lọc** trên dải ảnh (chỉ Label mode): All · To label · Done · Suggestions (kèm số) + "132 / 480 done". ←→ và Home/End đi theo bộ lọc. Đếm chạy nền, không chặn UI.
+- Label mode: Backspace/Delete **không** chuyển file vào thùng rác.
+
+### 10.3 AI Studio gọn lại (phiên `ai-studio-v2`, sở hữu `app/src/ai/*`, `crates/dataset`, `crates/train`)
+- Tab còn: **Overview · Train · Models · Detect**. Phạm vi = `LabelSet.folders` (xem, bỏ thư mục, "Add folder…"); bỏ danh sách thư mục riêng của Studio.
+- **Overview (Health Check):**
+  - Ảnh Xong / Không lỗi / Chưa gán / còn gợi ý.
+  - Mỗi loại: số nhãn/100 + "cần thêm N".
+  - Cảnh báo: box quá nhỏ, loại không có mẫu ở valid.
+  - Nút lớn **"Start labelling"** → `start_labeling = true` và đóng Studio.
+- **Train:**
+  - Một nút **Train**. Thiếu bộ công cụ thì nút là "Install tools & train". Nhãn đổi kể từ version mới nhất thì tự tạo **dataset version** mới (chỉ ảnh Xong).
+  - Danh sách version: ngày · số ảnh · số ô · dung lượng · model đã train từ nó · Reveal in Finder · Delete.
+  - Meta model ghi tên version.
+- **dataset::export:** chỉ nhận ảnh `is_done`. Ảnh Xong không box → ô âm ngẫu nhiên.
+- **Detect:** chạy trên các thư mục của dự án, báo trước thời gian ước tính (~2,4 s/ảnh + biên dịch lần đầu).
+
+### 10.4 Contracts mới (CTO đã commit, chỉ thêm, không đổi)
+```rust
+// notes crate
+pub struct LabelSet { pub name: String, pub classes: Vec<Class>, #[serde(default)] pub folders: Vec<PathBuf> }
+pub fn is_done(img: &Path, project: &str) -> bool;
+pub fn set_done(img: &Path, project: &str, done: bool) -> io::Result<()>;   // notes::save giữ nguyên dấu Xong
+pub fn add_folder(project: &str, dir: &Path) -> io::Result<()>;
+// app
+pub struct Notes { pub label: bool, .. }                                      // Label mode
+impl Studio { pub fn suggest(&mut self, ctx, file: &Path) -> Result<(), &'static str>; pub fn suggest_progress(&self) -> Option<f32>; pub start_labeling: bool }
+pub const SUGGEST_MIN: f32 = 0.05;                                             // suggest giữ mọi box >= 0.05
+```
+Mỗi phiên: test bằng HOME tạm (không đụng dữ liệu thật, thư mục IIQ chỉ đọc), chụp màn hình kiểm tra, commit trên nhánh riêng, **không push**.

@@ -152,6 +152,8 @@ pub struct Studio {
     pub open: bool,
     /// Images whose notes a job rewrote on disk; app.rs hands them to the viewer to reload.
     pub touched: Vec<PathBuf>,
+    /// Set by "Start labelling" (PLAN §10.3); app.rs turns Label mode on and clears it.
+    pub start_labeling: bool,
     p: Prefs,
     jobs: HashMap<J, Job>,
     projects: Vec<String>,
@@ -185,6 +187,7 @@ impl Studio {
         let mut s = Studio {
             open: false,
             touched: Vec::new(),
+            start_labeling: false,
             p,
             jobs: HashMap::new(),
             projects: Vec::new(),
@@ -390,7 +393,7 @@ impl Studio {
     }
 
     fn create_project(&mut self, ctx: &egui::Context, name: &str) {
-        match notes::save_project(&notes::LabelSet { name: name.to_string(), classes: Vec::new() }) {
+        match notes::save_project(&notes::LabelSet { name: name.to_string(), ..Default::default() }) {
             Ok(()) => self.select_project(ctx, name),
             Err(e) => self.msg = Some(format!("Couldn't create the project: {e}")),
         }
@@ -449,11 +452,28 @@ impl Studio {
         }));
     }
 
-    fn start_detect(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
+    /// Label mode's "Suggest": run the active model on one image, keeping every box scoring
+    /// >= `SUGGEST_MIN` (the editor's confidence slider filters them live). Err = why it can't run.
+    pub fn suggest(&mut self, ctx: &egui::Context, file: &Path) -> Result<(), &'static str> {
+        if self.running(J::Detect).is_some() {
+            return Err("Detection is already running");
+        }
+        if self.active_model().is_none() {
+            return Err("No trained model yet");
+        }
+        self.start_detect(ctx, vec![file.to_path_buf()], SUGGEST_MIN);
+        Ok(())
+    }
+
+    /// Progress 0..1 of the running detection (`suggest` or Studio's batch), if any.
+    pub fn suggest_progress(&self) -> Option<f32> {
+        self.running(J::Detect).map(|j| j.progress)
+    }
+
+    fn start_detect(&mut self, ctx: &egui::Context, files: Vec<PathBuf>, min: f32) {
         let Some(model) = self.active_model().cloned() else { return };
         self.detect_end = None;
         let colors: HashMap<String, [u8; 4]> = self.set.iter().flat_map(|s| &s.classes).map(|c| (c.id.clone(), c.color)).collect();
-        let min = self.p.min_score;
         self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| tx.send(Msg::Detected(run_detect(tx, cancel, &model, &files, min, &colors)))));
     }
 
@@ -481,6 +501,9 @@ impl Studio {
         self.list_models(ctx);
     }
 }
+
+/// Lowest score `suggest` keeps.
+pub const SUGGEST_MIN: f32 = 0.05;
 
 fn datasets_dir(project: &str) -> PathBuf {
     iiq::user_dir(false).join("datasets").join(project)

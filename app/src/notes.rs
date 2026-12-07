@@ -93,6 +93,8 @@ enum Hit {
 pub struct Notes {
     /// Note tool active: click = Pin, drag = Rect.
     pub tool: bool,
+    /// Label mode (PLAN §10.1): drag = classed box, right panel = classes + this image's labels.
+    pub label: bool,
     show: bool,
     panel: bool,
     color: [u8; 4],
@@ -124,7 +126,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, panel, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { tool: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new() }
+        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new() }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -757,7 +759,7 @@ impl Notes {
                 self.toast = Some(format!("A project named {name} already exists"));
                 return;
             }
-            let set = LabelSet { name: name.clone(), classes: if template { notes::power_pole_template().classes } else { Vec::new() } };
+            let set = LabelSet { name: name.clone(), classes: if template { notes::power_pole_template().classes } else { Vec::new() }, ..Default::default() };
             match notes::save_project(&set).and_then(|_| notes::set_active_project(&name)) {
                 Ok(()) => {
                     self.set = Some(set);
