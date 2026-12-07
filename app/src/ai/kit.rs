@@ -4,7 +4,7 @@
 // share them if a third panel needs them.
 
 use crate::app::{semibold, BLUE};
-use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui};
 use egui_phosphor::regular as ph;
 
 pub const TEXT: Color32 = Color32::from_gray(235);
@@ -13,7 +13,6 @@ pub const FAINT: Color32 = Color32::from_gray(105);
 pub const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
 pub const RED: Color32 = Color32::from_rgb(255, 69, 58);
-pub const CYAN: Color32 = Color32::from_rgb(100, 210, 255);
 pub const TRACK: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
 
 pub fn mono(size: f32) -> FontId {
@@ -197,34 +196,7 @@ pub fn dot(p: &Painter, c: Pos2, rgba: [u8; 4]) {
     p.circle_filled(c, 4.5, Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]));
 }
 
-/// Equal-width stat tiles: small caption over a large value.
-pub fn tiles(ui: &mut Ui, items: &[(&str, String, Color32)]) {
-    let n = items.len().max(1) as f32;
-    let gap = 8.0;
-    let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (cap, val, col) in items {
-            let (r, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
-            let p = ui.painter();
-            p.rect_filled(r, 8.0, Color32::from_white_alpha(8));
-            p.rect_stroke(r, 8.0, Stroke::new(1.0, Color32::from_white_alpha(12)), egui::StrokeKind::Inside);
-            text(p, pos2(r.left() + 12.0, r.top() + 15.0), Align2::LEFT_CENTER, cap, FontId::proportional(10.5), DIM, r.width() - 20.0);
-            text(p, pos2(r.left() + 12.0, r.bottom() - 18.0), Align2::LEFT_CENTER, val, semibold(17.0), *col, r.width() - 20.0);
-        }
-    });
-}
 
-/// Centered empty state: icon, title, one line of guidance.
-pub fn empty(ui: &mut Ui, icon: &str, title: &str, line: &str) {
-    ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        ui.label(egui::RichText::new(icon).size(34.0).color(FAINT));
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(title).font(semibold(14.0)).color(TEXT));
-        ui.add(egui::Label::new(egui::RichText::new(line).size(12.0).color(DIM)).wrap());
-    });
-}
 
 /// Inline notice: icon + text in `color`, wrapped.
 pub fn note(ui: &mut Ui, icon: &str, s: &str, color: Color32) {
@@ -246,6 +218,3 @@ pub fn hairline(ui: &mut Ui) {
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, Color32::from_white_alpha(10)));
 }
 
-pub fn left_corners(r: u8) -> CornerRadius {
-    CornerRadius { nw: r, sw: r, ne: 0, se: 0 }
-}
