@@ -83,7 +83,8 @@ fn pill(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>,
         Kind::Danger => RED,
     };
     let (fill, fg) = match blocked {
-        Some(_) => (if kind == Kind::Secondary { Color32::from_white_alpha(14) } else { fill.gamma_multiply(0.35) }, Color32::from_white_alpha(110)),
+        // A blocked button is never blue: the page's one blue button is the action that can run.
+        Some(_) => (Color32::from_white_alpha(14), Color32::from_white_alpha(110)),
         None if resp.hovered() => (fill.gamma_multiply(1.25), Color32::WHITE),
         None => (fill, Color32::WHITE),
     };
