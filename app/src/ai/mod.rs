@@ -1,4 +1,5 @@
-//! AI Studio (PLAN.md §11): Train (with "Ready?" on top) · Models, over the active project's folders.
+//! AI Studio (docs/ux-simplify-ai-annotate.md §3.4): one page over the active project's folders:
+//! the Train state card, the models, and one "Advanced" disclosure.
 //! The Annotate panel is home: it shows `next_step`, runs `suggest` / `find`, and opens Train.
 //!
 //! Shown as a large glass sheet (`egui::Modal`) over the viewer rather than a second viewport:
@@ -32,12 +33,6 @@ const TINY_PX: f32 = 12.0;
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 /// Shown when a model can't be loaded; the raw error goes on hover.
 const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or train again.";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Train,
-    Models,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,7 +183,6 @@ pub struct Studio {
     /// A dataset import opened this project; app.rs hands it to the Annotate panel.
     pub opened: Option<String>,
     p: Prefs,
-    tab: Tab,
     jobs: HashMap<J, Job>,
     project: Option<String>,
     set: Option<notes::LabelSet>,
@@ -213,12 +207,13 @@ pub struct Studio {
     curve: Vec<(u32, Option<f32>)>,
     epochs: u32,
     log: VecDeque<String>,
-    /// Last run: the result line, or the error.
-    train_end: Option<Result<String, String>>,
-    /// Disclosures: Train's "Advanced", its "Show log", Models' "Details".
+    /// Last run: the result (`result_line`), or the error.
+    train_end: Option<Result<(String, Option<String>), String>>,
+    /// Disclosures: "Advanced" and "Show log".
     details: bool,
     show_log: bool,
-    model_details: bool,
+    /// The model row showing its per-class quality.
+    model_open: Option<PathBuf>,
     models: Vec<ModelRow>,
     /// Models whose network failed to load (raw error), though their meta reads fine.
     broken: HashMap<PathBuf, String>,
@@ -245,7 +240,6 @@ impl Studio {
             found: false,
             opened: None,
             p,
-            tab: Tab::Train,
             jobs: HashMap::new(),
             project: None,
             set: None,
@@ -266,7 +260,7 @@ impl Studio {
             train_end: None,
             details: false,
             show_log: false,
-            model_details: false,
+            model_open: None,
             models: Vec::new(),
             broken: HashMap::new(),
             confirm_delete: None,
@@ -275,19 +269,18 @@ impl Studio {
             adopt: None,
             here: None,
         };
-        // Dev / screenshot aid: `P1_AI_STUDIO=train|models` opens that page at launch.
+        // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
             s.toggle(ctx);
-            s.tab = if t == "models" { Tab::Models } else { Tab::Train };
+            s.details = t == "advanced";
         }
         s
     }
 
-    /// Open (always on Train) or close.
+    /// Open or close.
     pub fn toggle(&mut self, ctx: &egui::Context) {
         self.open = !self.open;
         if self.open {
-            self.tab = Tab::Train;
             self.refresh(ctx);
         }
     }
@@ -454,9 +447,10 @@ impl Studio {
                         if let Some(m) = &meta {
                             self.p.active_model.insert(m.project.clone(), model.clone());
                         }
-                        let s = meta.as_ref().map_or_else(|| "Model ready.".into(), result_line);
+                        let s = meta.as_ref().map_or_else(|| ("Model ready".into(), None), result_line);
                         if !self.open {
-                            self.toast = Some(s.clone()); // the Studio stays open on the result
+                            // the Studio stays open on the result; closed, it goes to a toast
+                            self.toast = Some(s.1.as_ref().map_or(s.0.clone(), |w| format!("{}. {w}", s.0)));
                         }
                         self.train_end = Some(Ok(s));
                         self.list_models(ctx);
@@ -813,12 +807,11 @@ impl Studio {
         self.state()
     }
 
-    /// Open the Studio on Train (the panel's "Train…").
+    /// Open the Studio (the panel's "Train…"); the Train card is on top.
     pub fn open_train(&mut self, ctx: &egui::Context) {
         if !self.open {
             self.toggle(ctx);
         }
-        self.tab = Tab::Train;
     }
 
     /// Progress 0..1 of the running detection (`suggest` or `find`), if any.
@@ -838,11 +831,19 @@ impl Studio {
         }));
     }
 
+    /// Advanced's one "Import…": a `.p1dataset` (training set) or a `.p1model`, by extension.
+    fn import(&mut self, ctx: &egui::Context) {
+        let Some(f) = rfd::FileDialog::new().add_filter("P1Viewer model or training set", &["p1model", "p1dataset"]).pick_file() else { return };
+        match f.extension().is_some_and(|e| e.eq_ignore_ascii_case("p1dataset")) {
+            true => self.import_version(ctx, f),
+            false => self.import_model(ctx, f),
+        }
+    }
+
     /// Copy a .p1model into the project it was trained for (`train::import_model`) and say so
     /// when that isn't the open one, or when it finds classes that project doesn't have. A model
     /// of another project whose class ids all exist in the open one waits in `adopt` instead.
-    fn import_model(&mut self, ctx: &egui::Context) {
-        let Some(src) = rfd::FileDialog::new().add_filter("P1Viewer model", &["p1model"]).pick_file() else { return };
+    fn import_model(&mut self, ctx: &egui::Context, src: PathBuf) {
         let meta = match detect::read_meta(&src) {
             Ok(m) => m,
             Err(e) => return self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
@@ -900,8 +901,7 @@ impl Studio {
 
     /// Add a `.p1dataset` to its project (created from the file's classes if missing), open that
     /// project and choose the version for Train.
-    fn import_version(&mut self, ctx: &egui::Context) {
-        let Some(file) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).pick_file() else { return };
+    fn import_version(&mut self, ctx: &egui::Context, file: PathBuf) {
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
             tx.progress(0.0, "Importing the training set…");
             let r = dataset::unpack(&file, &|p: &str| datasets_dir(p)).and_then(|(mut set, dir)| {
@@ -993,14 +993,12 @@ fn quality(map50: f32) -> String {
 /// Hover text wherever a quality is shown.
 const QUALITY_TIP: &str = "Quality = mAP50 × 100, measured on the images kept aside to test the model. It is high when the model finds the defects with well-placed boxes and few false alarms. It is not the share of defects found. Higher is better.";
 
-/// "Model ready · quality 61 / 100 (fair) · weakest: Rust 40 — label more of it."
-fn result_line(m: &detect::Meta) -> String {
-    let s = format!("Model ready · quality {}", quality(m.metrics.map50));
+/// The Train card after a run: "Model ready · quality 61 / 100 (fair)" and, with several
+/// classes, "Weakest: Rust 40: label more of it."
+fn result_line(m: &detect::Meta) -> (String, Option<String>) {
     let weakest = m.classes.iter().filter_map(|c| Some((c.name.as_str(), *m.metrics.per_class.get(&c.id)?))).min_by(|a, b| a.1.total_cmp(&b.1));
-    match weakest {
-        Some((name, v)) if m.classes.len() > 1 => format!("{s} · weakest: {name} {:.0} — label more of it.", v * 100.0),
-        _ => format!("{s}."),
-    }
+    let weak = weakest.filter(|_| m.classes.len() > 1).map(|(name, v)| format!("Weakest: {name} {:.0}: label more of it.", v * 100.0));
+    (format!("Model ready · quality {}", quality(m.metrics.map50)), weak)
 }
 
 /// "1 label", "3 labels".
@@ -1212,9 +1210,9 @@ mod tests {
         let per = |v: &[(&str, f32)]| v.iter().map(|(k, x)| (k.to_string(), *x)).collect();
         let mut m = detect::Meta { classes: vec![class("rust", "Rust"), class("nest", "Bird nest")], ..Default::default() };
         (m.metrics.map50, m.metrics.per_class) = (0.61, per(&[("rust", 0.4), ("nest", 0.8)]));
-        assert_eq!(result_line(&m), "Model ready · quality 61 / 100 (fair) · weakest: Rust 40 — label more of it.");
+        assert_eq!(result_line(&m), ("Model ready · quality 61 / 100 (fair)".into(), Some("Weakest: Rust 40: label more of it.".into())));
         m.classes.pop();
-        assert_eq!(result_line(&m), "Model ready · quality 61 / 100 (fair).");
+        assert_eq!(result_line(&m), ("Model ready · quality 61 / 100 (fair)".into(), None));
     }
 
     #[test]
