@@ -3,9 +3,8 @@
 //! result), Models, then one "Advanced" disclosure: training settings, training sets, project
 //! folders, Import, training tools, log.
 
-use super::kit::{self, Kind, DIM, FAINT, GREEN, ORANGE, RED, TEXT};
 use super::*;
-use crate::app::{glass, semibold, BLUE};
+use crate::ui::{self, glass, semibold, Kind, BLUE, DIM, FAINT, GREEN, ORANGE, RED, TEXT};
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use egui_phosphor::regular as ph;
 
@@ -93,10 +92,10 @@ impl Studio {
         let p = ui.painter();
         p.text(pos2(hr.left() + 9.0, hr.center().y), Align2::CENTER_CENTER, ph::SPARKLE, FontId::proportional(18.0), BLUE);
         let title = self.project.as_ref().map_or("AI Studio".to_string(), |p| format!("AI Studio · {p}"));
-        let tr = kit::text(p, pos2(hr.left() + 26.0, hr.center().y), Align2::LEFT_CENTER, &title, semibold(16.0), Color32::WHITE, hr.width() - 64.0);
+        let tr = ui::text(p, pos2(hr.left() + 26.0, hr.center().y), Align2::LEFT_CENTER, &title, semibold(16.0), Color32::WHITE, hr.width() - 64.0);
         ui.interact(tr, ui.scope_id().with("ai_title"), Sense::hover()).on_hover_text("Switch or edit projects in Annotate (N)");
         let close = Rect::from_center_size(pos2(hr.right() - 12.0, hr.center().y), vec2(26.0, 26.0));
-        if crate::adjust::icon_button(ui, close, ph::X, "Close (A / Esc)").clicked() {
+        if ui::icon_button(ui, close, ph::X, "Close (A / Esc)").clicked() {
             self.open = false;
         }
         if let Some((m, raw)) = self.msg.clone() {
@@ -105,7 +104,7 @@ impl Studio {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::icon(ui, ph::X, "Dismiss") {
+                        if ui::icon(ui, ph::X, "Dismiss") {
                             self.msg = None;
                         }
                         let l = ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(RichText::new(format!("{}  {m}", ph::WARNING)).size(12.0).color(ORANGE)).wrap())).inner;
@@ -140,11 +139,11 @@ impl Studio {
             ui.add(egui::Label::new(RichText::new(s).size(12.0).color(TEXT)).wrap());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                here = kit::button(ui, "", &format!("Add to “{open}”"), Kind::Primary, None);
+                here = ui::button(ui, "", &format!("Add to “{open}”"), Kind::Primary, None);
                 if exists {
-                    there = kit::button(ui, "", &format!("Add to “{proj}”"), Kind::Secondary, None);
+                    there = ui::button(ui, "", &format!("Add to “{proj}”"), Kind::Secondary, None);
                 }
-                dismiss = kit::button(ui, "", "Cancel", Kind::Secondary, None);
+                dismiss = ui::button(ui, "", "Cancel", Kind::Secondary, None);
             });
         });
         if here || there {
@@ -164,16 +163,16 @@ impl Studio {
         let st = self.state();
         let done = self.files.iter().filter(|f| f.done).count();
         let count = (self.set.is_some() && self.scanned.is_some()).then(|| format!("{done} of {} images done", self.files.len()));
-        kit::section(ui, "Train", |ui| {
+        ui::heading(ui, "Train", |ui| {
             if let Some(c) = count {
                 ui.label(RichText::new(c).size(11.0).color(DIM));
             }
         });
         let mut go = None;
-        kit::group(ui, |ui| {
+        ui::group(ui, |ui| {
             if self.class_rows(ui) {
                 ui.add_space(2.0);
-                kit::hairline(ui);
+                ui::hairline(ui);
                 ui.add_space(4.0);
             }
             ui.add(egui::Label::new(RichText::new(&st.sentence).font(semibold(13.0)).color(TEXT)).wrap());
@@ -185,12 +184,12 @@ impl Studio {
             match &self.train_end {
                 Some(Ok((head, weak))) => {
                     ui.add_space(2.0);
-                    kit::note(ui, ph::CHECK_CIRCLE, head, GREEN);
+                    ui::note(ui, ph::CHECK_CIRCLE, head, GREEN);
                     if let Some(w) = weak {
                         ui.label(RichText::new(w).size(11.5).color(DIM));
                     }
                 }
-                Some(Err(e)) => kit::note(ui, ph::X_CIRCLE, e, RED),
+                Some(Err(e)) => ui::note(ui, ph::X_CIRCLE, e, RED),
                 None => {}
             }
             go = self.warnings(ui).or(go.take());
@@ -210,14 +209,14 @@ impl Studio {
             let p = ui.painter();
             let ok = n >= MIN_PER_CLASS;
             p.text(pos2(r.left() + 8.0, r.center().y), Align2::CENTER_CENTER, if ok { ph::CHECK_CIRCLE } else { ph::CIRCLE_DASHED }, FontId::proportional(14.0), if ok { GREEN } else { FAINT });
-            kit::dot(p, pos2(r.left() + 26.0, r.center().y), c.color);
+            ui::dot(p, pos2(r.left() + 26.0, r.center().y), c.color);
             let name_w = (r.width() * 0.32).clamp(90.0, 190.0);
-            kit::text(p, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT, name_w - 8.0);
+            ui::text(p, pos2(r.left() + 38.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT, name_w - 8.0);
             let count_x = r.right() - 4.0;
-            p.text(pos2(count_x, r.center().y), Align2::RIGHT_CENTER, format!("{n} / {MIN_PER_CLASS}"), kit::mono(11.5), TEXT);
+            p.text(pos2(count_x, r.center().y), Align2::RIGHT_CENTER, format!("{n} / {MIN_PER_CLASS}"), ui::mono(11.5), TEXT);
             let bar = Rect::from_min_max(pos2(r.left() + 38.0 + name_w, r.center().y - 2.0), pos2(count_x - 80.0, r.center().y + 2.0));
             if bar.width() > 20.0 {
-                kit::bar(p, bar, n as f32 / MIN_PER_CLASS as f32, if ok { GREEN } else { BLUE });
+                ui::bar(p, bar, n as f32 / MIN_PER_CLASS as f32, if ok { GREEN } else { BLUE });
             }
             if open > 0 {
                 resp.on_hover_text(format!("+{open} more in images not done yet"));
@@ -254,31 +253,31 @@ impl Studio {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             match &st.action {
-                Action::NewProject | Action::AddClasses => self.start_labeling |= kit::big_button(ui, ph::BOUNDING_BOX, "Open Annotate", None),
+                Action::NewProject | Action::AddClasses => self.start_labeling |= ui::big_button(ui, ph::BOUNDING_BOX, "Open Annotate", None),
                 Action::ShowImage(p) => {
-                    if kit::big_button(ui, ph::IMAGE, "Show", None) {
+                    if ui::big_button(ui, ph::IMAGE, "Show", None) {
                         go = Some(p.clone());
                     }
                 }
                 Action::InstallTools => {
-                    if kit::big_button(ui, ph::DOWNLOAD_SIMPLE, "Install training tools", None) {
+                    if ui::big_button(ui, ph::DOWNLOAD_SIMPLE, "Install training tools", None) {
                         self.install_tools(ui.ctx());
                     }
                     ui.label(RichText::new(format!("{}, once. Keep labelling.", train::INSTALL_SIZE)).size(11.5).color(DIM));
                 }
                 Action::InstallAndTrain => {
-                    if kit::big_button(ui, ph::DOWNLOAD_SIMPLE, "Install tools & train", None) {
+                    if ui::big_button(ui, ph::DOWNLOAD_SIMPLE, "Install tools & train", None) {
                         self.train_after = true;
                         self.install_tools(ui.ctx());
                     }
                 }
                 Action::Train | Action::TrainAgain => {
-                    if kit::big_button(ui, ph::PLAY, "Train", (!self.can_train()).then_some("Nothing new to train on")) {
+                    if ui::big_button(ui, ph::PLAY, "Train", (!self.can_train()).then_some("Nothing new to train on")) {
                         self.start_train(ui.ctx());
                     }
                 }
                 // A model, small changes since: Train stays possible, but it isn't the next step.
-                _ if self.active_model().is_some() && ready && self.can_train() && kit::button(ui, ph::PLAY, "Train", Kind::Secondary, None) => self.start_train(ui.ctx()),
+                _ if self.active_model().is_some() && ready && self.can_train() && ui::button(ui, ph::PLAY, "Train", Kind::Secondary, None) => self.start_train(ui.ctx()),
                 _ => {}
             }
         });
@@ -305,7 +304,7 @@ impl Studio {
         let mut go = None;
         for (icon, col, s, file) in &warn {
             ui.add_space(2.0);
-            kit::hairline(ui);
+            ui::hairline(ui);
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(*icon).size(14.0).color(*col));
@@ -315,7 +314,7 @@ impl Studio {
                 });
                 if let Some(f) = file {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::button(ui, "", "Show", Kind::Secondary, None) {
+                        if ui::button(ui, "", "Show", Kind::Secondary, None) {
                             go = Some(f.clone());
                         }
                     });
@@ -336,10 +335,10 @@ impl Studio {
             egui::ScrollArea::vertical().id_salt("ai_log").max_height(96.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if self.log.is_empty() {
-                    ui.label(RichText::new("The training log appears here.").font(kit::mono(11.0)).color(FAINT));
+                    ui.label(RichText::new("The training log appears here.").font(ui::mono(11.0)).color(FAINT));
                 }
                 for l in &self.log {
-                    ui.add(egui::Label::new(RichText::new(l).font(kit::mono(11.0)).color(Color32::from_gray(190))).truncate());
+                    ui.add(egui::Label::new(RichText::new(l).font(ui::mono(11.0)).color(Color32::from_gray(190))).truncate());
                 }
             });
         });
@@ -347,7 +346,7 @@ impl Studio {
 
     /// One disclosure row; returns the new open state.
     fn disclosure(ui: &mut Ui, open: bool, title: &str) -> bool {
-        let (r, resp) = kit::row(ui, 28.0, false);
+        let (r, resp) = ui::row(ui, 28.0, false);
         let p = ui.painter();
         p.text(pos2(r.left() + 8.0, r.center().y), Align2::CENTER_CENTER, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, FontId::proportional(11.0), DIM);
         p.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, title, semibold(11.5), TEXT);
@@ -362,38 +361,38 @@ impl Studio {
         if self.project.is_none() {
             return;
         }
-        kit::section(ui, "Models", |_| {});
+        ui::heading(ui, "Models", |_| {});
         if self.models.is_empty() {
-            kit::group(ui, |ui| kit::note(ui, ph::INFO, "No model yet. Train one above, or import a .p1model in Advanced.", DIM));
+            ui::group(ui, |ui| ui::note(ui, ph::INFO, "No model yet. Train one above, or import a .p1model in Advanced.", DIM));
             return;
         }
         let active = self.active_model().cloned();
         let (mut use_it, mut export, mut del, mut toggle) = (None, None, None, None);
-        kit::group(ui, |ui| {
+        ui::group(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             for m in &self.models {
                 let in_use = active.as_ref() == Some(&m.path);
                 let open = self.model_open.as_ref() == Some(&m.path);
-                let (r, resp) = kit::row(ui, 36.0, open);
+                let (r, resp) = ui::row(ui, 36.0, open);
                 if resp.clicked() {
                     toggle = Some(m.path.clone());
                 }
                 let trash = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(26.0, 26.0));
                 let exp = trash.translate(vec2(-30.0, 0.0));
-                if self.running(J::Pack).is_none() && crate::adjust::icon_button(ui, exp, ph::EXPORT, "Export… (to use on another computer)").clicked() {
+                if self.running(J::Pack).is_none() && ui::icon_button(ui, exp, ph::EXPORT, "Export… (to use on another computer)").clicked() {
                     export = Some(m.path.clone());
                 }
-                if crate::adjust::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
+                if ui::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
                     del = Some(m.path.clone());
                 }
                 // "In use" tag, or a Use button, right-aligned before the icons.
                 let slot = Rect::from_min_max(pos2(exp.left() - 84.0, r.top()), pos2(exp.left() - 8.0, r.bottom()));
                 if in_use {
                     let g = ui.painter().layout_no_wrap("In use".into(), semibold(10.0), Color32::WHITE);
-                    pill(ui.painter(), pos2(slot.right() - g.size().x - 12.0, slot.center().y), "In use", BLUE);
+                    ui::tag(ui.painter(), pos2(slot.right() - g.size().x - 12.0, slot.center().y), "In use", BLUE);
                 } else if m.meta.is_ok() && !self.broken.contains_key(&m.path) {
                     let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                    if kit::button(&mut c, "", "Use", Kind::Secondary, None) {
+                    if ui::button(&mut c, "", "Use", Kind::Secondary, None) {
                         use_it = Some(m.path.clone());
                     }
                 }
@@ -411,9 +410,9 @@ impl Studio {
                     (Ok(meta), Some(e)) => (pretty(&stamp(&meta.trained_at)), BROKEN.to_string(), RED, e.clone()),
                     (Err(e), _) => (stem(&m.path), BROKEN.to_string(), RED, e.clone()),
                 };
-                let tr = kit::text(p, pos2(x, r.center().y), Align2::LEFT_CENTER, &title, semibold(12.5), TEXT, 150.0);
+                let tr = ui::text(p, pos2(x, r.center().y), Align2::LEFT_CENTER, &title, semibold(12.5), TEXT, 150.0);
                 let sx = tr.right().max(x + 120.0) + 14.0;
-                let sr = kit::text(p, pos2(sx, r.center().y), Align2::LEFT_CENTER, &sub, FontId::proportional(11.5), col, slot.left() - sx - 8.0);
+                let sr = ui::text(p, pos2(sx, r.center().y), Align2::LEFT_CENTER, &sub, FontId::proportional(11.5), col, slot.left() - sx - 8.0);
                 ui.interact(sr, ui.scope_id().with(("ai_model_tip", &m.path)), Sense::hover()).on_hover_text(hover);
                 if open {
                     if let Ok(meta) = &m.meta {
@@ -453,9 +452,9 @@ impl Studio {
             self.folders_list(ui, dir);
         }
         let mut import = false;
-        kit::section(ui, "Move to another computer", |ui| {
+        ui::heading(ui, "Move to another computer", |ui| {
             let blocked = if busy { Some("Wait for training to finish") } else { self.running(J::Pack).map(|_| "Busy…") };
-            import = kit::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, blocked);
+            import = ui::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, blocked);
             ui.label(RichText::new("a model (.p1model) or a training set (.p1dataset)").size(11.0).color(DIM));
         });
         if import {
@@ -473,13 +472,13 @@ impl Studio {
     fn settings(&mut self, ui: &mut Ui, busy: bool) {
         let tile = self.p.tile;
         let size = train::size_name(&self.p.arch).to_string();
-        kit::section(ui, "Training", |_| {});
-        kit::group(ui, |ui| {
-            kit::narrow(ui, 460.0, |ui| {
+        ui::heading(ui, "Training", |_| {});
+        ui::group(ui, |ui| {
+            ui::narrow(ui, 460.0, |ui| {
                 let mut e = self.p.epochs as f32;
-                kit::slider(ui, "Rounds", "Passes over the training images", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
+                ui::slider(ui, "Rounds", "Passes over the training images", &mut e, 5.0..=300.0, 50.0, 5.0, !busy, 2.0, None, |v| format!("{v:.0}"));
                 self.p.epochs = e as u32;
-                let resp = kit::field_dropdown(ui, "Model size", &size, !busy).on_hover_text("Larger finds more but trains and runs slower. All sizes offered are Apache-2.0.");
+                let resp = ui::field_dropdown(ui, "Model size", &size, !busy).on_hover_text("Larger finds more but trains and runs slower. All sizes offered are Apache-2.0.");
                 egui::Popup::menu(&resp).show(|ui| {
                     for (arch, name, _) in train::SIZES {
                         ui.selectable_value(&mut self.p.arch, arch.to_string(), name);
@@ -488,14 +487,14 @@ impl Studio {
                 // The resolution follows the tile (`resolution`): no control of its own.
                 let res = resolution(&self.p.arch, self.p.tile);
                 let value = if res == self.p.tile { format!("{res} px") } else { format!("{} px  ·  trains at {res} px", self.p.tile) };
-                let resp = kit::field_dropdown(ui, "Tile", &value, !busy).on_hover_text("Images are cut into tiles of this size at full resolution; training uses the nearest resolution the model size supports.");
+                let resp = ui::field_dropdown(ui, "Tile", &value, !busy).on_hover_text("Images are cut into tiles of this size at full resolution; training uses the nearest resolution the model size supports.");
                 egui::Popup::menu(&resp).show(|ui| {
                     for v in [640, 896, 1120, 1344, 1680] {
                         ui.selectable_value(&mut self.p.tile, v, format!("{v} px"));
                     }
                 });
                 let mut b = self.p.batch as f32;
-                kit::slider(ui, "Batch", "Lower it if training runs out of GPU memory", &mut b, 1.0, 32.0, 1.0, train::TrainOpts::default().batch as f32, !busy, |v| format!("{v:.0}"));
+                ui::slider(ui, "Batch", "Lower it if training runs out of GPU memory", &mut b, 1.0..=32.0, train::TrainOpts::default().batch as f32, 1.0, !busy, 2.0, None, |v| format!("{v:.0}"));
                 self.p.batch = b as u32;
                 self.start_field(ui, busy);
             });
@@ -517,9 +516,9 @@ impl Studio {
             None
         };
         let (mut show, mut remove) = (false, false);
-        kit::section(ui, "Training tools", |ui| {
-            remove = kit::button(ui, ph::TRASH, "Remove…", Kind::Secondary, blocked);
-            show = kit::button(ui, ph::FOLDER_OPEN, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }, Kind::Secondary, None);
+        ui::heading(ui, "Training tools", |ui| {
+            remove = ui::button(ui, ph::TRASH, "Remove…", Kind::Secondary, blocked);
+            show = ui::button(ui, ph::FOLDER_OPEN, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }, Kind::Secondary, None);
             let device = match &self.env {
                 Some(train::EnvState::Ready { device, .. }) => format!("  ·  runs on {}", device_name(device)),
                 _ => String::new(),
@@ -542,7 +541,7 @@ impl Studio {
             Start::InUse => format!("Model in use ({})", in_use.clone().unwrap_or_else(|| "none".into())),
             Start::File { path, .. } => name_of(path),
         };
-        let resp = kit::field_dropdown(ui, "Start from", &value, !busy).on_hover_text("Continue from earlier training instead of RF-DETR's general weights. A stopped run of the same settings continues from its checkpoint first.");
+        let resp = ui::field_dropdown(ui, "Start from", &value, !busy).on_hover_text("Continue from earlier training instead of RF-DETR's general weights. A stopped run of the same settings continues from its checkpoint first.");
         let mut pick = false;
         let in_use_err = self.start_of(&Start::InUse).err();
         egui::Popup::menu(&resp).show(|ui| {
@@ -563,10 +562,10 @@ impl Studio {
 
     /// Training sets (dataset versions): export, delete, and "Train on this once".
     fn versions_list(&mut self, ui: &mut Ui, busy: bool) {
-        kit::section(ui, "Training sets", |_| {});
-        kit::group(ui, |ui| {
+        ui::heading(ui, "Training sets", |_| {});
+        ui::group(ui, |ui| {
             if self.versions.is_empty() {
-                kit::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here as a training set.", DIM);
+                ui::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here as a training set.", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -581,27 +580,27 @@ impl Studio {
                 }
                 let trash = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(26.0, 26.0));
                 let exp = trash.translate(vec2(-30.0, 0.0));
-                if self.running(J::Pack).is_none() && crate::adjust::icon_button(ui, exp, ph::EXPORT, "Export… (to train on another computer)").clicked() {
+                if self.running(J::Pack).is_none() && ui::icon_button(ui, exp, ph::EXPORT, "Export… (to train on another computer)").clicked() {
                     export = Some(v.path.clone());
                 }
-                if !busy && crate::adjust::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
+                if !busy && ui::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
                     del = Some(v.path.clone());
                 }
                 let slot = Rect::from_min_max(pos2(exp.left() - 150.0, r.top()), pos2(exp.left() - 8.0, r.bottom()));
                 let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 let label = if chosen { "Undo" } else { "Train on this once" };
-                if kit::button(&mut c, "", label, Kind::Secondary, busy.then_some("Wait for training to finish")) {
+                if ui::button(&mut c, "", label, Kind::Secondary, busy.then_some("Wait for training to finish")) {
                     pick = Some(v.path.clone());
                 }
                 let p = ui.painter();
                 p.text(pos2(r.left() + 14.0, r.center().y), Align2::CENTER_CENTER, ph::DATABASE, FontId::proportional(16.0), if chosen { BLUE } else { DIM });
                 let x = r.left() + 32.0;
                 let max_w = slot.left() - x - 8.0;
-                let tr = kit::text(p, pos2(x, r.top() + 14.0), Align2::LEFT_CENTER, &pretty(&name), semibold(12.5), TEXT, max_w - 60.0);
+                let tr = ui::text(p, pos2(x, r.top() + 14.0), Align2::LEFT_CENTER, &pretty(&name), semibold(12.5), TEXT, max_w - 60.0);
                 if chosen {
-                    pill(p, pos2(tr.right() + 8.0, tr.center().y), "Chosen", BLUE);
+                    ui::tag(p, pos2(tr.right() + 8.0, tr.center().y), "Chosen", BLUE);
                 } else if i == 0 {
-                    pill(p, pos2(tr.right() + 8.0, tr.center().y), "Latest", Color32::from_white_alpha(28));
+                    ui::tag(p, pos2(tr.right() + 8.0, tr.center().y), "Latest", Color32::from_white_alpha(28));
                 }
                 let labels: usize = v.stats.labels.values().sum();
                 let labels = if labels > 0 { format!("{labels} labels  ·  ") } else { String::new() };
@@ -611,7 +610,7 @@ impl Studio {
                     n => format!("{n} models"),
                 };
                 let sub = format!("{} images  ·  {labels}{}  ·  tile {} px  ·  {m}", v.stats.images, size(v.bytes), v.opts.tile);
-                kit::text(p, pos2(x, r.top() + 31.0), Align2::LEFT_CENTER, &sub, FontId::proportional(11.0), DIM, max_w);
+                ui::text(p, pos2(x, r.top() + 31.0), Align2::LEFT_CENTER, &sub, FontId::proportional(11.0), DIM, max_w);
             }
             if let Some(p) = pick {
                 self.train_on = if self.train_on.as_ref() == Some(&p) { None } else { Some(p) };
@@ -629,24 +628,24 @@ impl Studio {
     fn folders_list(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) {
         let folders = self.folders();
         let (mut add, mut rm) = (None, None);
-        kit::section(ui, "Project folders", |ui| {
-            if kit::button(ui, ph::FOLDER_PLUS, "Add folder…", Kind::Secondary, None) {
+        ui::heading(ui, "Project folders", |ui| {
+            if ui::button(ui, ph::FOLDER_PLUS, "Add folder…", Kind::Secondary, None) {
                 add = rfd::FileDialog::new().pick_folder();
             }
             if let Some(d) = dir.filter(|d| !folders.iter().any(|f| std::fs::canonicalize(d).is_ok_and(|c| &c == f))) {
-                if kit::button(ui, ph::FOLDER_SIMPLE_PLUS, &format!("Add “{}”", name_of(d)), Kind::Secondary, None) {
+                if ui::button(ui, ph::FOLDER_SIMPLE_PLUS, &format!("Add “{}”", name_of(d)), Kind::Secondary, None) {
                     add = Some(d.clone());
                 }
             }
         });
-        kit::group(ui, |ui| {
+        ui::group(ui, |ui| {
             if folders.is_empty() {
-                kit::note(ui, ph::INFO, "None yet. A folder joins the project when you label or mark an image done in it.", DIM);
+                ui::note(ui, ph::INFO, "None yet. A folder joins the project when you label or mark an image done in it.", DIM);
             }
             ui.spacing_mut().item_spacing.y = 0.0;
             for f in &folders {
                 ui.horizontal(|ui| {
-                    if kit::icon(ui, ph::X, "Remove from the project (labels stay)") {
+                    if ui::icon(ui, ph::X, "Remove from the project (labels stay)") {
                         rm = Some(f.clone());
                     }
                     ui.label(RichText::new(name_of(f)).font(semibold(12.0)).color(TEXT));
@@ -687,8 +686,8 @@ impl Studio {
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                delete = kit::button(ui, "", if p == train::env_dir() { "Remove" } else { "Delete" }, Kind::Danger, None);
-                close = kit::button(ui, "", "Cancel", Kind::Secondary, None) || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                delete = ui::button(ui, "", if p == train::env_dir() { "Remove" } else { "Delete" }, Kind::Danger, None);
+                close = ui::button(ui, "", "Cancel", Kind::Secondary, None) || ui.input(|i| i.key_pressed(egui::Key::Escape));
             });
         });
         if delete {
@@ -700,25 +699,17 @@ impl Studio {
     }
 }
 
-/// Small rounded tag, left edge at `at.x`, centred on `at.y`.
-fn pill(p: &egui::Painter, at: egui::Pos2, s: &str, fill: Color32) {
-    let g = p.layout_no_wrap(s.into(), semibold(10.0), Color32::WHITE);
-    let b = Rect::from_min_size(pos2(at.x, at.y - 8.0), g.size() + vec2(12.0, 4.0));
-    p.rect_filled(b, 8.0, fill);
-    p.galley(b.center() - g.size() / 2.0, g, Color32::WHITE);
-}
-
 /// Job progress: `text` + percent over a thin bar, a `stop` button on the right. True when clicked.
 fn progress(ui: &mut Ui, text: &str, progress: f32, stop: &str) -> bool {
     let mut cancel = false;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 100.0).max(120.0), 34.0), Sense::hover());
         let p = ui.painter();
-        kit::text(p, pos2(r.left(), r.top() + 10.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), TEXT, r.width() - 50.0);
+        ui::text(p, pos2(r.left(), r.top() + 10.0), Align2::LEFT_CENTER, text, FontId::proportional(12.0), TEXT, r.width() - 50.0);
         p.text(pos2(r.right(), r.top() + 10.0), Align2::RIGHT_CENTER, format!("{:.0}%", progress * 100.0), FontId::proportional(11.0), DIM);
-        kit::bar(p, Rect::from_min_size(pos2(r.left(), r.top() + 24.0), vec2(r.width(), 4.0)), progress, BLUE);
+        ui::bar(p, Rect::from_min_size(pos2(r.left(), r.top() + 24.0), vec2(r.width(), 4.0)), progress, BLUE);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            cancel = kit::button(ui, ph::STOP, stop, Kind::Secondary, None);
+            cancel = ui::button(ui, ph::STOP, stop, Kind::Secondary, None);
         });
     });
     cancel
@@ -785,12 +776,12 @@ fn per_class(ui: &mut Ui, meta: &detect::Meta) {
         let v = meta.metrics.per_class.get(&c.id).copied();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter();
-        kit::dot(p, pos2(r.left() + 46.0, r.center().y), c.color);
+        ui::dot(p, pos2(r.left() + 46.0, r.center().y), c.color);
         let name_w = (r.width() * 0.3).clamp(90.0, 170.0);
-        kit::text(p, pos2(r.left() + 58.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.0), TEXT, name_w - 8.0);
-        p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), quality), kit::mono(11.5), TEXT);
+        ui::text(p, pos2(r.left() + 58.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.0), TEXT, name_w - 8.0);
+        p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), quality), ui::mono(11.5), TEXT);
         let bar = Rect::from_min_max(pos2(r.left() + 58.0 + name_w, r.center().y - 2.0), pos2(r.right() - 150.0, r.center().y + 2.0));
-        kit::bar(p, bar, v.unwrap_or(0.0), BLUE);
+        ui::bar(p, bar, v.unwrap_or(0.0), BLUE);
     }
     let from = match meta.start_from.as_str() {
         "" | "coco" => "RF-DETR base (COCO)".to_string(),

@@ -5,15 +5,14 @@ use crate::adjust::{self, AdjustUi};
 use crate::canvas;
 use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader, Tier};
-use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use crate::ui::{glass, semibold, BLUE, DIM, GLASS, GREEN};
+use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use pipeline::gpu::{ImageId, View};
 use pipeline::{Adjustments, ExportFormat};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
-pub const GLASS: Color32 = Color32::from_rgba_premultiplied(25, 25, 25, 217); // #1E1E1E @ 85%
 const BAR: Color32 = Color32::from_rgba_premultiplied(48, 48, 50, 200);
 const GOLD: Color32 = Color32::from_rgb(232, 182, 62);
 const CACHE: usize = 10;
@@ -25,14 +24,6 @@ const SLIDE_SECS: f64 = 3.0;
 /// Shortcut modifier and bin name as the platform spells them.
 const CMD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
-
-pub fn semibold(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
-}
-
-pub fn glass(radius: u8) -> egui::Frame {
-    egui::Frame::new().fill(GLASS).stroke(Stroke::new(1.0, Color32::from_white_alpha(20))).corner_radius(radius)
-}
 
 type Hist = [[u32; 256]; 3];
 
@@ -167,7 +158,6 @@ struct Flow {
 }
 
 const FILTER_H: f32 = 30.0;
-const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 const CYAN: Color32 = Color32::from_rgb(100, 210, 255);
 
 struct ExportDlg {
@@ -1563,7 +1553,7 @@ impl App {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !scanned {
-                ui.label(egui::RichText::new(format!("{}  Counting…", ph::SPINNER_GAP)).size(11.5).color(Color32::from_gray(150)));
+                ui.label(egui::RichText::new(format!("{}  Counting…", ph::SPINNER_GAP)).size(11.5).color(DIM));
                 return;
             }
             let (n, done) = (self.files.len(), counts[2]);

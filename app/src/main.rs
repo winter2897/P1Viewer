@@ -10,6 +10,7 @@ mod canvas;
 mod crop;
 mod loader;
 mod notes;
+mod ui;
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -108,13 +109,13 @@ fn setup_style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.override_text_color = Some(Color32::from_gray(235));
-        v.window_fill = app::GLASS;
+        v.window_fill = ui::GLASS;
         v.panel_fill = Color32::BLACK;
         v.window_stroke = egui::Stroke::new(1.0, Color32::from_white_alpha(20));
         v.window_corner_radius = 12.into();
         v.menu_corner_radius = 10.into();
-        v.selection.bg_fill = app::BLUE;
-        v.hyperlink_color = app::BLUE;
+        v.selection.bg_fill = ui::BLUE;
+        v.hyperlink_color = ui::BLUE;
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
     });

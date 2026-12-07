@@ -1,19 +1,30 @@
-//! AI Studio widgets in the app's visual language: same metrics as the Adjustments panel
-//! (`adjust.rs`: pills, dropdown, thin slider, section bands) and the toolbar.
-// ponytail: adjust.rs keeps its pill/dropdown/slider private; copy their metrics here. Make those pub and
-// share them if a third panel needs them.
+//! Shared widgets and colours in the app's visual language (docs/ui-reference.webp): the
+//! Adjustments panel's pills, thin sliders and section bands, the Annotate panel's hints and
+//! keycaps, and the AI Studio's cards, fields and buttons.
 
-use crate::app::{semibold, BLUE};
-use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Painter, Pos2, Rect, Response, Sense, Stroke, Ui};
 use egui_phosphor::regular as ph;
+use std::ops::RangeInclusive;
 
-pub const TEXT: Color32 = Color32::from_gray(235);
-pub const DIM: Color32 = Color32::from_gray(150);
-pub const FAINT: Color32 = Color32::from_gray(105);
+pub const BLUE: Color32 = Color32::from_rgb(10, 132, 255);
 pub const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
 pub const ORANGE: Color32 = Color32::from_rgb(255, 159, 10);
 pub const RED: Color32 = Color32::from_rgb(255, 69, 58);
+pub const GLASS: Color32 = Color32::from_rgba_premultiplied(25, 25, 25, 217); // #1E1E1E @ 85%
+pub const TEXT: Color32 = Color32::from_gray(235);
+pub const DIM: Color32 = Color32::from_gray(150);
+pub const FAINT: Color32 = Color32::from_gray(105);
 pub const TRACK: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
+/// Insets of the side panels (Adjustments, Annotate).
+const PAD: f32 = 12.0;
+
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn glass(radius: u8) -> egui::Frame {
+    egui::Frame::new().fill(GLASS).stroke(Stroke::new(1.0, Color32::from_white_alpha(20))).corner_radius(radius)
+}
 
 pub fn mono(size: f32) -> FontId {
     FontId::monospace(size)
@@ -35,7 +46,7 @@ pub fn group<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// Section title above a card; `right` draws on the same line, right-aligned.
-pub fn section(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
+pub fn heading(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).font(semibold(12.5)).color(TEXT));
@@ -63,15 +74,15 @@ pub enum Kind {
 
 /// Pill button (Adjustments' Apply/Cancel). `blocked` = disabled, with the reason on hover.
 pub fn button(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>) -> bool {
-    pill(ui, icon, label, kind, blocked, 28.0, 12.5)
+    sized_button(ui, icon, label, kind, blocked, 28.0, 12.5)
 }
 
 /// The page's one main action: a taller primary pill.
 pub fn big_button(ui: &mut Ui, icon: &str, label: &str, blocked: Option<&str>) -> bool {
-    pill(ui, icon, label, Kind::Primary, blocked, 38.0, 14.0)
+    sized_button(ui, icon, label, Kind::Primary, blocked, 38.0, 14.0)
 }
 
-fn pill(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>, h: f32, size: f32) -> bool {
+fn sized_button(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>, h: f32, size: f32) -> bool {
     let font = semibold(size);
     let t = if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") };
     let g = ui.painter().layout_no_wrap(t, font, Color32::WHITE);
@@ -153,21 +164,27 @@ pub fn field_dropdown(ui: &mut Ui, label: &str, value: &str, enabled: bool) -> R
     out.expect("field always draws")
 }
 
-/// Adjustments' thin slider: label + value above a 2 px track, white knob; double-click = `default`.
+/// Thin slider (Adjustments, Annotate, AI Studio): label + value above a 2 px track, white knob,
+/// optional end icons; double-click = `default`. The track is `inset` from the row's edges.
 #[allow(clippy::too_many_arguments)]
-pub fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, lo: f32, hi: f32, step: f32, default: f32, enabled: bool, fmt: impl Fn(f32) -> String) {
+pub fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, range: RangeInclusive<f32>, default: f32, step: f32, enabled: bool, inset: f32, icons: Option<(&str, &str)>, fmt: impl Fn(f32) -> String) {
     let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
     if !tip.is_empty() {
         row.on_hover_text(tip);
     }
-    let (x0, x1) = (r.left() + 2.0, r.right() - 2.0);
+    let (x0, x1) = (r.left() + inset, r.right() - inset);
     let ty = r.top() + 25.0;
     let a = if enabled { 1.0 } else { 0.4 };
     let p = ui.painter();
     p.text(pos2(x0, r.top() + 9.0), Align2::LEFT_CENTER, label, semibold(11.5), TEXT.gamma_multiply(a));
     p.text(pos2(x1, r.top() + 9.0), Align2::RIGHT_CENTER, fmt(*v), FontId::proportional(10.5), DIM.gamma_multiply(a));
+    if let Some((a, b)) = icons {
+        p.text(pos2(r.left() + 12.0, ty), Align2::CENTER_CENTER, a, FontId::proportional(11.0), DIM);
+        p.text(pos2(r.right() - 12.0, ty), Align2::CENTER_CENTER, b, FontId::proportional(11.0), DIM);
+    }
     let hit = Rect::from_min_max(pos2(x0 - 6.0, ty - 9.0), pos2(x1 + 6.0, ty + 9.0));
-    let resp = ui.interact(hit, ui.scope_id().with(("ai_slider", label)), if enabled { Sense::click_and_drag() } else { Sense::hover() });
+    let resp = ui.interact(hit, ui.scope_id().with(("slider", label)), if enabled { Sense::click_and_drag() } else { Sense::hover() });
+    let (lo, hi) = (*range.start(), *range.end());
     if resp.double_clicked() {
         *v = default;
     } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
@@ -178,7 +195,6 @@ pub fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, lo: f32, hi: f32
     let kx = x0 + t * (x1 - x0);
     let p = ui.painter();
     p.hline(x0..=x1, ty, Stroke::new(2.0, Color32::from_white_alpha(45)));
-    // ponytail: no blue fill, same neutral track as the Adjustments sliders.
     p.circle_filled(pos2(kx, ty + 0.5), 6.5, Color32::from_black_alpha(60));
     p.circle_filled(pos2(kx, ty), if resp.hovered() || resp.dragged() { 6.5 } else { 5.5 }, Color32::WHITE.gamma_multiply(a));
 }
@@ -195,8 +211,6 @@ pub fn bar(p: &Painter, r: Rect, t: f32, color: Color32) {
 pub fn dot(p: &Painter, c: Pos2, rgba: [u8; 4]) {
     p.circle_filled(c, 4.5, Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]));
 }
-
-
 
 /// Inline notice: icon + text in `color`, wrapped.
 pub fn note(ui: &mut Ui, icon: &str, s: &str, color: Color32) {
@@ -218,3 +232,61 @@ pub fn hairline(ui: &mut Ui) {
     ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, Color32::from_white_alpha(10)));
 }
 
+
+/// Rounded button in `r` (Adjustments' Cancel / Apply, `size` 12.5), with a disabled look.
+pub fn pill(ui: &mut Ui, r: Rect, t: &str, fill: Color32, enabled: bool, size: f32) -> Response {
+    let resp = ui.interact(r, Id::unique(("pill", t, r.min.x as i32, r.min.y as i32)), if enabled { Sense::click() } else { Sense::hover() });
+    let fill = if !enabled { Color32::from_white_alpha(14) } else if resp.hovered() { fill.gamma_multiply(1.25) } else { fill };
+    ui.painter().rect_filled(r, r.height() / 2.0, fill);
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, t, semibold(size), if enabled { Color32::WHITE } else { Color32::from_gray(110) });
+    resp
+}
+
+/// Small rounded tag, left edge at `at.x`, centred on `at.y`.
+pub fn tag(p: &Painter, at: Pos2, s: &str, fill: Color32) {
+    let g = p.layout_no_wrap(s.into(), semibold(10.0), Color32::WHITE);
+    let b = Rect::from_min_size(pos2(at.x, at.y - 8.0), g.size() + vec2(12.0, 4.0));
+    p.rect_filled(b, 8.0, fill);
+    p.galley(b.center() - g.size() / 2.0, g, Color32::WHITE);
+}
+
+/// Icon button in `r` (toolbar look).
+pub fn icon_button(ui: &mut Ui, r: Rect, icon: &str, tip: &str) -> Response {
+    let resp = ui.interact(r, Id::unique(("icon", icon, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_text(tip);
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(22));
+    }
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(15.0), Color32::from_gray(220));
+    resp
+}
+
+/// Tinted full-width section band (Adjustments, Annotate); returns its rect for trailing controls.
+pub fn section(ui: &mut Ui, title: &str) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(9));
+    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, Color32::from_black_alpha(60)));
+    ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, title, semibold(12.5), Color32::WHITE);
+    ui.add_space(4.0);
+    r
+}
+
+/// Wrapped grey empty-state text, `inset` from both sides.
+pub fn hint(ui: &mut Ui, t: &str, inset: f32) {
+    ui.horizontal(|ui| {
+        ui.add_space(inset);
+        ui.vertical(|ui| {
+            ui.set_max_width(ui.available_width() - inset);
+            ui.add(egui::Label::new(egui::RichText::new(t).size(11.5).color(DIM)).wrap());
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// Small keyboard key with its left edge at `at`; returns its right edge.
+pub fn keycap(p: &Painter, at: Pos2, t: &str) -> f32 {
+    let g = p.layout_no_wrap(t.to_string(), FontId::proportional(10.0), Color32::from_gray(215));
+    let r = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2((g.size().x + 8.0).max(16.0), 16.0));
+    p.rect(r, 4.0, Color32::from_white_alpha(16), Stroke::new(1.0, Color32::from_white_alpha(30)), egui::StrokeKind::Inside);
+    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+    r.right()
+}

@@ -4,7 +4,7 @@
 //! app.rs are one-liners into `Notes`.
 
 use crate::adjust;
-use crate::app::{glass, semibold, BLUE, GLASS};
+use crate::ui::{glass, hint, icon_button, keycap, pill, section, semibold, slider, BLUE, DIM, GLASS, GREEN, RED, TEXT};
 use crate::canvas;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 const PANEL_W: f32 = adjust::WIDTH;
 /// Same insets / secondary text as the Adjustments panel.
 const PAD: f32 = 12.0;
-const DIM: Color32 = Color32::from_gray(150);
 const POPOVER_W: f32 = 264.0;
 const PREFS: &str = "notes.prefs";
 /// Screen points: press-drag shorter than this places a Pin instead of a Rect.
@@ -30,7 +29,6 @@ const FIND_SECS: (f32, f32) = (2.4, 20.0);
 
 /// Height of the action bar (hairline, two-line sentence row, model line, margin).
 const BAR_H: f32 = 1.0 + 52.0 + 18.0 + 8.0;
-const RED: Color32 = Color32::from_rgb(255, 69, 58);
 
 /// Labels per class: [in done images, in images not done yet].
 type Counts = [BTreeMap<String, usize>; 2];
@@ -819,7 +817,7 @@ impl Notes {
                     ui.interact(b, Id::unique("note_score"), Sense::hover()).on_hover_text(format!("Confidence · model {model}"));
                 }
                 let del = if cfg!(target_os = "macos") { "Delete (⌫)" } else { "Delete (Del)" };
-                if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, del).clicked() {
+                if icon_button(ui, Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, del).clicked() {
                     delete = true;
                 }
                 // Esc while typing (otherwise the canvas has it): close, the note stays
@@ -882,7 +880,7 @@ impl Notes {
                 // footer: OK (a suggestion is reviewed with the keys or its on-image ✓ ✕)
                 ui.add_space(12.0);
                 let (r, _) = ui.allocate_exact_size(vec2(iw, 26.0), Sense::hover());
-                if suggested.is_none() && pill(ui, Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max), "OK", BLUE, true).on_hover_text(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }).clicked() {
+                if suggested.is_none() && pill(ui, Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max), "OK", BLUE, true, 12.0).on_hover_text(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }).clicked() {
                     close = true;
                 }
             });
@@ -971,11 +969,11 @@ impl Notes {
         let ctx = ui.ctx().clone();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 44.0), Sense::hover());
         let b = |k: f32| Rect::from_center_size(pos2(r.right() - PAD - 10.0 - k * 28.0, r.center().y), vec2(24.0, 24.0));
-        if adjust::icon_button(ui, b(0.0), ph::X, "Leave Annotate (N)").clicked() {
+        if icon_button(ui, b(0.0), ph::X, "Leave Annotate (N)").clicked() {
             self.label = false;
         }
         let (eye, tip) = if self.show { (ph::EYE, "Hide annotations (H)") } else { (ph::EYE_SLASH, "Show annotations (H)") };
-        if adjust::icon_button(ui, b(1.0), eye, tip).clicked() {
+        if icon_button(ui, b(1.0), eye, tip).clicked() {
             self.show = !self.show;
             self.persist(&ctx);
         }
@@ -1076,9 +1074,9 @@ impl Notes {
                         }
                         ui.add_space(10.0);
                         let (r, _) = ui.allocate_exact_size(vec2(230.0, 26.0), Sense::hover());
-                        if pill(ui, Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max), "Delete", RED, true).clicked() {
+                        if pill(ui, Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max), "Delete", RED, true, 12.0).clicked() {
                             act = Some(Do::Delete(name, *boxes > 0 && *labels));
-                        } else if pill(ui, Rect::from_min_max(pos2(r.right() - 146.0, r.top()), pos2(r.right() - 76.0, r.bottom())), "Cancel", Color32::from_white_alpha(28), true).clicked() {
+                        } else if pill(ui, Rect::from_min_max(pos2(r.right() - 146.0, r.top()), pos2(r.right() - 76.0, r.bottom())), "Cancel", Color32::from_white_alpha(28), true, 12.0).clicked() {
                             act = Some(Do::Cancel);
                         }
                         return;
@@ -1099,7 +1097,7 @@ impl Notes {
                 let ok = !new.is_empty() && (r == "Create" || new != name);
                 ui.add_space(8.0);
                 let (row, _) = ui.allocate_exact_size(vec2(230.0, 26.0), Sense::hover());
-                if pill(ui, Rect::from_min_max(pos2(row.right() - 76.0, row.top()), row.max), r, BLUE, ok).clicked() || ok && te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if pill(ui, Rect::from_min_max(pos2(row.right() - 76.0, row.top()), row.max), r, BLUE, ok, 12.0).clicked() || ok && te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     act = Some(if r == "Create" { Do::Create(new) } else { Do::Rename(name, new) });
                 }
             }));
@@ -1143,31 +1141,14 @@ impl Notes {
             self.toast = Some(format!("A project named {new} already exists"));
             return;
         }
-        let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), crate::ai::datasets_dir(n)];
-        let mut moved = Vec::new();
-        let mut res = Ok(());
-        for (a, b) in dirs(old).into_iter().zip(dirs(new)) {
-            if a.exists() && !b.exists() {
-                if let Err(e) = std::fs::rename(&a, &b) {
-                    res = Err(e);
-                    break;
-                }
-                moved.push((a, b));
-            }
-        }
-        match res.and_then(|_| notes::rename_project(old, new)).and_then(|_| notes::load_project(new)) {
+        match crate::ai::storage::rename(old, new).and_then(|_| notes::load_project(new)) {
             Ok(s) => {
                 self.set = Some(s);
                 self.toast = Some(format!("Renamed to {new}"));
             }
             Err(e) => {
-                // the name the project file has now wins; the folders follow it
+                // the name the project file has now wins (storage moved the folders after it)
                 let now = if notes::list_projects().iter().any(|n| n == new) { new } else { old };
-                if now == old {
-                    for (a, b) in moved.iter().rev() {
-                        let _ = std::fs::rename(b, a);
-                    }
-                }
                 self.set = notes::load_project(now).ok();
                 if self.set.is_some() {
                     let _ = notes::set_active_project(now);
@@ -1181,26 +1162,22 @@ impl Notes {
     /// with `labels`, also its boxes on the images (their notes files are copied to a
     /// "Labels of …" folder in the Trash).
     fn delete_project(&mut self, name: &str, labels: bool) {
-        let backup = iiq::user_dir(false).join(format!("Labels of {}", train::dir_name(name)));
-        if labels {
-            if let Err(e) = notes::strip_project(name, Some(&backup)) {
-                self.toast = Some(format!("Could not delete the labels: {e}"));
-                return;
+        use crate::ai::storage::DeleteError;
+        let res = crate::ai::storage::delete(name, labels);
+        if !matches!(res, Err(DeleteError::Labels(_) | DeleteError::DoneMarks(_))) {
+            if labels {
+                (self.cache, self.path) = (HashMap::new(), None); // reload the open image
             }
-            (self.cache, self.path) = (HashMap::new(), None); // reload the open image
-        } else if let Err(e) = notes::forget_done(name) {
-            // a later project of the same name must not inherit the done marks
-            self.toast = Some(format!("Could not delete the done marks: {e}"));
-            return;
+            self.done = None;
         }
-        self.done = None;
-        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), crate::ai::datasets_dir(name), backup].into_iter().filter(|p| p.exists()).collect();
-        match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
+        match res {
             Ok(()) => {
                 (self.set, self.labels) = (None, false);
                 self.toast = Some(format!("Project {name} moved to the Trash"));
             }
-            Err(e) => self.toast = Some(format!("Could not delete the project: {e}")),
+            Err(DeleteError::Labels(e)) => self.toast = Some(format!("Could not delete the labels: {e}")),
+            Err(DeleteError::DoneMarks(e)) => self.toast = Some(format!("Could not delete the done marks: {e}")),
+            Err(DeleteError::Project(e)) => self.toast = Some(format!("Could not delete the project: {e}")),
         }
     }
 
@@ -1209,7 +1186,7 @@ impl Notes {
     fn labels_ui(&mut self, ui: &mut Ui) {
         let Some(set) = &mut self.set else { return };
         let bar = section(ui, "Classes");
-        if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Close", BLUE, true).clicked() {
+        if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Close", BLUE, true, 12.0).clicked() {
             self.labels = false;
         }
         let (mut changed, mut del, mut key, mut add) = (false, None, None, false);
@@ -1261,7 +1238,7 @@ impl Notes {
             if ui.put(kr, egui::TextEdit::singleline(&mut k).frame(egui::Frame::NONE).char_limit(1).margin(egui::Margin::symmetric(0, 4)).align(Align2::CENTER_CENTER).font(semibold(12.0))).on_hover_text(&tip).changed() {
                 key = Some((i, k.chars().next().map(|c| c.to_ascii_uppercase())));
             }
-            if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - PAD - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, "Delete class (its notes keep the class id)").clicked() {
+            if icon_button(ui, Rect::from_center_size(pos2(r.right() - PAD - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, "Delete class (its notes keep the class id)").clicked() {
                 del = Some(i);
             }
         }
@@ -1324,7 +1301,7 @@ impl Notes {
                     }
                     p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
                     let kw = c.key.map_or(0.0, |k| (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0) + 6.0);
-                    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
+                    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, TEXT);
                     job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0 - kw);
                     let g = p.layout_job(job);
                     let nx = x0 + 14.0 + g.size().x;
@@ -1332,13 +1309,12 @@ impl Notes {
                     if let Some(k) = c.key {
                         keycap(p, pos2(nx + 6.0, y), &k.to_string());
                     }
-                    let green = Color32::from_rgb(48, 209, 88);
-                    let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { green } else { DIM });
+                                        let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { GREEN } else { DIM });
                     let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
                     p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
                     let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
                     if f > 0.0 {
-                        p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { green } else { c32(c.color) });
+                        p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { GREEN } else { c32(c.color) });
                     }
                     let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
                     let more = if more > 0 { format!("\n+{more} in images not done yet") } else { String::new() };
@@ -1396,7 +1372,7 @@ impl Notes {
             self.persist(ui.ctx());
         }
         let p = ui.painter();
-        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, "Note", if on { semibold(12.0) } else { FontId::proportional(12.0) }, if on { Color32::from_gray(235) } else { DIM });
+        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, "Note", if on { semibold(12.0) } else { FontId::proportional(12.0) }, if on { TEXT } else { DIM });
         let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
         let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
         if here > 0 {
@@ -1471,7 +1447,7 @@ impl Notes {
                 } else if image {
                     self.find_image(&ctx, ai);
                 }
-            } else if pill(ui, br, b, BLUE, true).clicked() {
+            } else if pill(ui, br, b, BLUE, true, 12.0).clicked() {
                 match st.action {
                     A::NewProject => self.dialog = Some((Dialog::New(String::new()), br, true)),
                     A::AddClasses => self.labels = true,
@@ -1548,7 +1524,10 @@ impl Notes {
             focus = self.row_ui(ui, n).or(focus);
         }
         let mut v = min;
-        slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05, 0.95, 0.05, notes::DEFAULT_MIN_SCORE);
+        // ponytail: 1 pt above and below keep the old 38 pt row of this panel's slider
+        ui.add_space(1.0);
+        slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05..=0.95, notes::DEFAULT_MIN_SCORE, 0.05, true, PAD, None, |v| format!("≥ {:.0}%", v * 100.0));
+        ui.add_space(1.0);
         if v != min {
             if let Some(s) = &mut self.set {
                 s.min_score = Some(v);
@@ -1568,7 +1547,7 @@ impl Notes {
             }
         }
         let acc = Rect::from_min_max(pos2(r.right() - 80.0, r.top()), r.max);
-        if pill(ui, acc, "Accept all", Color32::from_white_alpha(28), true).on_hover_text(format!("Keep the {shown} shown as labels; reject the {hidden} below the confidence")).clicked() {
+        if pill(ui, acc, "Accept all", Color32::from_white_alpha(28), true, 12.0).on_hover_text(format!("Keep the {shown} shown as labels; reject the {hidden} below the confidence")).clicked() {
             notes::reject_below(&mut self.list, min);
             for n in self.list.iter_mut().filter(|n| score(n).is_some()) {
                 n.status = Status::Manual;
@@ -1606,7 +1585,7 @@ impl Notes {
         };
         if hover {
             let tip = if score(n).is_some() { "Reject (Delete)" } else { "Delete (⌫)" };
-            if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 22.0)), ph::TRASH, tip).clicked() {
+            if icon_button(ui, Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(22.0, 22.0)), ph::TRASH, tip).clicked() {
                 if score(n).is_some() {
                     self.review(n.id, false);
                 } else {
@@ -1617,7 +1596,7 @@ impl Notes {
         }
         let (t, col) = match self.label(n) {
             Some(t) => (t, Color32::from_gray(230)),
-            None => ("Note".to_string(), Color32::from_gray(150)),
+            None => ("Note".to_string(), DIM),
         };
         let mut job = egui::text::LayoutJob::simple_singleline(t, FontId::proportional(12.0), col);
         job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 38.0);
@@ -1807,38 +1786,10 @@ fn score(n: &Note) -> Option<f32> {
 
 // --- panel widgets (Adjustments look) ------------------------------------------
 
-/// Tinted section bar as in Adjustments; returns its rect for trailing controls.
-fn section(ui: &mut Ui, title: &str) -> Rect {
-    let top = ui.cursor().min;
-    adjust::section(ui, title);
-    Rect::from_min_size(top, vec2(ui.available_width(), 30.0))
-}
-
 /// Small grey caption above a popover group.
 fn caption(ui: &mut Ui, t: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     ui.painter().text(pos2(r.left(), r.bottom() - 7.0), Align2::LEFT_CENTER, t, FontId::proportional(11.0), DIM);
-}
-
-/// Wrapped grey empty-state text, `inset` from both sides.
-fn hint(ui: &mut Ui, t: &str, inset: f32) {
-    ui.horizontal(|ui| {
-        ui.add_space(inset);
-        ui.vertical(|ui| {
-            ui.set_max_width(ui.available_width() - inset);
-            ui.add(egui::Label::new(egui::RichText::new(t).size(11.5).color(DIM)).wrap());
-        });
-    });
-    ui.add_space(8.0);
-}
-
-/// Rounded button as Adjustments' Cancel / Apply, with a disabled look.
-fn pill(ui: &mut Ui, r: Rect, t: &str, fill: Color32, enabled: bool) -> egui::Response {
-    let resp = ui.interact(r, Id::unique(("note_pill", t, r.min.x as i32, r.min.y as i32)), if enabled { Sense::click() } else { Sense::hover() });
-    let fill = if !enabled { Color32::from_white_alpha(14) } else if resp.hovered() { fill.gamma_multiply(1.25) } else { fill };
-    ui.painter().rect_filled(r, r.height() / 2.0, fill);
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, t, semibold(12.0), if enabled { Color32::WHITE } else { Color32::from_gray(110) });
-    resp
 }
 
 /// Keep an open popup above the panel: both are Foreground layers, and the panel otherwise
@@ -1868,30 +1819,6 @@ fn split_pill(ui: &mut Ui, r: Rect, t: &str) -> (egui::Response, egui::Response)
     p.text(m.center(), Align2::CENTER_CENTER, t, semibold(12.0), Color32::WHITE);
     p.text(c.center() - vec2(1.0, 0.0), Align2::CENTER_CENTER, ph::CARET_DOWN, FontId::proportional(11.0), Color32::WHITE);
     (main, caret)
-}
-
-/// Thin slider as in Adjustments / AI Studio: label + percentage over a 2 px track; double-click = `default`.
-#[allow(clippy::too_many_arguments)]
-fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, lo: f32, hi: f32, step: f32, default: f32) {
-    let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
-    row.on_hover_text(tip);
-    let (x0, x1, ty) = (r.left() + PAD, r.right() - PAD, r.top() + 26.0);
-    let p = ui.painter();
-    p.text(pos2(x0, r.top() + 10.0), Align2::LEFT_CENTER, label, semibold(11.5), Color32::from_gray(235));
-    p.text(pos2(x1, r.top() + 10.0), Align2::RIGHT_CENTER, format!("≥ {:.0}%", *v * 100.0), FontId::proportional(10.5), DIM);
-    let hit = Rect::from_min_max(pos2(x0 - 6.0, ty - 9.0), pos2(x1 + 6.0, ty + 9.0));
-    let resp = ui.interact(hit, Id::unique(("note_slider", label)), Sense::click_and_drag());
-    if resp.double_clicked() {
-        *v = default;
-    } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
-        let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        *v = ((lo + t * (hi - lo)) / step).round() * step;
-    }
-    let kx = x0 + ((*v - lo) / (hi - lo)).clamp(0.0, 1.0) * (x1 - x0);
-    let p = ui.painter();
-    p.hline(x0..=x1, ty, Stroke::new(2.0, Color32::from_white_alpha(45)));
-    p.circle_filled(pos2(kx, ty + 0.5), 6.5, Color32::from_black_alpha(60));
-    p.circle_filled(pos2(kx, ty), if resp.hovered() || resp.dragged() { 6.5 } else { 5.5 }, Color32::WHITE);
 }
 
 /// Switch as Adjustments' "Compare with original".
@@ -1933,15 +1860,6 @@ fn chip(ui: &mut Ui, c: &notes::Class, on: bool) -> egui::Response {
         Some(k) => format!("{} (key {k})", c.name),
         None => c.name.clone(),
     })
-}
-
-/// Small keyboard key with its left edge at `at`; returns its right edge.
-fn keycap(p: &egui::Painter, at: Pos2, t: &str) -> f32 {
-    let g = p.layout_no_wrap(t.to_string(), FontId::proportional(10.0), Color32::from_gray(215));
-    let r = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2((g.size().x + 8.0).max(16.0), 16.0));
-    p.rect(r, 4.0, Color32::from_white_alpha(16), Stroke::new(1.0, Color32::from_white_alpha(30)), egui::StrokeKind::Inside);
-    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
-    r.right()
 }
 
 /// `p` inside the convex polygon `pts` (either winding).

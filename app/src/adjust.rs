@@ -1,15 +1,13 @@
 //! Right-hand Adjustments panel (docs/ui-reference.webp): edits a
 //! `pipeline::Adjustments`; the app owns Apply (sidecar) / Cancel (revert).
 
-use crate::app::{semibold, BLUE};
+use crate::ui::{icon_button, pill, section, semibold, slider, BLUE, DIM, GREEN, RED, TEXT};
 use egui::{pos2, vec2, Color32, FontId, Id, Rect, Sense, Stroke, Ui};
 use egui_phosphor::regular as ph;
 use pipeline::Adjustments;
-use std::ops::RangeInclusive;
 
 pub const WIDTH: f32 = 272.0;
 const PAD: f32 = 12.0;
-const DIM: Color32 = Color32::from_gray(150);
 
 #[derive(Default)]
 pub struct AdjustUi {
@@ -35,10 +33,10 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments, hist: Option<
     ui.painter().text(pos2(r.left() + PAD, r.center().y), egui::Align2::LEFT_CENTER, "Adjustments", semibold(13.0), Color32::WHITE);
     let apply = Rect::from_center_size(pos2(r.right() - PAD - 34.0, r.center().y), vec2(66.0, 26.0));
     let cancel = apply.translate(vec2(-74.0, 0.0));
-    if pill(ui, cancel, "Cancel", Color32::from_white_alpha(28)).clicked() {
+    if pill(ui, cancel, "Cancel", Color32::from_white_alpha(28), true, 12.5).clicked() {
         act = Some(Action::Cancel);
     }
-    if pill(ui, apply, "Apply", BLUE).clicked() {
+    if pill(ui, apply, "Apply", BLUE, true, 12.5).clicked() {
         act = Some(Action::Apply);
     }
 
@@ -101,30 +99,30 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments, hist: Option<
         let ev = |v: f32| if v.abs() < 0.005 { "0 EV".into() } else { format!("{v:+.2} EV") };
 
         section(ui, "Exposure");
-        slider(ui, "Exposure", &mut adj.exposure, -5.0..=5.0, 0.0, 0.05, ev, Some((ph::SUN_DIM, ph::SUN)));
-        slider(ui, "Shadows", &mut adj.shadows, 0.0..=200.0, 100.0, 1.0, pct, None);
-        slider(ui, "Highlights", &mut adj.highlights, 0.0..=200.0, 100.0, 1.0, pct, None);
+        slider(ui, "Exposure", "", &mut adj.exposure, -5.0..=5.0, 0.0, 0.05, true, 26.0, Some((ph::SUN_DIM, ph::SUN)), ev);
+        slider(ui, "Shadows", "", &mut adj.shadows, 0.0..=200.0, 100.0, 1.0, true, 26.0, None, pct);
+        slider(ui, "Highlights", "", &mut adj.highlights, 0.0..=200.0, 100.0, 1.0, true, 26.0, None, pct);
 
         section(ui, "Temperature");
-        slider(ui, "Color Temperature", &mut adj.temperature, -100.0..=100.0, 0.0, 1.0, num, Some((ph::SUN, ph::MOON)));
-        slider(ui, "Tint", &mut adj.tint, -100.0..=100.0, 0.0, 1.0, num, None);
+        slider(ui, "Color Temperature", "", &mut adj.temperature, -100.0..=100.0, 0.0, 1.0, true, 26.0, Some((ph::SUN, ph::MOON)), num);
+        slider(ui, "Tint", "", &mut adj.tint, -100.0..=100.0, 0.0, 1.0, true, 26.0, None, num);
 
         section(ui, "Hue, Saturation, Brightness");
-        slider(ui, "Hue", &mut adj.hue, -180.0..=180.0, 0.0, 1.0, deg, None);
-        slider(ui, "Saturation", &mut adj.saturation, 0.0..=200.0, 100.0, 1.0, pct, None);
-        slider(ui, "Brightness", &mut adj.brightness, 0.0..=200.0, 100.0, 1.0, pct, Some((ph::SUN_DIM, ph::SUN)));
-        slider(ui, "Contrast", &mut adj.contrast, 0.0..=200.0, 100.0, 1.0, pct, Some((ph::CIRCLE, ph::CIRCLE_HALF)));
+        slider(ui, "Hue", "", &mut adj.hue, -180.0..=180.0, 0.0, 1.0, true, 26.0, None, deg);
+        slider(ui, "Saturation", "", &mut adj.saturation, 0.0..=200.0, 100.0, 1.0, true, 26.0, None, pct);
+        slider(ui, "Brightness", "", &mut adj.brightness, 0.0..=200.0, 100.0, 1.0, true, 26.0, Some((ph::SUN_DIM, ph::SUN)), pct);
+        slider(ui, "Contrast", "", &mut adj.contrast, 0.0..=200.0, 100.0, 1.0, true, 26.0, Some((ph::CIRCLE, ph::CIRCLE_HALF)), pct);
 
         section(ui, "Straighten Horizon");
-        slider(ui, "Angle", &mut adj.angle, -45.0..=45.0, 0.0, 0.1, |v| format!("{v:.1}°"), Some((ph::ARROW_COUNTER_CLOCKWISE, ph::ARROW_CLOCKWISE)));
+        slider(ui, "Angle", "", &mut adj.angle, -45.0..=45.0, 0.0, 0.1, true, 26.0, Some((ph::ARROW_COUNTER_CLOCKWISE, ph::ARROW_CLOCKWISE)), |v| format!("{v:.1}°"));
 
         section(ui, "Perspective Correction");
-        slider(ui, "Horizontal", &mut adj.perspective_h, -30.0..=30.0, 0.0, 0.5, deg, Some((ph::ARROWS_OUT_LINE_HORIZONTAL, ph::ARROWS_OUT_LINE_HORIZONTAL)));
-        slider(ui, "Vertical", &mut adj.perspective_v, -30.0..=30.0, 0.0, 0.5, deg, Some((ph::ARROWS_OUT_LINE_VERTICAL, ph::ARROWS_OUT_LINE_VERTICAL)));
+        slider(ui, "Horizontal", "", &mut adj.perspective_h, -30.0..=30.0, 0.0, 0.5, true, 26.0, Some((ph::ARROWS_OUT_LINE_HORIZONTAL, ph::ARROWS_OUT_LINE_HORIZONTAL)), deg);
+        slider(ui, "Vertical", "", &mut adj.perspective_v, -30.0..=30.0, 0.0, 0.5, true, 26.0, Some((ph::ARROWS_OUT_LINE_VERTICAL, ph::ARROWS_OUT_LINE_VERTICAL)), deg);
 
         section(ui, "LUT Filters");
         lut_row(ui, adj);
-        slider(ui, "Strength", &mut adj.lut_strength, 0.0..=100.0, 100.0, 1.0, pct, None);
+        slider(ui, "Strength", "", &mut adj.lut_strength, 0.0..=100.0, 100.0, 1.0, true, 26.0, None, pct);
 
         section(ui, "Color curve");
         curves(ui, st, adj);
@@ -143,14 +141,6 @@ pub fn show(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments, hist: Option<
     act
 }
 
-fn pill(ui: &mut Ui, r: Rect, text: &str, fill: Color32) -> egui::Response {
-    let resp = ui.interact(r, Id::unique(("pill", text)), Sense::click());
-    let fill = if resp.hovered() { fill.gamma_multiply(1.25) } else { fill };
-    ui.painter().rect_filled(r, r.height() / 2.0, fill);
-    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, text, semibold(12.5), Color32::WHITE);
-    resp
-}
-
 pub fn dropdown(ui: &mut Ui, r: Rect, text: &str) -> egui::Response {
     let resp = ui.interact(r, Id::unique(("dropdown", r.min.y as i32)), Sense::click());
     ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(if resp.hovered() { 90 } else { 60 }));
@@ -159,57 +149,9 @@ pub fn dropdown(ui: &mut Ui, r: Rect, text: &str) -> egui::Response {
     resp
 }
 
-pub fn icon_button(ui: &mut Ui, r: Rect, icon: &str, tip: &str) -> egui::Response {
-    let resp = ui.interact(r, Id::unique(("icon", icon, r.min.x as i32, r.min.y as i32)), Sense::click()).on_hover_text(tip);
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(22));
-    }
-    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, icon, FontId::proportional(15.0), Color32::from_gray(220));
-    resp
-}
-
-pub fn section(ui: &mut Ui, title: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(9));
-    ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, Color32::from_black_alpha(60)));
-    ui.painter().text(pos2(r.left() + PAD, r.center().y), egui::Align2::LEFT_CENTER, title, semibold(12.5), Color32::WHITE);
-    ui.add_space(4.0);
-}
-
-/// Thin slider: label + right-aligned value above the track, optional end icons,
-/// double-click resets to `default`.
-#[allow(clippy::too_many_arguments)]
-fn slider(ui: &mut Ui, label: &str, v: &mut f32, range: RangeInclusive<f32>, default: f32, step: f32, fmt: impl Fn(f32) -> String, icons: Option<(&str, &str)>) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-    let (x0, x1) = (r.left() + 26.0, r.right() - 26.0);
-    let ty = r.top() + 25.0;
-    let p = ui.painter();
-    p.text(pos2(x0, r.top() + 9.0), egui::Align2::LEFT_CENTER, label, semibold(11.5), Color32::from_gray(235));
-    p.text(pos2(x1, r.top() + 9.0), egui::Align2::RIGHT_CENTER, fmt(*v), FontId::proportional(10.5), DIM);
-    if let Some((a, b)) = icons {
-        p.text(pos2(r.left() + 12.0, ty), egui::Align2::CENTER_CENTER, a, FontId::proportional(11.0), DIM);
-        p.text(pos2(r.right() - 12.0, ty), egui::Align2::CENTER_CENTER, b, FontId::proportional(11.0), DIM);
-    }
-    let hit = Rect::from_min_max(pos2(x0 - 6.0, ty - 9.0), pos2(x1 + 6.0, ty + 9.0));
-    let resp = ui.interact(hit, Id::unique(("slider", label)), Sense::click_and_drag());
-    let (lo, hi) = (*range.start(), *range.end());
-    if resp.double_clicked() {
-        *v = default;
-    } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
-        let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-        *v = ((lo + t * (hi - lo)) / step).round() * step;
-    }
-    let t = (*v - lo) / (hi - lo);
-    let p = ui.painter();
-    p.hline(x0..=x1, ty, Stroke::new(2.0, Color32::from_white_alpha(45)));
-    let kx = x0 + t * (x1 - x0);
-    p.circle_filled(pos2(kx, ty + 0.5), 6.5, Color32::from_black_alpha(60));
-    p.circle_filled(pos2(kx, ty), if resp.hovered() || resp.dragged() { 6.5 } else { 5.5 }, Color32::WHITE);
-}
-
 fn lut_row(ui: &mut Ui, adj: &mut Adjustments) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 26.0, r.center().y), egui::Align2::LEFT_CENTER, "Select LUT", semibold(11.5), Color32::from_gray(235));
+    ui.painter().text(pos2(r.left() + 26.0, r.center().y), egui::Align2::LEFT_CENTER, "Select LUT", semibold(11.5), TEXT);
     let field = Rect::from_min_max(pos2(r.left() + 100.0, r.top() + 6.0), pos2(r.right() - 36.0, r.bottom() - 6.0));
     let name = adj.lut.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "None".into());
     let resp = dropdown(ui, field, &name);
@@ -238,7 +180,7 @@ fn curves(ui: &mut Ui, st: &mut AdjustUi, adj: &mut Adjustments) {
     // Channel dots: All / R / G / B in a dark pill.
     let col = Rect::from_center_size(pos2(r.left() + 22.0, area.center().y), vec2(24.0, 104.0));
     ui.painter().rect_filled(col, 12.0, Color32::from_black_alpha(70));
-    let colors = [Color32::WHITE, Color32::from_rgb(255, 69, 58), Color32::from_rgb(48, 209, 88), Color32::from_rgb(10, 132, 255)];
+    let colors = [Color32::WHITE, RED, GREEN, BLUE];
     for (i, c) in colors.into_iter().enumerate() {
         let ctr = pos2(col.center().x, col.top() + 16.0 + i as f32 * 24.0);
         let resp = ui.interact(Rect::from_center_size(ctr, vec2(20.0, 20.0)), Id::unique(("ch", i)), Sense::click());

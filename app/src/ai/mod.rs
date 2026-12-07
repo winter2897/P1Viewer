@@ -8,13 +8,14 @@
 //! reports over a channel; each message requests a repaint, so the UI idles between events.
 //! Options persist in egui memory, which eframe saves to its storage.
 
-mod kit;
 mod status;
+pub mod storage;
 mod view;
 use ::{dataset, detect, notes, train};
 
 use crate::loader;
 pub use status::{Action, Here, Status};
+use storage::datasets_dir;
 use status::{health, Facts, Health, Since, Tools};
 use egui::Id;
 use notes::{Kind, Note, MIN_PER_CLASS};
@@ -1022,11 +1023,6 @@ fn keep_min(show: f32) -> f32 {
 /// Dataset options Train uses (and the scan fingerprints).
 fn dataset_opts(tile: u32, classes: Vec<String>) -> dataset::Opts {
     dataset::Opts { tile, classes, ..Default::default() }
-}
-
-/// `<user_dir>/datasets/<project>`, named like the models folder (`train::dir_name`).
-pub fn datasets_dir(project: &str) -> PathBuf {
-    iiq::user_dir(false).join("datasets").join(train::dir_name(project))
 }
 
 /// `<root>/<stamp>`, or `<stamp>-2…` if taken (two versions in one minute).

@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn sidecar_roundtrip() {
         let home = std::env::temp_dir().join(format!("p1v-test-{}", std::process::id()));
-        std::env::set_var("HOME", &home); // only test touching HOME (APPDATA: same on Windows)
+        std::env::set_var("HOME", &home); // same temp HOME as the other tests (APPDATA: same on Windows)
         std::env::set_var("APPDATA", &home);
         let img = std::path::Path::new("/nonexistent/a.IIQ");
         let adj = pipeline::Adjustments { exposure: 1.5, ..Default::default() };
@@ -354,6 +354,7 @@ mod tests {
         assert_eq!(super::read_sidecar(img), Some(adj));
         super::save_sidecar(img, &Default::default()).unwrap(); // identity deletes
         assert_eq!(super::read_sidecar(img), None);
-        let _ = std::fs::remove_dir_all(home);
+        // only its own folder: other tests use this HOME at the same time
+        let _ = std::fs::remove_dir_all(iiq::user_dir(false).join("sidecars"));
     }
 }
