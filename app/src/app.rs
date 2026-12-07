@@ -130,6 +130,7 @@ pub struct App {
     painted: Option<(ImageId, Adjustments)>,
     hist: Option<((ImageId, Adjustments), Hist)>,
     notes: crate::notes::Notes,
+    ai: crate::ai::Studio,
 }
 
 impl App {
@@ -173,6 +174,7 @@ impl App {
             painted: None,
             hist: None,
             notes: crate::notes::Notes::new(&cc.egui_ctx),
+            ai: crate::ai::Studio::new(&cc.egui_ctx),
         };
         if let Some(p) = arg {
             app.open(p);
@@ -546,7 +548,7 @@ impl App {
     // --- frame ----------------------------------------------------------------
 
     fn keys(&mut self, ctx: &egui::Context, img_rect: Rect) {
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.open {
             return;
         }
         if self.crop.is_some() {
@@ -578,6 +580,9 @@ impl App {
         let enter = k(Modifiers::NONE, Key::Enter);
         let home = k(Modifiers::NONE, Key::Home);
         let end = k(Modifiers::NONE, Key::End);
+        if k(Modifiers::NONE, Key::A) {
+            self.ai.toggle(ctx);
+        }
         ctx.input_mut(|i| {
             next = i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight) as isize;
             prev = i.count_and_consume_key(Modifiers::NONE, Key::ArrowLeft) as isize;
@@ -1028,6 +1033,9 @@ impl App {
                         self.show_adjust = !self.show_adjust;
                     }
                     self.notes.toolbar(ui);
+                    if tool(ui, ph::BRAIN, self.ai.open, "AI Studio (A)").clicked() {
+                        self.ai.toggle(&ctx);
+                    }
                 });
             });
         });
@@ -1414,6 +1422,13 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
+        if let Some(p) = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx)) {
+            self.grid = false;
+            match self.files.iter().position(|f| *f == p) {
+                Some(i) => self.go(i),
+                None => self.open(p),
+            }
+        }
         if let Some(t) = self.notes.take_toast() {
             self.toast(t);
         }
