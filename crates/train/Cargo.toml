@@ -4,3 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+iiq.workspace = true # user_dir()
+serde_json.workspace = true
+sha2 = "0.10"
+zip = { version = "2", default-features = false } # .p1model is stored, not deflated (ONNX weights don't compress)
+
+[dev-dependencies]
+image.workspace = true # synthetic dataset for the end-to-end test
