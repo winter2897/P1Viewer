@@ -12,6 +12,16 @@ fn set() -> LabelSet {
     LabelSet { name: "Poles".into(), classes: vec![c("crack", "Crack"), c("rust", "Rust")], ..Default::default() }
 }
 
+/// Tests that write notes share one temp HOME (env vars are process-wide).
+fn home() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join(format!("p1v-dataset-home-{}", std::process::id()));
+    std::env::set_var("HOME", &home);
+    std::env::set_var("APPDATA", &home);
+    g
+}
+
 fn opts() -> Opts {
     Opts { tile: 256, classes: vec!["crack".into(), "rust".into()], ..Default::default() }
 }
@@ -121,7 +131,7 @@ fn export_coco() {
         }
     }
     let p = std::cell::Cell::new(0.0);
-    let stats = run(&items, &set(), &opts(), &out, &|_| Ok(synth(1500, 1000)), &|v| p.set(v), &AtomicBool::new(false)).unwrap();
+    let stats = run(&items, &set(), &opts(), &out, "fp", &|_| Ok(synth(1500, 1000)), &|v| p.set(v), &AtomicBool::new(false)).unwrap();
     assert_eq!(p.get(), 1.0);
     assert_eq!(stats.images, 12);
     assert!(stats.tiles.iter().all(|&n| n > 0), "{stats:?}");
@@ -159,12 +169,12 @@ fn export_coco() {
     assert_eq!(meta["label_set"]["name"], "Poles");
 
     // Re-export over a previous export is allowed; a foreign folder is not.
-    run(&items, &set(), &opts(), &out, &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(false)).unwrap();
+    run(&items, &set(), &opts(), &out, "fp", &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(false)).unwrap();
     let foreign = tmp("foreign");
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::write(foreign.join("x.txt"), "keep").unwrap();
-    assert!(run(&items, &set(), &opts(), &foreign, &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(false)).is_err());
-    assert!(run(&items, &set(), &opts(), &out, &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(true)).is_err());
+    assert!(run(&items, &set(), &opts(), &foreign, "fp", &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(false)).is_err());
+    assert!(run(&items, &set(), &opts(), &out, "fp", &|_| Ok(synth(1500, 1000)), &|_| {}, &AtomicBool::new(true)).is_err());
     let _ = std::fs::remove_dir_all(&out);
     let _ = std::fs::remove_dir_all(&foreign);
 }
@@ -179,9 +189,7 @@ fn real_samples() {
         eprintln!("samples missing, skipped");
         return;
     }
-    let home = tmp("home");
-    std::env::set_var("HOME", &home); // only test touching HOME/APPDATA
-    std::env::set_var("APPDATA", &home);
+    let _home = home();
     for (i, f) in files.iter().enumerate() {
         let notes = json!({"path": f, "notes": [
             {"id": 1, "kind": "rect", "pos": [0.40, 0.40, 0.41, 0.415], "color": [255,0,0,255], "text": "", "created": 0, "modified": 0, "class": "crack", "status": "manual"},
@@ -191,6 +199,7 @@ fn real_samples() {
         ]});
         std::fs::create_dir_all(notes::dir()).unwrap();
         std::fs::write(notes::file_for(f), serde_json::to_vec(&notes).unwrap()).unwrap();
+        notes::set_done(f, "Poles", true).unwrap();
         assert_eq!(notes::load(f).len(), 4);
     }
     let out = std::env::var_os("P1V_DATASET_OUT").map(PathBuf::from).unwrap_or_else(|| tmp("real"));
@@ -203,5 +212,75 @@ fn real_samples() {
     if std::env::var_os("P1V_DATASET_OUT").is_none() {
         let _ = std::fs::remove_dir_all(&out);
     }
-    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Only done images are exported; a done image without labels gives negative tiles only;
+/// the fingerprint follows done marks and labels, and `versions` reads it back.
+#[test]
+fn done_only_export_and_fingerprint() {
+    let _home = home();
+    let root = tmp("done");
+    let img = |f: u32, i: u32| root.join(format!("F{f}/P{i}.IIQ"));
+    let files: Vec<PathBuf> = (0..3).flat_map(|f| (0..3).map(move |i| (f, i))).map(|(f, i)| img(f, i)).collect();
+    let rect = |class: &str, status| Note { class: Some(class.into()), status, ..Note::new(1, Kind::Rect, [0.2, 0.2, 0.22, 0.23], [0; 4]) };
+    for f in &files {
+        let _ = notes::set_done(f, "Poles", false);
+        notes::save(f, &[]).unwrap();
+    }
+    // Labelled + done, labelled but not done, done without labels ("no defects"), untouched.
+    for (f, done) in [(img(0, 0), true), (img(1, 0), true), (img(2, 0), true), (img(0, 1), false)] {
+        notes::save(&f, &[rect("crack", Status::Manual)]).unwrap();
+        notes::set_done(&f, "Poles", done).unwrap();
+    }
+    notes::set_done(&img(1, 1), "Poles", true).unwrap();
+    notes::set_done(&img(2, 2), "Other project", true).unwrap();
+
+    let o = Opts { neg_per_image: 2, ..opts() };
+    let fp0 = fingerprint(&files, &set(), &o);
+    let out = tmp("done-out");
+    let decoded = std::sync::Mutex::new(Vec::new());
+    let decode = |p: &Path| {
+        decoded.lock().unwrap().push(p.to_path_buf());
+        Ok(synth(1500, 1000))
+    };
+    let stats = export_with(&files, &set(), &o, &out, &decode, &|_| {}, &AtomicBool::new(false)).unwrap();
+    let mut got = decoded.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(got, vec![img(0, 0), img(1, 0), img(1, 1), img(2, 0)]);
+    assert_eq!(stats.images, 4);
+    assert!(stats.per_class["crack"] >= 3);
+    // The "no defects" image gives exactly its random negatives, nothing else.
+    let p11 = file_stem(&img(1, 1));
+    let tiles_11: usize = SPLITS.iter().map(|s| std::fs::read_dir(out.join(s)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(&p11)).count()).sum();
+    assert_eq!(tiles_11, 2);
+
+    let v = versions(&root);
+    assert!(v.is_empty()); // not a datasets dir
+    let v = versions(out.parent().unwrap()).into_iter().find(|v| v.path == out).unwrap();
+    assert_eq!((v.fingerprint.as_str(), v.stats.images, v.opts.neg_per_image), (fp0.as_str(), 4, 2));
+    assert!(v.bytes > 0);
+
+    // Unchanged state: same fingerprint. Each kind of change: a new one.
+    assert_eq!(fingerprint(&files, &set(), &o), fp0);
+    notes::set_done(&img(0, 1), "Poles", true).unwrap();
+    let fp1 = fingerprint(&files, &set(), &o);
+    assert_ne!(fp1, fp0);
+    notes::save(&img(0, 1), &[rect("crack", Status::Rejected)]).unwrap();
+    let fp2 = fingerprint(&files, &set(), &o);
+    assert_ne!(fp2, fp1);
+    notes::save(&img(0, 0), &[Note { text: "only a comment".into(), ..rect("crack", Status::Manual) }]).unwrap();
+    assert_eq!(fingerprint(&files, &set(), &o), fp2); // note text is not a label
+    notes::save(&img(0, 2), &[rect("crack", Status::Manual)]).unwrap();
+    assert_eq!(fingerprint(&files, &set(), &o), fp2); // not done: not in the dataset
+    assert_ne!(fingerprint(&files, &set(), &Opts { tile: 512, ..o.clone() }), fp2);
+
+    // Nothing done: refuse instead of writing an empty dataset.
+    let none: Vec<PathBuf> = vec![img(2, 1)];
+    assert!(export_with(&none, &set(), &o, &tmp("done-empty"), &decode, &|_| {}, &AtomicBool::new(false)).is_err());
+    for f in &files {
+        let _ = notes::set_done(f, "Poles", false);
+        let _ = notes::set_done(f, "Other project", false);
+        let _ = notes::save(f, &[]);
+    }
+    let _ = std::fs::remove_dir_all(&out);
 }

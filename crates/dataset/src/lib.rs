@@ -4,7 +4,6 @@
 //! `dataset.json` (opts, stats, label set). Tiles are cut at native resolution
 //! (small defects only show at 100 %), never downscaled.
 
-
 use notes::{Kind, LabelSet, Note, Status};
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +33,7 @@ pub struct Opts {
     pub tile: u32,
     pub overlap: f32,
     pub jpeg_quality: u8,
-    /// Random tiles without any box, per labelled image.
+    /// Random tiles without any box, per image.
     pub neg_per_image: u32,
     /// Extra crops at random offsets per object (object fully inside).
     pub jitter: u32,
@@ -65,13 +64,86 @@ pub struct Stats {
     pub oversampled: BTreeMap<String, u32>,
 }
 
-/// Export the labelled `files` (see module doc). Only Rect notes with a
-/// selected class and `Status::Manual` are labels; `Rejected` notes become
-/// hard-negative tiles; Pins and Suggested are ignored (and kept out of the
-/// random negatives). `out` must be empty, missing or a previous export.
+/// Export the done images of `files` (`notes::is_done` in `set.name`; see module doc). Only Rect
+/// notes with a selected class and `Status::Manual` are labels; `Rejected` notes become
+/// hard-negative tiles; Pins and Suggested are ignored (and kept out of the random negatives).
+/// A done image without labels ("no defects") gives `neg_per_image` random negative tiles.
+/// `out` must be empty, missing or a previous export. `dataset.json` records `fingerprint`.
 pub fn export(files: &[PathBuf], set: &LabelSet, opts: &Opts, out: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
-    let items: Vec<(PathBuf, Labels)> = files.iter().map(|f| (f.clone(), labels_of(&notes::load(f), &opts.classes))).filter(|(_, l)| !l.boxes.is_empty() || !l.rejected.is_empty()).collect();
-    run(&items, set, opts, out, &|p| iiq::decode_raw(p).map_err(|e| io::Error::other(format!("{}: {e}", p.display()))), progress, cancel)
+    export_with(files, set, opts, out, &|p| iiq::decode_raw(p).map_err(|e| io::Error::other(format!("{}: {e}", p.display()))), progress, cancel)
+}
+
+fn export_with(files: &[PathBuf], set: &LabelSet, opts: &Opts, out: &Path, decode: &Decode, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
+    let done = done_notes(files, &set.name);
+    let fp = fp(&done, set, opts);
+    let items: Vec<(PathBuf, Labels)> = done.into_iter().map(|(f, n)| (f, labels_of(&n, &opts.classes))).collect();
+    run(&items, set, opts, out, &fp, decode, progress, cancel)
+}
+
+/// What an export of `files` with `opts` would contain, as a short hash: changes when a done mark,
+/// a label (class, box, accepted/rejected) of a done image, the class list or `opts` changes.
+/// Compare with `Version::fingerprint` to reuse an export.
+pub fn fingerprint(files: &[PathBuf], set: &LabelSet, opts: &Opts) -> String {
+    fp(&done_notes(files, &set.name), set, opts)
+}
+
+fn done_notes(files: &[PathBuf], project: &str) -> Vec<(PathBuf, Vec<Note>)> {
+    let mut v: Vec<_> = files.iter().filter(|f| notes::is_done(f, project)).map(|f| (f.clone(), notes::load(f))).collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+fn fp(done: &[(PathBuf, Vec<Note>)], set: &LabelSet, opts: &Opts) -> String {
+    let mut s = serde_json::to_string(&(opts, &set.classes)).unwrap_or_default();
+    for (f, n) in done {
+        s += &format!("\n{}{:?}", f.display(), labels_of(n, &opts.classes));
+    }
+    format!("{:016x}", fnv(s.as_bytes()))
+}
+
+/// Split (0 train, 1 valid, 2 test) each of `paths` would get in an export of exactly these
+/// images: lets the app warn about a class missing from valid before exporting.
+pub fn split_of(paths: &[&Path], val_frac: f32) -> Vec<usize> {
+    split(paths, val_frac)
+}
+
+/// A finished export ("dataset version"): `dataset.json` is written last, so a folder without it
+/// is incomplete.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub path: PathBuf,
+    pub stats: Stats,
+    pub opts: Opts,
+    /// Empty for exports made before fingerprints existed.
+    pub fingerprint: String,
+    /// Size on disk.
+    pub bytes: u64,
+}
+
+/// Versions directly inside `dir` (`<user_dir>/datasets/<project>/`), newest (name) first.
+pub fn versions(dir: &Path) -> Vec<Version> {
+    let mut v: Vec<Version> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| version(&e.ok()?.path())).collect();
+    v.sort_by(|a, b| b.path.cmp(&a.path));
+    v
+}
+
+fn version(dir: &Path) -> Option<Version> {
+    let m: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("dataset.json")).ok()?).ok()?;
+    Some(Version {
+        path: dir.to_path_buf(),
+        stats: serde_json::from_value(m["stats"].clone()).ok()?,
+        opts: serde_json::from_value(m["opts"].clone()).unwrap_or_default(),
+        fingerprint: m["fingerprint"].as_str().unwrap_or_default().to_string(),
+        bytes: du(dir),
+    })
+}
+
+fn du(p: &Path) -> u64 {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| du(&e.path())).sum(),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
 }
 
 /// Labels of one image, normalised 0..=1 like `Note::pos`.
@@ -114,9 +186,13 @@ struct Rec {
     anns: Vec<(usize, [f32; 4])>,
 }
 
-fn run(items: &[(PathBuf, Labels)], set: &LabelSet, opts: &Opts, out: &Path, decode: &Decode, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
+#[allow(clippy::too_many_arguments)] // ponytail: private core; the public entry is `export`
+fn run(items: &[(PathBuf, Labels)], set: &LabelSet, opts: &Opts, out: &Path, fingerprint: &str, decode: &Decode, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
     if opts.classes.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no class selected"));
+    }
+    if items.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no image is marked done"));
     }
     if opts.tile < 32 || !(0.0..0.9).contains(&opts.overlap) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad tile/overlap"));
@@ -196,7 +272,7 @@ fn run(items: &[(PathBuf, Labels)], set: &LabelSet, opts: &Opts, out: &Path, dec
         let coco = json!({"info": {"description": "P1Viewer export"}, "licenses": [], "categories": categories, "images": images, "annotations": anns});
         std::fs::write(out.join(name).join("_annotations.coco.json"), serde_json::to_vec(&coco)?)?;
     }
-    let meta = json!({"format": 1, "opts": opts, "stats": stats, "label_set": set});
+    let meta = json!({"format": 1, "opts": opts, "stats": stats, "label_set": set, "fingerprint": fingerprint});
     std::fs::write(out.join("dataset.json"), serde_json::to_vec_pretty(&meta)?)?;
     Ok(stats)
 }

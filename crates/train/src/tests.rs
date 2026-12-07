@@ -38,6 +38,7 @@ fn helpers() {
 fn dataset_json() -> Value {
     json!({"format": 1,
            "opts": {"tile": 1120, "overlap": 0.2, "classes": ["broken-insulator", "rust"]},
+           "version": "20261207-0941",
            "stats": {"images": 3, "tiles": [10, 2, 1], "per_class": {"broken-insulator": 7, "rust": 4}, "negatives": 2},
            "label_set": {"name": "Cột điện – Khách A", "classes": [
                {"id": "rust", "name": "Gỉ", "color": [1, 2, 3, 255], "key": null},
@@ -68,6 +69,7 @@ fn p1model_round_trip() {
     assert_eq!(m["metrics"]["per_class"], json!({"broken-insulator": 0.6, "rust": 0.4}));
     assert_eq!(m["metrics"]["test"]["per_class"], json!({"rust": 0.3}));
     assert_eq!(m["dataset"]["tiles"], json!([10, 2, 1]));
+    assert_eq!(m["dataset"]["version"], "20261207-0941");
     assert_eq!(m["trained_at"].as_str().unwrap().len(), 20);
     let mut onnx_back = Vec::new();
     zip::ZipArchive::new(fs::File::open(&p).unwrap()).unwrap().by_name("model.onnx").unwrap().read_to_end(&mut onnx_back).unwrap();

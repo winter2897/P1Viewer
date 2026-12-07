@@ -64,10 +64,19 @@ pub enum Kind {
 
 /// Pill button (Adjustments' Apply/Cancel). `blocked` = disabled, with the reason on hover.
 pub fn button(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>) -> bool {
-    let font = semibold(12.5);
+    pill(ui, icon, label, kind, blocked, 28.0, 12.5)
+}
+
+/// The page's one main action: a taller primary pill.
+pub fn big_button(ui: &mut Ui, icon: &str, label: &str, blocked: Option<&str>) -> bool {
+    pill(ui, icon, label, Kind::Primary, blocked, 38.0, 14.0)
+}
+
+fn pill(ui: &mut Ui, icon: &str, label: &str, kind: Kind, blocked: Option<&str>, h: f32, size: f32) -> bool {
+    let font = semibold(size);
     let t = if icon.is_empty() { label.to_string() } else { format!("{icon}  {label}") };
     let g = ui.painter().layout_no_wrap(t, font, Color32::WHITE);
-    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 30.0, 28.0), if blocked.is_some() { Sense::hover() } else { Sense::click() });
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + h + 2.0, h), if blocked.is_some() { Sense::hover() } else { Sense::click() });
     let fill = match kind {
         Kind::Primary => BLUE,
         Kind::Secondary => Color32::from_white_alpha(28),
@@ -172,25 +181,6 @@ pub fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, lo: f32, hi: f32
     // ponytail: no blue fill, same neutral track as the Adjustments sliders.
     p.circle_filled(pos2(kx, ty + 0.5), 6.5, Color32::from_black_alpha(60));
     p.circle_filled(pos2(kx, ty), if resp.hovered() || resp.dragged() { 6.5 } else { 5.5 }, Color32::WHITE.gamma_multiply(a));
-}
-
-/// Rounded check box; returns true when toggled.
-pub fn check(ui: &mut Ui, on: &mut bool, enabled: bool) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), if enabled { Sense::click() } else { Sense::hover() });
-    let b = Rect::from_center_size(r.center(), vec2(15.0, 15.0));
-    let a = if enabled { 1.0 } else { 0.4 };
-    if *on {
-        ui.painter().rect_filled(b, 4.0, BLUE.gamma_multiply(a));
-        ui.painter().text(b.center(), Align2::CENTER_CENTER, ph::CHECK, semibold(11.0), Color32::WHITE.gamma_multiply(a));
-    } else {
-        ui.painter().rect_filled(b, 4.0, Color32::from_black_alpha(70));
-        ui.painter().rect_stroke(b, 4.0, Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
-    }
-    if resp.clicked() {
-        *on = !*on;
-        return true;
-    }
-    false
 }
 
 /// Thin rounded progress track.

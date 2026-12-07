@@ -1,26 +1,62 @@
-//! AI Studio drawing: a glass sheet with a System Settings-style sidebar (project, sections,
-//! scope) and one page per section built from cards, rows and stat tiles (`kit`).
+//! AI Studio drawing: a glass sheet with a System Settings-style sidebar (project, sections, the
+//! project's folders) and one page per section built from cards, rows and stat tiles (`kit`).
 
 use super::kit::{self, Kind, CYAN, DIM, FAINT, GREEN, ORANGE, RED, TEXT};
 use super::*;
 use crate::app::{glass, semibold, BLUE};
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, Ui, UiBuilder};
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use egui_phosphor::regular as ph;
 
-const SECTIONS: [(Tab, &str, &str, &str); 5] = [
-    (Tab::Labels, ph::TAG, "Labels", "Labelled regions per class. Training needs 100 of each."),
-    (Tab::Dataset, ph::DATABASE, "Dataset", "Cut full-resolution tiles and labels into a training set."),
-    (Tab::Training, ph::CHART_LINE_UP, "Training", "Train an RF-DETR-M detector on this computer."),
+const SECTIONS: [(Tab, &str, &str, &str); 4] = [
+    (Tab::Overview, ph::HEARTBEAT, "Overview", "Health check: what is labelled and what is still missing before training."),
+    (Tab::Train, ph::CHART_LINE_UP, "Train", "Train an RF-DETR-M detector on this computer from the done images."),
     (Tab::Models, ph::CUBE, "Models", "Trained detectors for this project."),
-    (Tab::Detect, ph::SCAN, "Detect & review", "Run the active model, then accept or reject its suggestions in the viewer."),
+    (Tab::Detect, ph::SCAN, "Detect", "Run the active model over the project's folders, then review its suggestions."),
 ];
-
-fn name_of(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
 
 fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// "20261207-0941" (or "-2") -> "7 Dec 2026, 09:41"; anything else unchanged.
+fn pretty(name: &str) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let b = name.as_bytes();
+    if b.len() < 13 || b[8] != b'-' || !name[..8].chars().chain(name[9..13].chars()).all(|c| c.is_ascii_digit()) {
+        return name.to_string();
+    }
+    let month = name[4..6].parse::<usize>().ok().and_then(|m| M.get(m.wrapping_sub(1))).copied().unwrap_or("?");
+    format!("{} {month} {}, {}:{}", name[6..8].trim_start_matches('0'), &name[..4], &name[9..11], &name[11..13])
+}
+
+fn size(b: u64) -> String {
+    match b {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.0} MB", b as f64 / (1u64 << 20) as f64),
+        b => format!("{:.0} KB", b as f64 / 1024.0),
+    }
+}
+
+/// Show `p` selected in Finder / Explorer.
+fn reveal(p: &Path) {
+    let mut c;
+    #[cfg(target_os = "macos")]
+    {
+        c = std::process::Command::new("open");
+        c.arg("-R").arg(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c = std::process::Command::new("explorer");
+        c.raw_arg(format!("/select,\"{}\"", p.display()));
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        c = std::process::Command::new("xdg-open");
+        c.arg(p.parent().unwrap_or(p));
+    }
+    std::thread::spawn(move || drop(c.status()));
 }
 
 impl Studio {
@@ -31,8 +67,7 @@ impl Studio {
         if !self.open {
             return None;
         }
-        let scope = self.scope(dir);
-        self.ensure_scan(ctx, &scope);
+        self.ensure_scan(ctx);
         let screen = ctx.content_rect();
         // Clear the macOS traffic lights (content runs under the title bar there).
         let margin = if cfg!(target_os = "macos") { 34.0 } else { 16.0 };
@@ -46,10 +81,10 @@ impl Studio {
             ui.painter().rect_filled(side, kit::left_corners(14), Color32::from_black_alpha(55));
             ui.painter().vline(side.right(), full.y_range(), Stroke::new(1.0, Color32::from_white_alpha(14)));
             let mut sui = ui.new_child(UiBuilder::new().max_rect(side.shrink2(vec2(12.0, 14.0))));
-            self.sidebar(&mut sui, &scope);
+            self.sidebar(&mut sui, dir);
             let main = Rect::from_min_max(pos2(side.right(), full.top()), full.max).shrink2(vec2(24.0, 18.0));
             let mut mui = ui.new_child(UiBuilder::new().max_rect(main));
-            go = self.page(&mut mui, current);
+            go = self.page(&mut mui, dir, current);
         });
         self.delete_dialog(ctx);
         let key_a = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A));
@@ -62,16 +97,16 @@ impl Studio {
 
     // --- sidebar ------------------------------------------------------------------
 
-    fn sidebar(&mut self, ui: &mut Ui, scope: &[PathBuf]) {
+    fn sidebar(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
         let width = ui.available_width();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(egui::RichText::new(ph::BRAIN).size(19.0).color(BLUE));
-            ui.label(egui::RichText::new("AI Studio").font(semibold(14.5)).color(Color32::WHITE));
+            ui.label(RichText::new(ph::BRAIN).size(19.0).color(BLUE));
+            ui.label(RichText::new("AI Studio").font(semibold(14.5)).color(Color32::WHITE));
         });
         ui.add_space(14.0);
-        ui.label(egui::RichText::new("Project").size(10.5).color(DIM));
+        ui.label(RichText::new("Project").size(10.5).color(DIM));
         ui.add_space(3.0);
         let cur = self.project.clone().unwrap_or_else(|| "No project".into());
         let resp = kit::dropdown(ui, width, &cur);
@@ -123,8 +158,7 @@ impl Studio {
         ui.add_space(16.0);
         for (t, icon, name, _) in SECTIONS {
             let busy = match t {
-                Tab::Dataset => self.running(J::Export).is_some(),
-                Tab::Training => self.running(J::Train).is_some() || self.running(J::Install).is_some(),
+                Tab::Train => self.running(J::Train).is_some(),
                 Tab::Detect => self.running(J::Detect).is_some(),
                 _ => false,
             };
@@ -145,50 +179,62 @@ impl Studio {
                 self.p.tab = t;
             }
         }
+        if self.set.is_some() {
+            self.folders_menu(ui, dir);
+        }
+    }
 
-        // Scope, pinned to the bottom.
+    /// The project's folders, pinned to the sidebar's bottom: list, remove, add.
+    fn folders_menu(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) {
+        let folders = self.folders();
         let bottom = ui.max_rect().bottom();
         let r = Rect::from_min_max(pos2(ui.max_rect().left(), bottom - 46.0), pos2(ui.max_rect().right(), bottom));
         let resp = ui.interact(r, ui.scope_id().with("ai_scope"), Sense::click());
         if resp.hovered() {
             ui.painter().rect_filled(r, 8.0, Color32::from_white_alpha(12));
         }
-        let first = scope.first().map(|d| name_of(d)).unwrap_or_else(|| "No folder open".into());
-        let more = if scope.len() > 1 { format!(" + {}", scope.len() - 1) } else { String::new() };
+        let first = folders.first().map(|d| name_of(d)).unwrap_or_else(|| "No folders yet".into());
+        let more = if folders.len() > 1 { format!(" + {}", folders.len() - 1) } else { String::new() };
         let count = if self.running(J::Scan).is_some() { "Scanning…".to_string() } else { format!("{} images", self.files.len()) };
         let p = ui.painter();
-        p.text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, ph::FOLDER, FontId::proportional(15.0), DIM);
+        p.text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, ph::FOLDERS, FontId::proportional(15.0), DIM);
         kit::text(p, pos2(r.left() + 32.0, r.top() + 15.0), Align2::LEFT_CENTER, &format!("{first}{more}"), semibold(12.0), TEXT, r.width() - 52.0);
         kit::text(p, pos2(r.left() + 32.0, r.top() + 31.0), Align2::LEFT_CENTER, &count, FontId::proportional(10.5), DIM, r.width() - 52.0);
         p.text(pos2(r.right() - 10.0, r.center().y), Align2::CENTER_CENTER, ph::CARET_UP_DOWN, FontId::proportional(11.0), DIM);
-        let resp = resp.on_hover_text(scope.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("\n"));
-        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(300.0).show(|ui| {
-            ui.label(egui::RichText::new("Images used: the viewer's folder, plus").size(11.5).color(DIM));
-            let mut rm = None;
-            for (i, f) in self.p.folders.iter().enumerate() {
+        let (mut add, mut rm) = (None, None);
+        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(320.0).show(|ui| {
+            ui.label(RichText::new("Folders of this project").size(11.5).color(DIM));
+            for f in &folders {
                 ui.horizontal(|ui| {
-                    if kit::icon(ui, ph::X, "Remove") {
-                        rm = Some(i);
+                    if kit::icon(ui, ph::X, "Remove from the project (labels stay)") {
+                        rm = Some(f.clone());
                     }
-                    ui.label(egui::RichText::new(f.display().to_string()).size(11.5));
+                    ui.label(RichText::new(name_of(f)).font(semibold(12.0)));
+                    let parent = f.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    ui.add(egui::Label::new(RichText::new(parent).size(11.0).color(DIM)).truncate()).on_hover_text(f.display().to_string());
                 });
             }
-            if let Some(i) = rm {
-                self.p.folders.remove(i);
-            }
+            ui.separator();
             if ui.button(format!("{}  Add folder…", ph::FOLDER_PLUS)).clicked() {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
-                    if !self.p.folders.contains(&d) {
-                        self.p.folders.push(d);
-                    }
+                add = rfd::FileDialog::new().pick_folder();
+            }
+            if let Some(d) = dir.filter(|d| !folders.iter().any(|f| std::fs::canonicalize(d).is_ok_and(|c| &c == f))) {
+                if ui.button(format!("{}  Add “{}”", ph::FOLDER_SIMPLE_PLUS, name_of(d))).on_hover_text("The folder open in the viewer").clicked() {
+                    add = Some(d.clone());
                 }
             }
         });
+        if let Some(d) = add {
+            self.add_folder(&d);
+        }
+        if let Some(d) = rm {
+            self.remove_folder(&d);
+        }
     }
 
     // --- page ---------------------------------------------------------------------
 
-    fn page(&mut self, ui: &mut Ui, current: Option<&PathBuf>) -> Option<PathBuf> {
+    fn page(&mut self, ui: &mut Ui, dir: Option<&PathBuf>, current: Option<&PathBuf>) -> Option<PathBuf> {
         let (_, _, title, sub) = SECTIONS.iter().copied().find(|s| s.0 == self.p.tab).unwrap_or(SECTIONS[0]);
         let top = ui.max_rect();
         let (hr, _) = ui.allocate_exact_size(vec2(top.width(), 42.0), Sense::hover());
@@ -206,7 +252,7 @@ impl Studio {
             egui::Frame::new().fill(ORANGE.gamma_multiply(0.16)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("{}  {m}", ph::WARNING)).size(12.0).color(ORANGE));
+                    ui.label(RichText::new(format!("{}  {m}", ph::WARNING)).size(12.0).color(ORANGE));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if kit::icon(ui, ph::X, "Dismiss") {
                             self.msg = None;
@@ -219,9 +265,8 @@ impl Studio {
         egui::ScrollArea::vertical().id_salt(("ai_page", self.p.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             match self.p.tab {
-                Tab::Labels => go = self.labels(ui),
-                Tab::Dataset => self.dataset(ui),
-                Tab::Training => self.training(ui),
+                Tab::Overview => go = self.overview(ui, dir),
+                Tab::Train => self.train_tab(ui),
                 Tab::Models => self.models_tab(ui),
                 Tab::Detect => go = self.detect(ui, current),
             }
@@ -234,333 +279,282 @@ impl Studio {
         if self.set.is_some() {
             return false;
         }
-        kit::empty(ui, icon, "No project yet", "Create a project in the sidebar, then add its defect classes with the label tool in the viewer.");
+        kit::empty(ui, icon, "No project yet", "Create a project in the sidebar, then add its defect classes in Label mode (L).");
         true
     }
 
-    // --- Labels -------------------------------------------------------------------
+    /// No folders in the project yet: say how they get there, offer to add one.
+    fn no_folders(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) -> bool {
+        if !self.folders().is_empty() {
+            return false;
+        }
+        kit::empty(ui, ph::FOLDERS, "No folders yet", "A folder joins the project when you label or mark an image done in it. Or add one now.");
+        ui.add_space(8.0);
+        let mut add = None;
+        ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
+                let w = if dir.is_some() { 330.0 } else { 130.0 };
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(d) = dir {
+                    if kit::button(ui, ph::FOLDER_SIMPLE_PLUS, &format!("Add “{}”", name_of(d)), Kind::Primary, None) {
+                        add = Some(d.clone());
+                    }
+                }
+                if kit::button(ui, ph::FOLDER_PLUS, "Add folder…", if dir.is_some() { Kind::Secondary } else { Kind::Primary }, None) {
+                    add = rfd::FileDialog::new().pick_folder();
+                }
+            });
+        });
+        if let Some(d) = add {
+            self.add_folder(&d);
+        }
+        true
+    }
 
-    fn labels(&mut self, ui: &mut Ui) -> Option<PathBuf> {
-        if self.no_project(ui, ph::TAG) {
+    // --- Overview -----------------------------------------------------------------
+
+    fn overview(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) -> Option<PathBuf> {
+        if self.no_project(ui, ph::HEARTBEAT) || self.no_folders(ui, dir) {
             return None;
         }
         let set = self.set.clone().unwrap_or_default();
-        if set.classes.is_empty() {
-            kit::empty(ui, ph::TAG, "No classes yet", "Add defect classes with the label tool in the viewer, then draw one box per defect.");
-            return None;
-        }
-        let ready = set.classes.iter().filter(|c| self.totals.get(&c.id).copied().unwrap_or(0) >= MIN_PER_CLASS).count();
-        let total: usize = set.classes.iter().map(|c| self.totals.get(&c.id).copied().unwrap_or(0)).sum();
-        let pending: usize = self.files.iter().map(|f| f.pending).sum();
+        let total = self.files.len();
+        let done = self.files.iter().filter(|f| f.done).count();
+        let negatives = self.files.iter().filter(|f| f.done && f.counts.is_empty()).count();
+        let with_sugg = self.files.iter().filter(|f| f.pending > 0).count();
         ui.add_space(10.0);
+        let mut start = false;
+        kit::group(ui, |ui| {
+            let w = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width((w - 200.0).max(220.0));
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    let head = if self.running(J::Scan).is_some() && self.scanned.is_none() { "Counting images…".to_string() } else { format!("{done} of {total} images done") };
+                    ui.label(RichText::new(head).font(semibold(15.0)).color(Color32::WHITE));
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                    kit::bar(ui.painter(), r, done as f32 / total.max(1) as f32, GREEN);
+                    ui.add(egui::Label::new(RichText::new("Box every defect in an image, then mark it done (D). Done images without boxes teach the model what is not a defect.").size(11.5).color(DIM)).wrap());
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    start = kit::big_button(ui, ph::BOUNDING_BOX, "Start labelling", None);
+                });
+            });
+        });
+        if start {
+            (self.start_labeling, self.open) = (true, false);
+        }
+        ui.add_space(4.0);
         kit::tiles(
             ui,
             &[
-                ("Classes ready", format!("{ready} / {}", set.classes.len()), if ready == set.classes.len() { GREEN } else { Color32::WHITE }),
-                ("Labelled regions", total.to_string(), Color32::WHITE),
-                ("Images in scope", self.files.len().to_string(), Color32::WHITE),
-                ("Waiting for review", pending.to_string(), if pending > 0 { ORANGE } else { Color32::WHITE }),
+                ("Done · labelled", (done - negatives).to_string(), if done > negatives { GREEN } else { Color32::WHITE }),
+                ("Done · no defects", negatives.to_string(), Color32::WHITE),
+                ("To label", (total - done).to_string(), Color32::WHITE),
+                ("With suggestions", with_sugg.to_string(), if with_sugg > 0 { ORANGE } else { Color32::WHITE }),
             ],
         );
+
         kit::section(ui, "Classes", |ui| {
-            ui.label(egui::RichText::new(format!("{MIN_PER_CLASS} regions per class to train")).size(11.0).color(DIM));
+            ui.label(RichText::new(format!("{MIN_PER_CLASS} labels in done images to train a class")).size(11.0).color(DIM));
         });
-        let mut go = None;
         kit::group(ui, |ui| {
+            if set.classes.is_empty() {
+                kit::note(ui, ph::INFO, "No classes yet: add them in Label mode (Start labelling).", DIM);
+                return;
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, c) in set.classes.iter().enumerate() {
                 if i > 0 {
                     kit::hairline(ui);
                 }
-                let n = self.totals.get(&c.id).copied().unwrap_or(0);
-                let holders: Vec<&PathBuf> = self.files.iter().filter(|f| f.counts.contains_key(&c.id)).map(|f| &f.path).collect();
-                let (r, resp) = kit::row(ui, 38.0, false);
+                let n = self.health.done.get(&c.id).copied().unwrap_or(0);
+                let open = self.health.open.get(&c.id).copied().unwrap_or(0);
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
                 let p = ui.painter();
                 kit::dot(p, pos2(r.left() + 10.0, r.center().y), c.color);
                 let name_w = (r.width() * 0.28).clamp(90.0, 180.0);
                 kit::text(p, pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT, name_w - 8.0);
-                let right = r.right() - 26.0;
-                let (status, col) = if n >= MIN_PER_CLASS { (format!("{}  Ready", ph::CHECK_CIRCLE), GREEN) } else { (format!("{} more", MIN_PER_CLASS - n), ORANGE) };
-                kit::text(p, pos2(right, r.center().y), Align2::RIGHT_CENTER, &status, FontId::proportional(11.5), col, 90.0);
-                let count_x = right - 96.0;
+                let right = r.right() - 4.0;
+                let (status, col) = if n >= MIN_PER_CLASS { (format!("{}  Ready", ph::CHECK_CIRCLE), GREEN) } else { (format!("needs {} more", MIN_PER_CLASS - n), ORANGE) };
+                kit::text(p, pos2(right, r.center().y), Align2::RIGHT_CENTER, &status, FontId::proportional(11.5), col, 100.0);
+                let count_x = right - 106.0;
                 p.text(pos2(count_x, r.center().y), Align2::RIGHT_CENTER, format!("{n} / {MIN_PER_CLASS}"), kit::mono(11.5), TEXT);
                 let bar = Rect::from_min_max(pos2(r.left() + 24.0 + name_w, r.center().y - 2.0), pos2(count_x - 76.0, r.center().y + 2.0));
                 if bar.width() > 20.0 {
                     kit::bar(p, bar, n as f32 / MIN_PER_CLASS as f32, if n >= MIN_PER_CLASS { GREEN } else { BLUE });
                 }
-                p.text(pos2(r.right() - 10.0, r.center().y), Align2::CENTER_CENTER, ph::CARET_RIGHT, FontId::proportional(12.0), if holders.is_empty() { Color32::TRANSPARENT } else { DIM });
-                let tip = match holders.len() {
-                    0 => format!("No images with {} yet", c.name),
-                    k => format!("Show the next of {k} images with {}", c.name),
-                };
-                if resp.on_hover_text(tip).clicked() && !holders.is_empty() {
-                    let i = self.cursor.get(&c.id).map_or(0, |i| (i + 1) % holders.len());
-                    self.cursor.insert(c.id.clone(), i);
-                    go = Some(holders[i].clone());
+                if open > 0 {
+                    resp.on_hover_text(format!("+{open} more in images not marked done yet"));
                 }
             }
         });
-        let unknown: Vec<&str> = self.totals.keys().filter(|k| !set.classes.iter().any(|c| &c.id == *k)).map(|s| s.as_str()).collect();
+
+        // Warnings: only what needs doing.
+        let mut warn: Vec<(&str, Color32, String, Option<PathBuf>)> = Vec::new();
+        let tiny: usize = self.files.iter().map(|f| f.tiny).sum();
+        if tiny > 0 {
+            let first = self.files.iter().find(|f| f.tiny > 0).map(|f| f.path.clone());
+            warn.push((ph::WARNING, ORANGE, format!("{tiny} box{} smaller than {TINY_PX:.0} px: too small to learn. Draw a little larger, or delete.", if tiny == 1 { " is" } else { "es are" }), first));
+        }
+        let open: usize = self.health.open.values().sum();
+        if open > 0 {
+            let first = self.files.iter().find(|f| !f.done && !f.counts.is_empty()).map(|f| f.path.clone());
+            warn.push((ph::INFO, DIM, format!("{open} label{} in images not marked done: left out of training until those images are done.", if open == 1 { " is" } else { "s are" }), first));
+        }
+        if self.health.no_valid {
+            warn.push((ph::WARNING, ORANGE, "Too few done images to set some aside for validation. Mark more images done.".into(), None));
+        }
+        for id in &self.health.not_in_valid {
+            let name = set.class(id).map_or(id.as_str(), |c| c.name.as_str());
+            warn.push((ph::WARNING, ORANGE, format!("{name} has no example among the validation images, so its accuracy can't be measured. Label it in more images or flights."), None));
+        }
+        let unknown: Vec<&str> = self.health.done.keys().chain(self.health.open.keys()).filter(|k| set.class(k).is_none()).map(|s| s.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
         if !unknown.is_empty() {
-            ui.add_space(6.0);
-            kit::note(ui, ph::INFO, &format!("Ignored: labels with classes not in this project ({})", unknown.join(", ")), DIM);
+            warn.push((ph::INFO, DIM, format!("Ignored: labels of classes not in this project ({}).", unknown.join(", ")), None));
+        }
+        let mut go = None;
+        if !warn.is_empty() {
+            kit::section(ui, "Check", |_| {});
+            kit::group(ui, |ui| {
+                for (i, (icon, col, s, file)) in warn.iter().enumerate() {
+                    if i > 0 {
+                        kit::hairline(ui);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(*icon).size(14.0).color(*col));
+                        let w = ui.available_width() - if file.is_some() { 70.0 } else { 0.0 };
+                        ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.add(egui::Label::new(RichText::new(s).size(12.0).color(TEXT)).wrap());
+                        });
+                        if let Some(f) = file {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if kit::button(ui, "", "Show", Kind::Secondary, None) {
+                                    go = Some(f.clone());
+                                }
+                            });
+                        }
+                    });
+                }
+            });
         }
         go
     }
 
-    // --- Dataset ------------------------------------------------------------------
+    // --- Train --------------------------------------------------------------------
 
-    fn dataset(&mut self, ui: &mut Ui) {
-        if self.no_project(ui, ph::DATABASE) {
+    fn train_tab(&mut self, ui: &mut Ui) {
+        if self.no_project(ui, ph::CHART_LINE_UP) {
             return;
         }
         let set = self.set.clone().unwrap_or_default();
-        let busy = self.running(J::Export).is_some();
-        if ui.available_width() >= 620.0 {
-            ui.columns(2, |cols| {
-                self.tiling(&mut cols[0], busy);
-                self.class_picks(&mut cols[1], &set, busy);
-            });
+        let ready = self.ready();
+        let short = self.short();
+        let done = self.files.iter().filter(|f| f.done).count();
+        let busy = self.running(J::Train).is_some();
+        let missing = matches!(self.env, Some(train::EnvState::Missing));
+        let blocked = if set.classes.is_empty() {
+            Some("Add defect classes first (Start labelling in Overview).".to_string())
+        } else if ready.is_empty() {
+            let list: Vec<String> = short.iter().map(|(c, n)| format!("{c} needs {n} more")).collect();
+            Some(format!("Each class needs {MIN_PER_CLASS} labels in done images: {}.", list.join(", ")))
+        } else if self.health.no_valid {
+            Some("Too few done images to set some aside for validation: mark more images done (see Overview).".to_string())
         } else {
-            self.tiling(ui, busy);
-            self.class_picks(ui, &set, busy);
+            match &self.env {
+                None => Some("Checking the training tools…".to_string()),
+                Some(train::EnvState::Installing) => Some("Another P1Viewer window is installing the training tools.".to_string()),
+                _ => None,
+            }
+        };
+        let (mut start, mut stop) = (false, false);
+        ui.add_space(10.0);
+        kit::group(ui, |ui| {
+            if let Some(job) = self.running(J::Train) {
+                stop = progress(ui, job, "Stop");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    start = kit::big_button(ui, if missing { ph::DOWNLOAD_SIMPLE } else { ph::PLAY }, if missing { "Install tools & train" } else { "Train" }, blocked.as_deref());
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(RichText::new(format!("RF-DETR-M  ·  {} class{}  ·  {done} done images", ready.len(), if ready.len() == 1 { "" } else { "es" })).font(semibold(12.5)).color(TEXT));
+                        let env = match &self.env {
+                            Some(train::EnvState::Ready { torch, device }) => format!("PyTorch {torch} on {}", device_name(device)),
+                            Some(train::EnvState::Missing) => format!("Downloads the training tools once ({}).", train::INSTALL_SIZE),
+                            _ => String::new(),
+                        };
+                        ui.add(egui::Label::new(RichText::new(env).size(11.5).color(DIM)).truncate());
+                    });
+                });
+            }
+            if !busy {
+                if let Some(why) = &blocked {
+                    kit::note(ui, ph::WARNING, why, ORANGE);
+                } else if !short.is_empty() {
+                    let list: Vec<String> = short.iter().map(|(c, n)| format!("{c} (needs {n} more)")).collect();
+                    kit::note(ui, ph::INFO, &format!("Left out until they have {MIN_PER_CLASS} labels: {}.", list.join(", ")), DIM);
+                }
+            }
+            match &self.train_end {
+                Some(Ok(m)) => kit::note(ui, ph::CHECK_CIRCLE, &format!("Finished: model {} is now active. Run it in Detect.", stem(m)), GREEN),
+                Some(Err(e)) => kit::note(ui, ph::X_CIRCLE, e, RED),
+                None => {}
+            }
+            self.advanced_row(ui, busy);
+        });
+        if start {
+            self.start_train(ui.ctx());
+        }
+        if stop {
+            self.cancel(J::Train);
         }
 
-        let short = self.short();
-        let checked = self.checked();
-        let blocked = if checked.is_empty() {
-            Some("Check at least one class.".to_string())
-        } else if !short.is_empty() {
-            Some(needs_text(&short))
-        } else if self.files.is_empty() {
-            Some("No images in scope: open a folder in the viewer.".to_string())
-        } else {
-            None
-        };
-        kit::section(ui, "Export", |_| {});
-        let mut cancel = false;
-        let mut start = false;
-        kit::group(ui, |ui| {
-            if let Some(job) = self.running(J::Export) {
-                cancel = progress(ui, job);
-                return;
-            }
-            ui.horizontal(|ui| {
-                start = kit::button(ui, ph::EXPORT, "Export dataset", Kind::Primary, blocked.as_deref());
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(format!("{} images · {} classes · JPEG 95", self.files.len(), checked.len())).size(11.5).color(DIM));
-            });
-            if let Some(why) = &blocked {
-                kit::note(ui, ph::WARNING, why, ORANGE);
-            }
-            match &self.stats {
-                Some((dir, Ok(s))) => {
-                    ui.add_space(6.0);
-                    ui.add(egui::Label::new(egui::RichText::new(format!("{}  Exported {}", ph::CHECK_CIRCLE, name_of(dir))).size(11.5).color(GREEN)).truncate()).on_hover_text(dir.display().to_string());
-                    ui.add_space(2.0);
-                    kit::tiles(
-                        ui,
-                        &[
-                            ("Images", s.images.to_string(), Color32::WHITE),
-                            ("Train tiles", s.tiles[0].to_string(), Color32::WHITE),
-                            ("Valid tiles", s.tiles[1].to_string(), Color32::WHITE),
-                            ("Test tiles", s.tiles[2].to_string(), Color32::WHITE),
-                            ("Negatives", s.negatives.to_string(), Color32::WHITE),
-                        ],
-                    );
-                    ui.add_space(4.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (id, n) in &s.per_class {
-                        let c = set.classes.iter().find(|c| &c.id == id);
-                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-                        let p = ui.painter();
-                        kit::dot(p, pos2(r.left() + 10.0, r.center().y), c.map_or([150, 150, 150, 255], |c| c.color));
-                        kit::text(p, pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, c.map_or(id.as_str(), |c| c.name.as_str()), FontId::proportional(12.0), TEXT, r.width() - 120.0);
-                        p.text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, format!("{n} boxes"), kit::mono(11.5), DIM);
-                    }
-                }
-                Some((_, Err(e))) => kit::note(ui, ph::X_CIRCLE, &format!("Export failed: {e}"), RED),
-                None => {
-                    if let Some(d) = latest_dataset(&set.name) {
-                        ui.add(egui::Label::new(egui::RichText::new(format!("Last export: {}", name_of(&d))).size(11.5).color(DIM)).truncate()).on_hover_text(d.display().to_string());
-                    }
-                }
-            }
-        });
-        if cancel {
-            self.cancel(J::Export);
+        if busy || !self.curve.is_empty() || !self.log.is_empty() {
+            self.live(ui);
         }
-        if start {
-            self.start_export(ui.ctx());
-        }
+        self.versions_list(ui, busy);
     }
 
-    fn tiling(&mut self, ui: &mut Ui, busy: bool) {
-        kit::section(ui, "Tiling", |_| {});
-        kit::group(ui, |ui| {
+    /// One collapsed row: epochs, resolution, tile.
+    fn advanced_row(&mut self, ui: &mut Ui, busy: bool) {
+        ui.add_space(2.0);
+        kit::hairline(ui);
+        let (r, resp) = kit::row(ui, 28.0, false);
+        let p = ui.painter();
+        p.text(pos2(r.left() + 8.0, r.center().y), Align2::CENTER_CENTER, if self.advanced { ph::CARET_DOWN } else { ph::CARET_RIGHT }, FontId::proportional(11.0), DIM);
+        p.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, "Advanced", semibold(11.5), TEXT);
+        let summary = format!("{} epochs  ·  {} px  ·  tile {} px", self.p.epochs, self.p.res, self.p.tile);
+        kit::text(p, pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, &summary, FontId::proportional(11.0), DIM, r.width() - 110.0);
+        if resp.clicked() {
+            self.advanced = !self.advanced;
+        }
+        if !self.advanced {
+            return;
+        }
+        kit::narrow(ui, 460.0, |ui| {
+            let mut e = self.p.epochs as f32;
+            kit::slider(ui, "Epochs", "Passes over the training set", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
+            self.p.epochs = e as u32;
+            let resp = kit::field_dropdown(ui, "Resolution", &format!("{} px", self.p.res), !busy);
+            egui::Popup::menu(&resp).show(|ui| {
+                for v in [576, 728, 896, 1120] {
+                    ui.selectable_value(&mut self.p.res, v, format!("{v} px"));
+                }
+            });
             let resp = kit::field_dropdown(ui, "Tile size", &format!("{} px", self.p.tile), !busy);
             egui::Popup::menu(&resp).show(|ui| {
                 for v in [640, 896, 1120, 1344, 1680] {
                     ui.selectable_value(&mut self.p.tile, v, format!("{v} px"));
                 }
             });
-            ui.add_space(2.0);
-            let pct = |v: f32| format!("{:.0}%", v * 100.0);
-            kit::slider(ui, "Overlap", "Overlap between neighbouring tiles", &mut self.p.overlap, 0.0, 0.5, 0.05, 0.2, !busy, pct);
-            let mut neg = self.p.neg as f32;
-            kit::slider(ui, "Negatives per image", "Tiles without any defect taken from each image", &mut neg, 0.0, 10.0, 1.0, 2.0, !busy, |v| format!("{v:.0}"));
-            self.p.neg = neg as u32;
-            let mut jit = self.p.jitter as f32;
-            kit::slider(ui, "Jitter tiles per object", "Extra tiles shifted around each labelled object", &mut jit, 0.0, 6.0, 1.0, 2.0, !busy, |v| format!("{v:.0}"));
-            self.p.jitter = jit as u32;
-            kit::slider(ui, "Validation split", "Split by flight (parent folder), never by tile", &mut self.p.val, 0.05, 0.4, 0.01, 0.15, !busy, pct);
+            ui.label(RichText::new("Tiles are cut at full resolution; keep the resolution equal to the tile size so nothing is downscaled.").size(10.5).color(FAINT));
         });
     }
 
-    fn class_picks(&mut self, ui: &mut Ui, set: &notes::LabelSet, busy: bool) {
-        kit::section(ui, "Classes", |ui| {
-            ui.label(egui::RichText::new("checked = in the dataset").size(11.0).color(DIM));
-        });
-        kit::group(ui, |ui| {
-            if set.classes.is_empty() {
-                kit::note(ui, ph::INFO, "No classes yet: add them with the label tool in the viewer.", DIM);
-                return;
-            }
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for c in &set.classes {
-                let n = self.totals.get(&c.id).copied().unwrap_or(0);
-                let mut on = !self.p.off.contains(&c.id);
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-                let mut cui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(pos2(r.left(), r.center().y - 9.0), vec2(18.0, 18.0))));
-                if kit::check(&mut cui, &mut on, !busy) {
-                    if on {
-                        self.p.off.remove(&c.id);
-                    } else {
-                        self.p.off.insert(c.id.clone());
-                    }
-                }
-                let p = ui.painter();
-                let a = if on { 1.0 } else { 0.45 };
-                kit::dot(p, pos2(r.left() + 32.0, r.center().y), c.color);
-                kit::text(p, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT.gamma_multiply(a), r.width() - 120.0);
-                let col = if n >= MIN_PER_CLASS { GREEN } else { ORANGE };
-                p.text(pos2(r.right() - 2.0, r.center().y), Align2::RIGHT_CENTER, format!("{n} / {MIN_PER_CLASS}"), kit::mono(11.5), col.gamma_multiply(a));
-            }
-        });
-    }
-
-    // --- Training -----------------------------------------------------------------
-
-    fn training(&mut self, ui: &mut Ui) {
-        let mut install = false;
-        let mut cancel_install = false;
-        kit::section(ui, "Training tools", |_| {});
-        kit::group(ui, |ui| {
-            if let Some(job) = self.running(J::Install) {
-                cancel_install = progress(ui, job);
-                return;
-            }
-            let (icon, col, title, line) = match &self.env {
-                None => (ph::CIRCLE_NOTCH, DIM, "Checking…".to_string(), String::new()),
-                Some(train::EnvState::Installing) => (ph::CIRCLE_NOTCH, DIM, "Being installed".into(), "Another P1Viewer window is installing the tools.".into()),
-                Some(train::EnvState::Missing) => (ph::DOWNLOAD_SIMPLE, BLUE, "Not installed".into(), format!("PyTorch and RF-DETR, downloaded once into the app's data folder ({INSTALL_SIZE}).")),
-                Some(train::EnvState::Ready { torch, device }) => (ph::CHECK_CIRCLE, GREEN, "Ready".into(), format!("PyTorch {torch} · {}", device_name(device))),
-            };
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 17.0, col.gamma_multiply(0.18));
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), col);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(egui::RichText::new(title).font(semibold(12.5)).color(TEXT));
-                    if !line.is_empty() {
-                        ui.add(egui::Label::new(egui::RichText::new(line).size(11.5).color(DIM)).truncate());
-                    }
-                });
-                if matches!(self.env, Some(train::EnvState::Missing)) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        install = kit::button(ui, ph::DOWNLOAD_SIMPLE, "Install", Kind::Primary, None);
-                    });
-                }
-            });
-            if let Some(e) = &self.install_err {
-                kit::note(ui, ph::X_CIRCLE, &format!("Install failed: {e}"), RED);
-            }
-        });
-        if install {
-            self.start_install(ui.ctx());
-        }
-        if cancel_install {
-            self.cancel(J::Install);
-        }
-
-        // run settings
-        let ready = matches!(self.env, Some(train::EnvState::Ready { .. }));
-        let busy = self.running(J::Train).is_some();
-        let dataset = self.project.as_deref().and_then(latest_dataset);
-        let short = self.short();
-        let blocked = if self.project.is_none() {
-            Some("Pick a project first.".to_string())
-        } else if !ready {
-            Some("Install the training tools first.".to_string())
-        } else if !short.is_empty() {
-            Some(needs_text(&short))
-        } else if dataset.is_none() {
-            Some("Export a dataset first (Dataset).".to_string())
-        } else {
-            None
-        };
-        let (mut start, mut stop) = (false, false);
-        kit::section(ui, "Run", |ui| {
-            if let Some(ds) = &dataset {
-                ui.label(egui::RichText::new(format!("{}  {}", ph::DATABASE, name_of(ds))).size(11.0).color(DIM)).on_hover_text(ds.display().to_string());
-            }
-        });
-        kit::group(ui, |ui| {
-            kit::narrow(ui, 460.0, |ui| {
-                let resp = kit::field_dropdown(ui, "Model", "RF-DETR-M", !busy);
-                egui::Popup::menu(&resp).show(|ui| {
-                    let _ = ui.selectable_label(true, "RF-DETR-M  ·  Apache-2.0");
-                });
-                let resp = kit::field_dropdown(ui, "Resolution", &format!("{} px", self.p.res), !busy);
-                egui::Popup::menu(&resp).show(|ui| {
-                    for v in [576, 728, 896, 1120] {
-                        ui.selectable_value(&mut self.p.res, v, format!("{v} px"));
-                    }
-                });
-                ui.add_space(2.0);
-                let mut e = self.p.epochs as f32;
-                kit::slider(ui, "Epochs", "Passes over the training set", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
-                self.p.epochs = e as u32;
-                let mut b = self.p.batch as f32;
-                kit::slider(ui, "Batch size", "Lower it if training runs out of GPU memory", &mut b, 1.0, 32.0, 1.0, 4.0, !busy, |v| format!("{v:.0}"));
-                self.p.batch = b as u32;
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if busy {
-                    stop = kit::button(ui, ph::STOP, "Stop training", Kind::Danger, None);
-                } else {
-                    start = kit::button(ui, ph::PLAY, "Start training", Kind::Primary, blocked.as_deref());
-                }
-            });
-            if let (Some(why), false) = (&blocked, busy) {
-                kit::note(ui, ph::WARNING, why, ORANGE);
-            }
-            match &self.train_end {
-                Some(Ok(m)) => kit::note(ui, ph::CHECK_CIRCLE, &format!("Finished: {} is now in Models", stem(m)), GREEN),
-                Some(Err(e)) => kit::note(ui, ph::X_CIRCLE, e, RED),
-                None => {}
-            }
-        });
-        if let (true, Some(ds)) = (start, dataset) {
-            self.start_train(ui.ctx(), ds);
-        }
-        if stop {
-            self.cancel(J::Train);
-        }
-
-        // progress
+    /// Curve, stats and log of the current / last run.
+    fn live(&mut self, ui: &mut Ui) {
         kit::section(ui, "Progress", |_| {});
         kit::group(ui, |ui| {
             let last = self.curve.last();
@@ -583,13 +577,66 @@ impl Studio {
                 egui::ScrollArea::vertical().id_salt("ai_log").max_height(96.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if self.log.is_empty() {
-                        ui.label(egui::RichText::new("The training log appears here.").font(kit::mono(11.0)).color(FAINT));
+                        ui.label(RichText::new("The training log appears here.").font(kit::mono(11.0)).color(FAINT));
                     }
                     for l in &self.log {
-                        ui.add(egui::Label::new(egui::RichText::new(l).font(kit::mono(11.0)).color(Color32::from_gray(190))).truncate());
+                        ui.add(egui::Label::new(RichText::new(l).font(kit::mono(11.0)).color(Color32::from_gray(190))).truncate());
                     }
                 });
             });
+        });
+    }
+
+    fn versions_list(&mut self, ui: &mut Ui, busy: bool) {
+        kit::section(ui, "Dataset versions", |ui| {
+            ui.label(RichText::new("Train makes a new one when labels or done marks change").size(11.0).color(DIM));
+        });
+        kit::group(ui, |ui| {
+            if self.versions.is_empty() {
+                kit::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here.", DIM);
+                return;
+            }
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let (mut del, mut show) = (None, None);
+            for (i, v) in self.versions.iter().enumerate() {
+                let name = name_of(&v.path);
+                let models = self.models.iter().filter(|m| m.meta.as_ref().is_ok_and(|m| m.dataset["version"] == name.as_str())).count();
+                let (r, _) = kit::row(ui, 44.0, false);
+                let trash = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(26.0, 26.0));
+                let open = trash.translate(vec2(-30.0, 0.0));
+                let reveal_tip = if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" };
+                if crate::adjust::icon_button(ui, open, ph::FOLDER_OPEN, reveal_tip).clicked() {
+                    show = Some(v.path.clone());
+                }
+                if !busy && crate::adjust::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
+                    del = Some(v.path.clone());
+                }
+                let p = ui.painter();
+                p.text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, ph::DATABASE, FontId::proportional(16.0), if i == 0 { BLUE } else { DIM });
+                let x = r.left() + 34.0;
+                let tr = kit::text(p, pos2(x, r.top() + 14.0), Align2::LEFT_CENTER, &pretty(&name), semibold(12.5), TEXT, 220.0);
+                if i == 0 {
+                    let g = p.layout_no_wrap("Latest".into(), semibold(10.0), Color32::WHITE);
+                    let b = Rect::from_min_size(pos2(tr.right() + 8.0, tr.center().y - 8.0), g.size() + vec2(12.0, 4.0));
+                    p.rect_filled(b, 8.0, Color32::from_white_alpha(28));
+                    p.galley(b.center() - g.size() / 2.0, g, Color32::WHITE);
+                }
+                let tiles: usize = v.stats.tiles.iter().sum();
+                let sub = format!("{} images  ·  {tiles} tiles  ·  {}  ·  tile {} px", v.stats.images, size(v.bytes), v.opts.tile);
+                kit::text(p, pos2(x, r.top() + 31.0), Align2::LEFT_CENTER, &sub, FontId::proportional(11.0), DIM, open.left() - x - 110.0);
+                let m = match models {
+                    0 => "no model".to_string(),
+                    1 => "1 model".to_string(),
+                    n => format!("{n} models"),
+                };
+                p.text(pos2(open.left() - 12.0, r.center().y), Align2::RIGHT_CENTER, m, FontId::proportional(11.5), if models > 0 { TEXT } else { FAINT });
+            }
+            if let Some(p) = show {
+                reveal(&p);
+            }
+            if del.is_some() {
+                self.confirm_delete = del;
+            }
         });
     }
 
@@ -607,7 +654,7 @@ impl Studio {
             self.import_model(ui.ctx());
         }
         if self.models.is_empty() {
-            kit::group(ui, |ui| kit::empty(ui, ph::CUBE, "No model yet", "Label 100 regions per class, then train one in Training, or Import a .p1model."));
+            kit::group(ui, |ui| kit::empty(ui, ph::CUBE, "No model yet", "Label 100 boxes per class, then train one in Train, or Import a .p1model."));
             return;
         }
         let active = self.active_model().cloned();
@@ -645,7 +692,8 @@ impl Studio {
                 match &m.meta {
                     Ok(meta) => {
                         let when = meta.trained_at.replace('T', "  ").trim_end_matches('Z').to_string();
-                        kit::text(p, pos2(x, r.top() + 32.0), Align2::LEFT_CENTER, &format!("Trained {when}  ·  {} classes", meta.classes.len()), FontId::proportional(11.0), DIM, metrics_x - x - 150.0);
+                        let ds = meta.dataset["version"].as_str().map_or(String::new(), |v| format!("  ·  dataset {}", pretty(v)));
+                        kit::text(p, pos2(x, r.top() + 32.0), Align2::LEFT_CENTER, &format!("Trained {when}  ·  {} classes{ds}", meta.classes.len()), FontId::proportional(11.0), DIM, metrics_x - x - 150.0);
                         for (k, (cap, v)) in [("mAP50-95", meta.metrics.map50_95), ("mAP50", meta.metrics.map50)].into_iter().enumerate() {
                             let cx = metrics_x - k as f32 * 70.0;
                             p.text(pos2(cx, r.top() + 15.0), Align2::RIGHT_CENTER, format!("{v:.3}"), kit::mono(12.0), TEXT);
@@ -703,22 +751,27 @@ impl Studio {
                     kit::bar(p, bar, v.unwrap_or(0.0), BLUE);
                 }
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("mAP50 per class on the validation flights").size(10.5).color(FAINT));
+                ui.label(RichText::new("mAP50 per class on the validation flights").size(10.5).color(FAINT));
             });
         }
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(p) = self.confirm_delete.clone() else { return };
+        let (title, body) = if p.is_dir() {
+            (format!("Delete dataset version “{}”?", pretty(&name_of(&p))), "Its tiles are removed for good. Models trained from it keep working.")
+        } else {
+            (format!("Delete model “{}”?", stem(&p)), "The file is removed for good. Export it first to keep a copy.")
+        };
         let (mut close, mut delete) = (false, false);
         egui::Modal::new(Id::unique("ai_delete")).frame(glass(14).fill(Color32::from_rgb(36, 36, 38)).inner_margin(20).shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(140) })).show(ctx, |ui| {
-            ui.set_width(330.0);
+            ui.set_width(340.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(ph::TRASH).size(20.0).color(RED));
-                ui.label(egui::RichText::new(format!("Delete model “{}”?", stem(&p))).font(semibold(14.0)));
+                ui.label(RichText::new(ph::TRASH).size(20.0).color(RED));
+                ui.label(RichText::new(title).font(semibold(14.0)));
             });
             ui.add_space(2.0);
-            ui.label(egui::RichText::new("The file is removed for good. Export it first to keep a copy.").size(12.0).color(Color32::from_gray(160)));
+            ui.label(RichText::new(body).size(12.0).color(Color32::from_gray(160)));
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -727,14 +780,14 @@ impl Studio {
             });
         });
         if delete {
-            self.delete_model(ctx, &p);
+            self.delete(ctx, &p);
         }
         if close || delete {
             self.confirm_delete = None;
         }
     }
 
-    // --- Detect & review ----------------------------------------------------------
+    // --- Detect ----------------------------------------------------------
 
     fn detect(&mut self, ui: &mut Ui, current: Option<&PathBuf>) -> Option<PathBuf> {
         let model = self.active_model().cloned();
@@ -744,13 +797,13 @@ impl Studio {
         kit::group(ui, |ui| {
             kit::field(ui, "Model", |ui| match &model {
                 Some(m) => {
-                    ui.label(egui::RichText::new(stem(m)).font(semibold(12.5)).color(TEXT));
+                    ui.label(RichText::new(stem(m)).font(semibold(12.5)).color(TEXT));
                     if let Some(p) = &self.provider {
                         kit::badge(ui, &format!("{}  {p}", ph::CPU), Color32::from_white_alpha(20), Color32::from_gray(210));
                     }
                 }
                 None => {
-                    ui.label(egui::RichText::new("None. Set one in Models.").size(12.0).color(ORANGE));
+                    ui.label(RichText::new("None yet: train one in Train.").size(12.0).color(ORANGE));
                 }
             });
             kit::narrow(ui, 460.0, |ui| {
@@ -758,7 +811,7 @@ impl Studio {
             });
             ui.add_space(4.0);
             if let Some(job) = self.running(J::Detect) {
-                cancel = progress(ui, job);
+                cancel = progress(ui, job, "Cancel");
             } else {
                 let no_model = model.is_none().then_some("No active model: set one in Models.");
                 ui.horizontal(|ui| {
@@ -767,8 +820,11 @@ impl Studio {
                     if kit::button(ui, ph::CROSSHAIR, "Detect on this image", Kind::Primary, one) {
                         run = current.map(|c| vec![c.clone()]);
                     }
-                    let all = no_model.or(self.files.is_empty().then_some("No images in scope."));
-                    if kit::button(ui, ph::STACK, &format!("All {} images", self.files.len()), Kind::Secondary, all) {
+                    let n = self.files.len();
+                    let all = no_model.or((n == 0).then_some("No images in the project's folders."));
+                    // ponytail: fixed per-image estimate (M-series, CoreML); measure per machine if it's far off elsewhere.
+                    let est = duration(n as f32 * SECS_PER_IMAGE + if self.provider.is_none() { FIRST_COMPILE_SECS } else { 0.0 });
+                    if kit::button(ui, ph::STACK, &format!("All {n} images  ·  {est}"), Kind::Secondary, all) {
                         run = Some(self.scope_files());
                     }
                 });
@@ -801,7 +857,7 @@ impl Studio {
         ui.add_space(6.0);
         kit::group(ui, |ui| {
             if with.is_empty() {
-                kit::note(ui, ph::INFO, "Nothing to review. Run the model, then accept or reject its boxes in the viewer.", DIM);
+                kit::note(ui, ph::INFO, "Nothing to review. Run the model, then accept or reject its boxes in Label mode.", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -824,8 +880,8 @@ impl Studio {
     }
 }
 
-/// Job progress: status + percent over a thin bar, Cancel on the right. Returns true on Cancel.
-fn progress(ui: &mut Ui, job: &Job) -> bool {
+/// Job progress: status + percent over a thin bar, a `stop` button on the right. True when clicked.
+fn progress(ui: &mut Ui, job: &Job, stop: &str) -> bool {
     let mut cancel = false;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 100.0).max(120.0), 34.0), Sense::hover());
@@ -834,7 +890,7 @@ fn progress(ui: &mut Ui, job: &Job) -> bool {
         p.text(pos2(r.right(), r.top() + 10.0), Align2::RIGHT_CENTER, format!("{:.0}%", job.progress * 100.0), FontId::proportional(11.0), DIM);
         kit::bar(p, Rect::from_min_size(pos2(r.left(), r.top() + 24.0), vec2(r.width(), 4.0)), job.progress, BLUE);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            cancel = kit::button(ui, ph::STOP, "Cancel", Kind::Secondary, None);
+            cancel = kit::button(ui, ph::STOP, stop, Kind::Secondary, None);
         });
     });
     cancel
