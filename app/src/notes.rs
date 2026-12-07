@@ -263,15 +263,14 @@ impl Notes {
             self.saved = self.list.clone();
             self.undo.clear();
             self.redo.clear();
-            if std::mem::take(&mut self.first_sugg) {
-                self.next_suggestion();
-            }
+        }
+        if std::mem::take(&mut self.first_sugg) {
+            self.next_suggestion();
         }
     }
 
-    /// The next image loaded selects (and centres on) its first shown suggestion: app.rs calls this
-    /// before it opens an image from the Suggestions filter or with S.
-    #[allow(dead_code)] // ponytail: app.rs (lane C) calls it once merged
+    /// On the next frame, select (and centre on) the first shown suggestion of the image then
+    /// open: app.rs calls this when it lands on an image in the Suggestions filter.
     pub fn select_first_suggestion(&mut self) {
         self.first_sugg = true;
     }
@@ -2314,7 +2313,7 @@ mod tests {
     }
 
     #[test]
-    fn select_first_suggestion_on_the_next_image() {
+    fn select_first_suggestion() {
         let img = "/nonexistent/notes-ui-first-b.IIQ";
         let mut r = rig("/nonexistent/notes-ui-first-a.IIQ");
         (r.notes.set, r.notes.label) = (Some(notes::power_pole_template()), true); // 50 %
@@ -2322,9 +2321,10 @@ mod tests {
         let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
         notes::save(std::path::Path::new(img), &[Note::new(1, Kind::Rect, [0.5, 0.5, 0.7, 0.7], [0; 4]), sugg(2, 0.3), sugg(3, 0.8), sugg(4, 0.9)]).unwrap();
         r.notes.select_first_suggestion();
-        r.frame(vec![]); // same image: waits for the next one
-        assert_eq!(r.notes.sel, None);
-        r.img = img;
+        r.frame(vec![]); // this image has no suggestion: nothing selected, the request is used up
+        assert_eq!((r.notes.sel, r.notes.first_sugg), (None, false));
+        r.img = img; // app.rs asks again when it lands on the next image
+        r.notes.select_first_suggestion();
         r.frame(vec![]);
         assert_eq!(r.notes.sel, Some(3)); // 2 is under the confidence
         assert!(r.notes.jump.is_some() && !r.notes.first_sugg);

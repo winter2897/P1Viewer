@@ -1044,9 +1044,10 @@ impl App {
         self.painted = None;
         if self.arrived.is_none() {
             self.arrived = Some((ui.input(|i| i.time), std::time::Instant::now()));
-            // CTO: wire notes.select_first_suggestion() — first frame on a new image (S jump, filter switch,
-            // Review / picked, arrows), before notes.canvas sees `path`:
-            // if self.notes.label && self.flow.filter == Filter::Suggest { self.notes.select_first_suggestion(); }
+            // first frame on a new image (S jump, filter switch, Review / picked, arrows)
+            if self.notes.label && self.flow.filter == Filter::Suggest {
+                self.notes.select_first_suggestion();
+            }
         }
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
@@ -1588,7 +1589,7 @@ impl App {
                     self.go(i); // lands via the `arrived` hook in the canvas
                 }
             } else if f == Filter::Suggest {
-                // CTO: wire notes.select_first_suggestion() — switched to Suggestions, staying on this image
+                self.notes.select_first_suggestion(); // switched to Suggestions, staying on this image
             }
         }
     }
@@ -1869,7 +1870,7 @@ impl eframe::App for App {
         }
         if std::mem::take(&mut self.ai.found) {
             self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
-            // CTO: wire notes.select_first_suggestion() — Find finished, staying on this image
+            self.notes.select_first_suggestion(); // Find finished, staying on this image
         }
         if std::mem::take(&mut self.ai.start_labeling) {
             self.set_label(true);
