@@ -375,6 +375,23 @@ impl Studio {
         self.active_model()
     }
 
+    /// The panel's dim model line: "model of 7 Dec 2026, 09:10 · quality 61 / 100 (fair)";
+    /// "Model can't be opened: see AI Studio" when its meta is unreadable; None = no model.
+    pub fn model_line(&self) -> Option<String> {
+        let path = self.active_model()?;
+        let row = self.models.iter().find(|m| &m.path == path)?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        Some(match &row.meta {
+            Ok(m) => format!("model of {} · quality {}", view::pretty(&name), quality(m.metrics.map50)),
+            Err(_) => "Model can't be opened: see AI Studio".into(),
+        })
+    }
+
+    /// Stop a running Find / Suggest (the panel's Stop).
+    pub fn stop_find(&self) {
+        self.cancel(J::Detect);
+    }
+
     /// The model in use: the one chosen with "Use", else the newest readable one.
     fn active_model(&self) -> Option<&PathBuf> {
         self.p.active_model.get(self.project.as_ref()?).filter(|p| self.models.iter().any(|m| &m.path == *p)).or_else(|| self.models.iter().find(|m| m.meta.is_ok()).map(|m| &m.path))
