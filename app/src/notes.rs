@@ -4,7 +4,7 @@
 //! app.rs are one-liners into `Notes`.
 
 use crate::adjust;
-use crate::app::{glass, semibold, tool, BLUE, GLASS};
+use crate::app::{glass, semibold, BLUE, GLASS};
 use crate::canvas;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -23,8 +23,8 @@ const PREFS: &str = "notes.prefs";
 /// Screen points: press-drag shorter than this places a Pin instead of a Rect.
 const DRAG_MIN: f32 = 6.0;
 const HIT: f32 = 7.0;
-/// Letters the viewer already uses (app.rs keys, N = note tool, S = next suggestion): not class shortcuts.
-const RESERVED: &str = "AEFGINRS";
+/// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
+const RESERVED: &str = "ADEFGHINRS";
 
 /// Where the image is on screen this frame (canvas transform + geometry adjustments).
 #[derive(Clone)]
@@ -79,20 +79,15 @@ enum Press {
     Resize { id: u64, x: Option<usize>, y: Option<usize> },
 }
 
-/// Label mode's class picker next to a box.
-struct Pick {
-    id: u64,
-    filter: String,
-    /// Just drawn: Esc removes it.
-    new: bool,
-    /// `undo.len()` when it opened: its class changes collapse into one step.
-    hist: usize,
-    focus: bool,
-}
-
+/// The popover open on a note: class chips, text, colour.
 struct Edit {
     id: u64,
+    /// Focus the text field (pins).
     focus: bool,
+    /// Just drawn: Esc removes it.
+    new: bool,
+    /// `undo.len()` when it opened: its edits collapse into one undo step.
+    hist: usize,
 }
 
 /// Screen shapes of the drawn notes, for hit testing on the next frame.
@@ -102,12 +97,11 @@ enum Hit {
 }
 
 pub struct Notes {
-    /// Note tool active: click = Pin, drag = Rect.
-    pub tool: bool,
-    /// Label mode (PLAN §10.1): drag = classed box, right panel = classes + this image's labels.
+    /// Annotate mode (N): drag = box of the current class, click = pin note; right panel = project,
+    /// classes, this image's annotations, AI suggestions.
     pub label: bool,
     show: bool,
-    panel: bool,
+    /// Colour of plain notes (the "Note" entry).
     color: [u8; 4],
     path: Option<PathBuf>,
     list: Vec<Note>,
@@ -131,9 +125,10 @@ pub struct Notes {
     panel_left: Option<f32>,
     /// On-image accept / reject buttons of suggestions (last frame).
     actions: Vec<(u64, Rect, Rect)>,
-    /// Label mode: class of the next box (last used; first class at start).
+    /// Class of the next box (last used; first class at start)...
     cur: Option<String>,
-    pick: Option<Pick>,
+    /// ...unless "Note" was chosen: plain note boxes, never used for training.
+    note: bool,
     /// Snapshots of `list` for undo / redo on this image; `saved` = `list` as last saved.
     undo: Vec<Vec<Note>>,
     redo: Vec<Vec<Note>>,
@@ -154,18 +149,18 @@ pub struct Notes {
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (show, panel, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
+        let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, pick: None, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), (self.show, self.panel, self.color)));
+        ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), (self.show, false, self.color)));
     }
 
     /// The canvas must not pan with this press (it belongs to a note; in Label mode a drag draws unless Space is held).
     pub fn owns_pointer(&self) -> bool {
-        self.tool || self.press.is_some() || self.label && self.space.is_none()
+        self.press.is_some() || self.label && self.space.is_none()
     }
 
     /// Label mode's Space, before app.rs's own keys: held = pan (see `owns_pointer`).
@@ -216,7 +211,6 @@ impl Notes {
             self.sel = None;
             self.edit = None;
             self.press = None;
-            self.pick = None;
             self.hits.clear();
             self.saved = self.list.clone();
             self.undo.clear();
@@ -256,13 +250,31 @@ impl Notes {
         self.save();
     }
 
-    fn close_edit(&mut self) {
-        self.edit = None;
+    /// Close the popover: `cancel` removes a just-drawn note (and its undo steps);
+    /// otherwise its edits become one undo step.
+    fn close_edit(&mut self, cancel: bool) {
+        let Some(e) = self.edit.take() else { return };
+        if cancel && e.new {
+            if let Some(before) = self.undo.get(e.hist).cloned() {
+                self.list = before;
+                self.undo.truncate(e.hist);
+                self.saved = self.list.clone();
+                self.sel = None;
+                self.write();
+            }
+        } else {
+            self.undo.truncate(e.hist + 1);
+        }
+    }
+
+    /// Open the popover on `id`.
+    fn open_edit(&mut self, id: u64, focus: bool, new: bool, hist: usize) {
+        self.edit = Some(Edit { id, focus, new, hist });
     }
 
     /// Undo (or redo) one saved change of this image.
     fn undo(&mut self, redo: bool) {
-        self.close_pick(false);
+        self.close_edit(false);
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some(prev) = from.pop() else { return };
         to.push(std::mem::replace(&mut self.list, prev));
@@ -274,31 +286,24 @@ impl Notes {
         self.write();
     }
 
-    /// Close the class picker: `cancel` removes a just-drawn box (and its undo steps).
-    fn close_pick(&mut self, cancel: bool) {
-        let Some(pk) = self.pick.take() else { return };
-        if cancel && pk.new {
-            if let Some(before) = self.undo.get(pk.hist).cloned() {
-                self.list = before;
-                self.undo.truncate(pk.hist);
-                self.saved = self.list.clone();
-                self.sel = None;
-                self.write();
-            }
-        } else {
-            self.undo.truncate(pk.hist + 1);
-        }
-    }
-
-    /// Class for the next box: the last used if it still exists, else the first.
+    /// Class for the next box: None when "Note" was chosen (or there is no class), else the
+    /// last used if it still exists, else the first.
     fn cur_class(&self) -> Option<String> {
-        let set = self.set.as_ref()?;
+        let set = self.set.as_ref().filter(|_| !self.note)?;
         set.classes.iter().find(|c| Some(&c.id) == self.cur.as_ref()).or(set.classes.first()).map(|c| c.id.clone())
     }
 
-    /// Drawn and listed: not rejected; in Label mode no pins and no suggestions under the slider.
+    /// Choose the class of the next box (None = "Note").
+    fn choose(&mut self, class: Option<String>) {
+        self.note = class.is_none();
+        if class.is_some() {
+            self.cur = class;
+        }
+    }
+
+    /// Drawn and listed: not rejected, and in Annotate mode no suggestion under the slider.
     fn shown(&self, n: &Note) -> bool {
-        n.status != Status::Rejected && !(self.label && (n.kind == Kind::Pin || score(n).is_some_and(|s| s < self.min_score)))
+        n.status != Status::Rejected && !(self.label && score(n).is_some_and(|s| s < self.min_score))
     }
 
     /// A label now exists in this image's folder: the project remembers the folder (PLAN §10).
@@ -311,10 +316,6 @@ impl Notes {
             Ok(()) => set.folders.push(dir.to_path_buf()),
             Err(e) => self.toast = Some(format!("Could not update project folders: {e}")),
         }
-    }
-
-    fn has_classes(&self) -> bool {
-        self.set.as_ref().is_some_and(|s| !s.classes.is_empty())
     }
 
     /// Class name in the active set (the id if the class was deleted or belongs to another project).
@@ -333,10 +334,11 @@ impl Notes {
 
     /// Set the class of a note; its colour becomes the class colour.
     fn assign(&mut self, id: u64, class: Option<String>) {
-        let color = class.as_deref().and_then(|c| self.set.as_ref()?.class(c)).map(|c| c.color);
+        // a class colours the box; back to "Note" = the note colour
+        let color = class.as_deref().and_then(|c| self.set.as_ref()?.class(c)).map_or(self.color, |c| c.color);
         if let Some(n) = self.note_mut(id) {
             n.class = class;
-            n.color = color.unwrap_or(n.color);
+            n.color = color;
             n.modified = notes::now();
         }
         self.save();
@@ -363,7 +365,9 @@ impl Notes {
         let ids: Vec<u64> = self.list.iter().filter(|n| score(n).is_some() && self.shown(n)).map(|n| n.id).collect();
         let Some(&id) = ids.iter().find(|&&i| Some(i) > self.sel).or(ids.first()) else { return false };
         self.sel = Some(id);
-        self.edit = Some(Edit { id, focus: false });
+        if !self.label {
+            self.open_edit(id, false, false, self.undo.len());
+        }
         if !self.show {
             self.show = true;
         }
@@ -417,31 +421,28 @@ impl Notes {
         let fr = Frame { rect, size, view, adj: adj.clone() };
         let ctx = ui.ctx().clone();
         if !self.label {
-            self.pick = None;
             self.hl = None;
         }
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
             let k = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-            if k(Key::N) {
-                self.set_tool(!self.tool, &ctx);
+            if k(Key::H) {
+                self.show = !self.show;
+                self.persist(&ctx);
             }
-            if self.label {
-                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
-                    self.undo(true);
-                } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-                    self.undo(false);
-                }
-                if k(Key::H) {
-                    self.show = !self.show;
-                    self.persist(&ctx);
-                }
-                if k(Key::Escape) {
-                    if self.pick.is_some() {
-                        self.close_pick(true);
-                    } else {
-                        self.label = false;
-                    }
+        }
+        if !typing && self.label {
+            let k = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+                self.undo(true);
+            } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+                self.undo(false);
+            }
+            if k(Key::Escape) {
+                if self.edit.is_some() {
+                    self.close_edit(true);
+                } else {
+                    self.label = false;
                 }
             }
             let sel = self.sel.and_then(|id| self.list.iter().find(|n| n.id == id)).map(|n| (n.id, n.kind, matches!(n.status, Status::Suggested { .. })));
@@ -454,18 +455,18 @@ impl Notes {
                     }
                 } else if suggested && k(Key::Enter) {
                     self.review(id, true);
+                } else if k(Key::Enter) {
+                    self.close_edit(false);
                 } else if kind == Kind::Rect {
                     let class = self.class_key(&ctx);
                     if class.is_some() {
-                        self.cur = class.clone().or(self.cur.take());
+                        self.choose(class.clone());
                         self.assign(id, class);
                     }
                 }
-            } else if self.label {
+            } else if let Some(c) = self.class_key(&ctx) {
                 // nothing selected: a class key picks the class of the next box
-                if let Some(c) = self.class_key(&ctx) {
-                    self.cur = Some(c);
-                }
+                self.choose(Some(c));
             }
             if k(Key::S) {
                 self.next_suggestion();
@@ -477,25 +478,20 @@ impl Notes {
         let action = origin.filter(|_| pressed && self.show).and_then(|o| self.actions.iter().find(|a| a.1.contains(o) || a.2.contains(o)).map(|a| (a.0, a.1.contains(o))));
         if let Some((id, accept)) = action {
             self.review(id, accept);
-        } else if pressed && resp.is_pointer_button_down_on() {
+        } else if pressed && resp.is_pointer_button_down_on() && self.label {
             if let Some(o) = origin.filter(|_| self.space.is_none()) {
-                self.close_pick(false);
                 // grips of the selected Rect resize it
                 let grip = self.grip(o);
                 let hit = if self.show { grip.map(|g| g.0).or_else(|| self.hit(o)) } else { None };
                 if self.edit.as_ref().is_some_and(|e| Some(e.id) != hit) {
-                    self.close_edit();
+                    self.close_edit(false);
                 }
                 let src = fr.to_source(o);
                 let inside = (0.0..=1.0).contains(&src.x) && (0.0..=1.0).contains(&src.y);
                 self.press = match (hit.and_then(|id| self.list.iter().find(|n| n.id == id)), grip) {
                     (Some(n), Some((_, x, y, _))) => Some(Press::Resize { id: n.id, x, y }),
                     (Some(n), None) => Some(Press::Move { id: n.id, start: src, orig: n.pos, moved: false }),
-                    (None, _) if self.label && inside && self.cur_class().is_none() => {
-                        self.toast = Some("Add a class first: pencil next to the project in the Label panel".into());
-                        None
-                    }
-                    (None, _) if (self.tool || self.label) && inside => Some(Press::Create { start: src }),
+                    (None, _) if inside => Some(Press::Create { start: src }),
                     (None, _) => None,
                 };
                 self.sel = hit;
@@ -533,13 +529,12 @@ impl Notes {
                     }
                     self.save();
                 }
-                Some(Press::Move { id, .. }) if self.label => {
-                    // click on a label: class picker (suggestions use their ✓ / ✕)
-                    if self.list.iter().any(|n| n.id == id && n.kind == Kind::Rect && score(n).is_none()) {
-                        self.pick = Some(Pick { id, filter: String::new(), new: false, hist: self.undo.len(), focus: true });
+                Some(Press::Move { id, .. }) => {
+                    // click on an annotation: its popover (suggestions use their ✓ / ✕)
+                    if self.list.iter().any(|n| n.id == id && score(n).is_none()) && self.edit.as_ref().is_none_or(|e| e.id != id) {
+                        self.open_edit(id, false, false, self.undo.len());
                     }
                 }
-                Some(Press::Move { id, .. }) => self.edit = Some(Edit { id, focus: false }),
                 Some(Press::Resize { id, .. }) => {
                     if let Some(n) = self.note_mut(id) {
                         let [a, b, c, d] = n.pos;
@@ -560,24 +555,18 @@ impl Notes {
                     } else {
                         (Kind::Pin, [start.x, start.y, start.x, start.y])
                     };
+                    // a box takes the current class ("Note" = none); a pin is always a note, text focused
                     let id = notes::next_id(&self.list);
-                    if self.label {
-                        // Label mode: boxes only, always with a class (no pins)
-                        if kind == Kind::Rect {
-                            let hist = self.undo.len();
-                            self.list.push(Note { class: self.cur_class(), ..Note::new(id, kind, pos, self.cur_color()) });
-                            self.save();
-                            self.sel = Some(id);
-                            self.show = true;
-                            self.pick = Some(Pick { id, filter: String::new(), new: true, hist, focus: true });
-                            self.labelled();
-                        }
-                    } else {
-                        self.list.push(Note::new(id, kind, pos, self.color));
-                        self.save();
-                        self.sel = Some(id);
-                        // with classes, keys pick the class: the text is one click away
-                        self.edit = Some(Edit { id, focus: kind == Kind::Pin || !self.has_classes() });
+                    let hist = self.undo.len();
+                    let class = if kind == Kind::Rect { self.cur_class() } else { None };
+                    let color = if class.is_some() { self.cur_color() } else { self.color };
+                    self.list.push(Note { class: class.clone(), ..Note::new(id, kind, pos, color) });
+                    self.save();
+                    self.sel = Some(id);
+                    self.show = true;
+                    self.open_edit(id, kind == Kind::Pin, true, hist);
+                    if class.is_some() {
+                        self.labelled();
                     }
                 }
                 None => {}
@@ -647,7 +636,7 @@ impl Notes {
                 }
             }
         }
-        if (self.tool || self.label) && resp.hovered() {
+        if self.label && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         if let Some(g) = grip {
@@ -656,7 +645,7 @@ impl Notes {
             ctx.set_cursor_icon(egui::CursorIcon::Move);
         }
         if let Some(id) = hover.filter(|_| grip.is_none()) {
-            if !(self.label && hover == self.sel) {
+            if self.label && hover != self.sel {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let del = if cfg!(target_os = "macos") { "⌫" } else { "Del" };
@@ -682,9 +671,10 @@ impl Notes {
         }
         self.frame = Some(fr);
         if self.label {
-            self.pick_ui(&ctx);
-        } else {
             self.popover(&ctx);
+        } else {
+            self.close_edit(false);
+            self.sel = None;
         }
     }
 
@@ -698,115 +688,9 @@ impl Notes {
         self.cur_class().and_then(|c| self.set.as_ref()?.class(&c).map(|c| c.color)).unwrap_or(self.color)
     }
 
-    /// Label mode's small class picker next to a box: type to filter, ↑↓ / class keys change,
-    /// Enter or a click elsewhere = done, Esc = remove a just-drawn box.
-    fn pick_ui(&mut self, ctx: &egui::Context) {
-        let Some(pk) = &mut self.pick else { return };
-        let (id, focus) = (pk.id, std::mem::take(&mut pk.focus));
-        let Some(set) = self.set.clone() else { return };
-        let Some(anchor) = self.hits.iter().find(|h| h.0 == id).and_then(|(_, h, _)| match h {
-            Hit::Poly(pts) => Some(pts.iter().fold(pos2(f32::NEG_INFINITY, f32::INFINITY), |a, p| pos2(a.x.max(p.x), a.y.min(p.y))) + vec2(10.0, 0.0)),
-            Hit::Pin(_) => None,
-        }) else {
-            return;
-        };
-        let cur = self.list.iter().find(|n| n.id == id).and_then(|n| n.class.clone());
-        let f = pk.filter.to_lowercase();
-        let shown: Vec<&notes::Class> = set.classes.iter().filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f)).collect();
-        let at = shown.iter().position(|c| Some(&c.id) == cur.as_ref());
-        let (mut choose, mut done, mut cancel) = (None, false, false);
-        // keys before the filter field sees them: ↑↓, Enter, Esc, digits (class keys, never filter text)
-        ctx.input_mut(|i| {
-            let step = i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as isize - i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
-            if step != 0 && !shown.is_empty() {
-                let j = at.map_or(0, |a| (a as isize + step).rem_euclid(shown.len() as isize) as usize);
-                choose = Some(shown[j].id.clone());
-            }
-            done = i.consume_key(Modifiers::NONE, Key::Enter);
-            cancel = i.key_pressed(Key::Escape);
-            i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.chars().all(|c| c.is_ascii_digit())));
-        });
-        if let Some(c) = set.classes.iter().find(|c| c.key.is_some_and(|k| k.is_ascii_digit()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::from_name(&c.key.unwrap().to_string()).unwrap()))) {
-            choose = Some(c.id.clone());
-        }
-        let mut room = ctx.content_rect();
-        room.max.x = self.panel_left.map_or(room.max.x, |x| x - 8.0);
-        room.min.y += 92.0;
-        room.max.y -= 28.0;
-        let pk = self.pick.as_mut().unwrap();
-        let before = pk.filter.clone();
-        let w = 196.0;
-        let area = egui::Area::new(Id::unique(("label_pick", id))).fixed_pos(anchor).order(egui::Order::Foreground).constrain_to(room).show(ctx, |ui| {
-            glass(10).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                ui.set_width(w);
-                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                let te = egui::Frame::new()
-                    .fill(Color32::from_black_alpha(60))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::symmetric(7, 4))
-                    .show(ui, |ui| ui.add(egui::TextEdit::singleline(&mut pk.filter).frame(egui::Frame::NONE).hint_text(format!("{}  Class…", ph::MAGNIFYING_GLASS)).desired_width(f32::INFINITY).font(FontId::proportional(12.0))))
-                    .inner;
-                if focus {
-                    te.request_focus();
-                }
-                ui.add_space(2.0);
-                if shown.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("No class matches").size(11.5).color(DIM));
-                }
-                for c in &shown {
-                    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
-                    let on = Some(&c.id) == cur.as_ref();
-                    if on || resp.hovered() {
-                        ui.painter().rect_filled(r, 6.0, if on { c32(c.color).gamma_multiply(0.32) } else { Color32::from_white_alpha(16) });
-                    }
-                    let p = ui.painter();
-                    p.circle_filled(pos2(r.left() + 11.0, r.center().y), 4.0, c32(c.color));
-                    let right = c.key.map_or(r.right() - 6.0, |k| {
-                        let g = p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE);
-                        keycap(p, pos2(r.right() - 6.0 - (g.size().x + 8.0).max(16.0), r.center().y), &k.to_string()) - (g.size().x + 8.0).max(16.0) - 6.0
-                    });
-                    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::WHITE);
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 24.0);
-                    let g = p.layout_job(job);
-                    p.galley(pos2(r.left() + 22.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
-                    if resp.clicked() {
-                        choose = Some(c.id.clone());
-                        done = true;
-                    }
-                }
-                // key hints
-                ui.add_space(2.0);
-                let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-                let p = ui.painter();
-                let mut x = r.left() + 4.0;
-                for (key, what) in [(ph::KEY_RETURN, "done"), ("esc", if pk.new { "remove" } else { "close" })] {
-                    x = keycap(p, pos2(x, r.center().y), key) + 4.0;
-                    x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 10.0;
-                }
-            });
-        });
-        let pk = self.pick.as_mut().unwrap();
-        if pk.filter != before {
-            // typing: the box takes the best match
-            let f = pk.filter.to_lowercase();
-            choose = choose.or_else(|| set.classes.iter().find(|c| c.name.to_lowercase().contains(&f)).map(|c| c.id.clone()));
-        }
-        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| !area.response.rect.contains(o)));
-        if let Some(c) = choose.filter(|c| Some(c) != cur.as_ref()) {
-            self.cur = Some(c.clone());
-            self.assign(id, Some(c));
-        }
-        if cancel {
-            self.close_pick(true);
-        } else if done || outside {
-            self.close_pick(false);
-        }
-    }
-
     fn popover(&mut self, ctx: &egui::Context) {
         let Some(e) = &mut self.edit else { return };
-        let (id, focus) = (e.id, std::mem::take(&mut e.focus));
+        let (id, focus, new) = (e.id, std::mem::take(&mut e.focus), e.new);
         let Some(anchor) = self.hits.iter().find(|h| h.0 == id).map(|(_, h, _)| match h {
             Hit::Pin(tip) => *tip + vec2(16.0, 0.0),
             Hit::Poly(pts) => pts.iter().fold(pos2(f32::NEG_INFINITY, f32::INFINITY), |a, p| pos2(a.x.max(p.x), a.y.min(p.y))) + vec2(10.0, 0.0),
@@ -815,7 +699,7 @@ impl Notes {
         };
         let Some(i) = self.list.iter().position(|n| n.id == id) else { return };
         let mut n = self.list[i].clone();
-        let (mut changed, mut close, mut delete) = (false, false, false);
+        let (mut changed, mut close, mut delete, mut cancel) = (false, false, false, false);
         let (mut class, mut review) = (None, None);
         let set = self.set.clone();
         let suggested = match &n.status {
@@ -837,7 +721,8 @@ impl Notes {
                 let (r, _) = ui.allocate_exact_size(vec2(iw, 42.0), Sense::hover());
                 let icon = if suggested.is_some() { ph::SPARKLE } else if n.kind == Kind::Pin { ph::MAP_PIN } else { ph::BOUNDING_BOX };
                 ui.painter().text(pos2(r.left() + 7.0, r.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(15.0), c32(n.color));
-                let title = if suggested.is_some() { "Suggestion" } else if n.kind == Kind::Pin { "Pin note" } else { "Region note" };
+                let class_name = n.class.as_deref().and_then(|c| set.as_ref()?.class(c)).map(|c| c.name.clone());
+                let title = if suggested.is_some() { "Suggestion".to_string() } else if n.kind == Kind::Pin { "Pin note".into() } else { class_name.unwrap_or_else(|| "Note box".into()) };
                 let t = ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, title, semibold(13.0), Color32::WHITE);
                 if let Some((score, model)) = &suggested {
                     let g = ui.painter().layout_no_wrap(format!("{:.0}%", score * 100.0), FontId::proportional(11.0), Color32::from_gray(210));
@@ -846,41 +731,43 @@ impl Notes {
                     ui.painter().galley(b.center() - g.size() / 2.0, g, Color32::WHITE);
                     ui.interact(b, Id::unique("note_score"), Sense::hover()).on_hover_text(format!("Detector confidence · {model}"));
                 }
-                let del = if cfg!(target_os = "macos") { "Delete note (⌫)" } else { "Delete note (Del)" };
+                let del = if cfg!(target_os = "macos") { "Delete (⌫)" } else { "Delete (Del)" };
                 if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, del).clicked() {
                     delete = true;
                 }
-                if ui.input(|i| i.key_pressed(Key::Escape)) || ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
+                // Esc while typing (otherwise the canvas has it): close; a just-drawn note goes away
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    cancel = new;
+                    close = true;
+                }
+                if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
                     close = true;
                 }
 
-                // class (Rect only)
-                if n.kind == Kind::Rect {
+                // class chips (boxes, when the project has classes): "Note" + the classes
+                if let Some(s) = set.as_ref().filter(|s| n.kind == Kind::Rect && !s.classes.is_empty()) {
                     caption(ui, "Class");
-                    match &set {
-                        Some(s) if !s.classes.is_empty() => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                                for c in &s.classes {
-                                    let on = n.class.as_deref() == Some(c.id.as_str());
-                                    if chip(ui, c, on).clicked() {
-                                        class = Some((!on).then(|| c.id.clone()));
-                                    }
-                                }
-                            });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        let plain = notes::Class { id: String::new(), name: "Note".into(), color: self.color, key: None };
+                        if chip(ui, &plain, n.class.is_none()).on_hover_text("Plain note: not used for training").clicked() {
+                            class = Some(None);
                         }
-                        Some(_) => hint(ui, "This project has no classes yet. Add them in the Notes panel.", 0.0),
-                        None => hint(ui, "Choose a label project in the Notes panel to classify this region.", 0.0),
-                    }
+                        for c in &s.classes {
+                            if chip(ui, c, n.class.as_deref() == Some(c.id.as_str())).clicked() {
+                                class = Some(Some(c.id.clone()));
+                            }
+                        }
+                    });
                 }
 
                 // text
-                caption(ui, "Note");
+                caption(ui, if n.kind == Kind::Pin { "Note" } else { "Note (optional)" });
                 let te = egui::Frame::new()
                     .fill(Color32::from_black_alpha(60))
                     .corner_radius(6)
                     .inner_margin(egui::Margin::symmetric(8, 6))
-                    .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut n.text).frame(egui::Frame::NONE).hint_text("Describe what's abnormal…").desired_rows(3).desired_width(f32::INFINITY)))
+                    .show(ui, |ui| ui.add(egui::TextEdit::multiline(&mut n.text).frame(egui::Frame::NONE).hint_text("Add a note…").desired_rows(if n.kind == Kind::Pin { 3 } else { 2 }).desired_width(f32::INFINITY)))
                     .inner;
                 if focus {
                     te.request_focus();
@@ -929,7 +816,8 @@ impl Notes {
             return;
         }
         if let Some(c) = class {
-            n.color = c.as_deref().and_then(|c| set.as_ref()?.class(c)).map_or(n.color, |c| c.color);
+            n.color = c.as_deref().and_then(|c| set.as_ref()?.class(c)).map_or(self.color, |c| c.color);
+            self.choose(c.clone());
             n.class = c;
             changed = true;
         } else if changed && n.color != self.list[i].color {
@@ -942,41 +830,22 @@ impl Notes {
             self.save();
         }
         if close {
-            self.close_edit();
+            self.close_edit(cancel);
         }
         if let Some(accept) = review {
             self.review(id, accept);
         }
     }
 
-    fn set_tool(&mut self, on: bool, ctx: &egui::Context) {
-        self.tool = on;
-        if on && !self.show {
-            self.show = true;
-            self.persist(ctx);
-        }
-    }
-
     // --- chrome ----------------------------------------------------------------
 
-    /// Toolbar buttons (inside the toolbar's horizontal layout).
-    pub fn toolbar(&mut self, ui: &mut Ui) {
-        if tool(ui, ph::MAP_PIN_PLUS, self.tool, "Note: click to pin, drag for a region (N)").clicked() {
-            self.set_tool(!self.tool, ui.ctx());
-        }
-        if tool(ui, ph::LIST_BULLETS, self.panel, "Notes list").clicked() {
-            self.panel = !self.panel;
-            self.persist(ui.ctx());
-        }
-    }
-
-    /// Notes list panel (if open; in Label mode the label panel instead), `right_inset` = space
-    /// taken on the right by other panels. Returns a view (zoom, offset) to centre on a clicked note.
+    /// Annotate panel (while Annotate mode is on), `right_inset` = space taken on the right by
+    /// other panels. Returns a view (zoom, offset) to centre on a clicked annotation.
     pub fn panel(&mut self, ui: &mut Ui, full: Rect, right_inset: f32, folder: &[PathBuf], ai: &mut crate::ai::Studio) -> Option<(f32, Vec2)> {
         let jump = self.jump.take();
         self.panel_left = None;
         self.hl = None;
-        if !self.panel && !self.label {
+        if !self.label {
             return jump;
         }
         let ctx = ui.ctx().clone();
@@ -991,76 +860,65 @@ impl Notes {
                 ui.set_width(PANEL_W);
                 ui.set_max_height(max_h);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                self.header_ui(ui, folder);
+                self.header_ui(ui);
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     self.project_ui(ui);
                     if self.labels {
                         self.labels_ui(ui);
-                    } else if self.label {
+                    } else {
                         self.classes_ui(ui, folder);
-                    } else {
-                        self.progress_ui(ui, folder);
                     }
-                    if self.label {
-                        focus = self.list_ui(ui);
-                        self.suggest_ui(ui, ai);
-                    } else {
-                        self.review_ui(ui);
-                        focus = self.list_ui(ui);
-                    }
-                    ui.add_space(6.0);
+                    focus = self.list_ui(ui);
+                    self.suggest_ui(ui, ai);
+                    self.export_ui(ui, folder);
                 });
             });
         });
         focus.or(jump)
     }
 
-    /// "Notes  3" + show/hide, export, close (Adjustments header metrics).
-    fn header_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
+    /// "Annotate  3" + show/hide (H), leave (Esc) (Adjustments header metrics).
+    fn header_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 44.0), Sense::hover());
         let b = |k: f32| Rect::from_center_size(pos2(r.right() - PAD - 10.0 - k * 28.0, r.center().y), vec2(24.0, 24.0));
-        if self.label {
-            let p = ui.painter();
-            p.text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::BOUNDING_BOX, FontId::proportional(15.0), BLUE);
-            let t = p.text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Label", semibold(13.0), Color32::WHITE);
-            p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| n.is_label()).count().to_string(), FontId::proportional(11.5), DIM);
-            if adjust::icon_button(ui, b(0.0), ph::X, "Leave Label mode (Esc)").clicked() {
-                self.label = false;
-            }
-            let (eye, tip) = if self.show { (ph::EYE, "Hide labels (H)") } else { (ph::EYE_SLASH, "Show labels (H)") };
-            if adjust::icon_button(ui, b(1.0), eye, tip).clicked() {
-                self.show = !self.show;
-                self.persist(&ctx);
-            }
-            return;
+        let p = ui.painter();
+        p.text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::BOUNDING_BOX, FontId::proportional(15.0), BLUE);
+        let t = p.text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Annotate", semibold(13.0), Color32::WHITE);
+        p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| n.status != Status::Rejected).count().to_string(), FontId::proportional(11.5), DIM);
+        if adjust::icon_button(ui, b(0.0), ph::X, "Leave Annotate (Esc)").clicked() {
+            self.label = false;
         }
-        let t = ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Notes", semibold(13.0), Color32::WHITE);
-        let shown = self.list.iter().filter(|n| n.status != Status::Rejected).count();
-        ui.painter().text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown.to_string(), FontId::proportional(11.5), DIM);
-        if adjust::icon_button(ui, b(0.0), ph::X, "Close").clicked() {
-            self.panel = false;
-            self.persist(&ctx);
-        }
-        let ex = adjust::icon_button(ui, b(1.0), ph::EXPORT, "Export this folder's notes");
-        egui::Popup::menu(&ex).show(|ui| {
-            for (label, ext) in [("Export folder notes as CSV…", "csv"), ("Export folder notes as JSON…", "json")] {
-                if ui.button(label).clicked() {
-                    self.export(folder, ext);
-                }
-            }
-        });
-        let (eye, tip) = if self.show { (ph::EYE, "Hide notes on image") } else { (ph::EYE_SLASH, "Show notes on image") };
-        if adjust::icon_button(ui, b(2.0), eye, tip).clicked() {
+        let (eye, tip) = if self.show { (ph::EYE, "Hide annotations (H)") } else { (ph::EYE_SLASH, "Show annotations (H)") };
+        if adjust::icon_button(ui, b(1.0), eye, tip).clicked() {
             self.show = !self.show;
             self.persist(&ctx);
         }
     }
 
-    /// Label project: [name ⇅] + (like Presets), pencil = edit classes, empty state.
+    /// Footer: export this folder's annotations (CSV / JSON with GPS, as before).
+    fn export_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
+        ui.add_space(4.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 32.0), Sense::click());
+        ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, Color32::from_white_alpha(14)));
+        if resp.hovered() {
+            ui.painter().rect_filled(r.shrink2(vec2(PAD - 6.0, 3.0)), 6.0, Color32::from_white_alpha(12));
+        }
+        ui.painter().text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::EXPORT, FontId::proportional(13.0), DIM);
+        ui.painter().text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Export folder annotations…", FontId::proportional(11.5), Color32::from_gray(200));
+        egui::Popup::menu(&resp).show(|ui| {
+            for (label, ext) in [("As CSV (with GPS)…", "csv"), ("As JSON…", "json")] {
+                if ui.button(label).clicked() {
+                    self.export(folder, ext);
+                }
+            }
+        });
+    }
+
+    /// Project: [name ⇅] + (like Presets), pencil = edit classes.
     fn project_ui(&mut self, ui: &mut Ui) {
-        let bar = section(ui, "Label project");
+        let bar = section(ui, "Project");
         if self.set.is_some() {
             let (icon, tip) = if self.labels { (ph::CHECK, "Done editing classes") } else { (ph::PENCIL_SIMPLE, "Edit classes") };
             if adjust::icon_button(ui, Rect::from_center_size(pos2(bar.right() - PAD - 10.0, bar.center().y), vec2(24.0, 24.0)), icon, tip).clicked() {
@@ -1083,11 +941,22 @@ impl Notes {
                 }
             }
         });
-        let plus = adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(24.0, 24.0)), ph::PLUS, "New label project…");
+        let plus = adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(24.0, 24.0)), ph::PLUS, "New project…");
+        self.new_project_menu(&plus);
+        if let Some(name) = pick {
+            match notes::load_project(&name).and_then(|s| notes::set_active_project(&name).map(|_| s)) {
+                Ok(s) => self.set = Some(s),
+                Err(e) => self.toast = Some(format!("Could not open project {name}: {e}")),
+            }
+        }
+    }
+
+    /// "New project" form under `resp` (name, start from the Power pole template); creates and activates it.
+    fn new_project_menu(&mut self, resp: &egui::Response) {
         let mut create = None;
-        egui::Popup::menu(&plus).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        egui::Popup::menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(230.0);
-            ui.label(egui::RichText::new("New label project").font(semibold(12.5)));
+            ui.label(egui::RichText::new("New project").font(semibold(12.5)));
             ui.add_space(6.0);
             let (name, template) = &mut self.new_project;
             let te = ui.add(egui::TextEdit::singleline(name).hint_text("e.g. Power poles – Customer A").margin(vec2(8.0, 5.0)).desired_width(230.0));
@@ -1101,22 +970,6 @@ impl Notes {
                 ui.close();
             }
         });
-        if let Some(name) = pick {
-            match notes::load_project(&name).and_then(|s| notes::set_active_project(&name).map(|_| s)) {
-                Ok(s) => self.set = Some(s),
-                Err(e) => self.toast = Some(format!("Could not open project {name}: {e}")),
-            }
-        }
-        if self.set.is_none() {
-            hint(ui, "No label project yet. A project holds the defect classes you label and train on.", PAD);
-            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
-            if pill(ui, Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD, r.bottom())), "Start from the Power pole template", Color32::from_white_alpha(28), true).clicked() {
-                let names = notes::list_projects();
-                let name = (1..).map(|i| if i == 1 { "Power pole".to_string() } else { format!("Power pole {i}") }).find(|n| !names.contains(n)).unwrap();
-                create = Some((name, true));
-            }
-            ui.add_space(10.0);
-        }
         if let Some((name, template)) = create {
             if notes::list_projects().contains(&name) {
                 self.toast = Some(format!("A project named {name} already exists"));
@@ -1217,51 +1070,36 @@ impl Notes {
         }
     }
 
-    /// Per class: dot, name, n/100, thin bar (labels in this folder vs the training minimum).
-    fn progress_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
-        let Some(set) = self.set.clone() else { return };
-        let bar = section(ui, "Training labels");
-        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this folder · min {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
-        if set.classes.is_empty() {
-            hint(ui, "This project has no classes yet. Use the pencil above to add them.", PAD);
-            return;
+    /// Classes: the built-in "Note" (plain notes, never trained on), then the project's classes:
+    /// dot, name, key, count in this image, project total / 100 (thin bar).
+    /// Click = class of the next box (and of the selected box).
+    fn classes_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
+        let set = self.set.clone();
+        let bar = section(ui, "Classes");
+        if set.is_some() {
+            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("image · project / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
         }
-        let counts = self.folder_counts(folder);
-        for c in &set.classes {
-            let n = counts.get(&c.id).copied().unwrap_or(0);
-            let done = n >= notes::MIN_PER_CLASS;
-            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 27.0), Sense::hover());
-            let (x0, x1, y) = (r.left() + PAD, r.right() - PAD, r.top() + 11.0);
-            let p = ui.painter();
-            p.circle_filled(pos2(x0 + 4.0, y), 4.0, c32(c.color));
-            let count = p.text(pos2(x1, y), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(11.0), if done { Color32::from_rgb(48, 209, 88) } else { DIM });
-            let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), semibold(11.5), Color32::from_gray(235));
-            job.wrap = egui::text::TextWrapping::truncate_at_width(count.left() - x0 - 22.0);
-            let g = p.layout_job(job);
-            p.galley(pos2(x0 + 14.0, y - g.size().y / 2.0), g, Color32::WHITE);
-            let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 6.0), pos2(x1, r.bottom() - 4.0));
-            p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
-            let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
-            if f > 0.0 {
-                p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { Color32::from_rgb(48, 209, 88) } else { c32(c.color) });
+        let cur = self.cur_class();
+        let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
+        if self.note_row(ui, cur.is_none()) {
+            self.choose(None);
+            if let Some(id) = sel {
+                self.assign(id, None);
             }
         }
-        ui.add_space(6.0);
-    }
-
-    /// Label mode classes: dot, name, key, count in this image, project total / 100 (thin bar).
-    /// Click = class of the next box (and of the selected label).
-    fn classes_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
-        let Some(set) = self.set.clone() else { return };
-        let bar = section(ui, "Classes");
-        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("image · project / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
+        let Some(set) = set else {
+            hint(ui, "Boxes are plain notes. A project adds defect classes for AI training.", PAD);
+            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
+            let resp = pill(ui, Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD, r.bottom())), "New project…", Color32::from_white_alpha(28), true);
+            self.new_project_menu(&resp);
+            ui.add_space(10.0);
+            return;
+        };
         if set.classes.is_empty() {
             hint(ui, "No classes yet. Use the pencil above to add the defect types to label.", PAD);
             return;
         }
         let total = self.project_counts(&set, folder);
-        let cur = self.cur_class();
-        let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
         for c in &set.classes {
             let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
             let n = total.get(&c.id).copied().unwrap_or(0);
@@ -1308,6 +1146,51 @@ impl Notes {
             }
         }
         ui.add_space(6.0);
+    }
+
+    /// The "Note" row: note-colour dot (click = colour), count of plain notes here. True = row clicked.
+    fn note_row(&mut self, ui: &mut Ui, on: bool) -> bool {
+        let here = self.list.iter().filter(|n| n.class.is_none() && n.status == Status::Manual).count();
+        let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
+        let r = row.shrink2(vec2(PAD - 6.0, 1.0));
+        if on || resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if on { 26 } else { 12 }));
+        }
+        let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
+        // colour dot: palette + custom picker, as the old note popover
+        let sw = Rect::from_center_size(pos2(x0 + 4.0, y), vec2(16.0, 16.0));
+        let dot = ui.interact(sw, Id::unique("note_colour"), Sense::click()).on_hover_text("Note colour");
+        ui.painter().circle(sw.center(), 4.5, c32(self.color), Stroke::new(1.0, Color32::from_white_alpha(if dot.hovered() { 200 } else { 0 })));
+        let mut col = None;
+        egui::Popup::menu(&dot).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (name, p) in notes::PALETTE {
+                    if swatch(ui, p, self.color == p).on_hover_text(name).clicked() {
+                        col = Some(p);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let mut c = c32(self.color);
+            if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
+                col = Some(c.to_array());
+            }
+        });
+        if let Some(c) = col {
+            self.color = c;
+            self.persist(ui.ctx());
+        }
+        let p = ui.painter();
+        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, "Note", if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
+        let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
+        let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
+        if here > 0 {
+            p.rect_filled(cnt, 9.0, c32(self.color).gamma_multiply(0.35));
+        }
+        p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
+        p.text(pos2(x0 + 14.0, r.bottom() - 8.0), Align2::LEFT_CENTER, "pins and plain boxes · not used for training", FontId::proportional(10.0), DIM);
+        resp.on_hover_text(format!("{here} plain notes in this image")).clicked()
     }
 
     /// Labels per class over the project's folders and the open folder (cached note files).
@@ -1391,38 +1274,11 @@ impl Notes {
         ui.add_space(4.0);
     }
 
-    /// Suggestions waiting on this image: count, Review, key hints.
-    fn review_ui(&mut self, ui: &mut Ui) {
-        let k = self.list.iter().filter(|n| score(n).is_some()).count();
-        if k == 0 {
-            return;
-        }
-        ui.add_space(4.0);
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 62.0), Sense::hover());
-        let card = r.shrink2(vec2(PAD - 4.0, 0.0));
-        ui.painter().rect(card, 10.0, Color32::from_rgba_unmultiplied(10, 132, 255, 34), Stroke::new(1.0, Color32::from_rgba_unmultiplied(10, 132, 255, 90)), egui::StrokeKind::Inside);
-        let y = card.top() + 19.0;
-        ui.painter().text(pos2(card.left() + 16.0, y), Align2::CENTER_CENTER, ph::SPARKLE, FontId::proportional(14.0), BLUE);
-        ui.painter().text(pos2(card.left() + 30.0, y), Align2::LEFT_CENTER, format!("{k} suggestion{} to review", if k == 1 { "" } else { "s" }), semibold(12.0), Color32::WHITE);
-        if pill(ui, Rect::from_center_size(pos2(card.right() - 38.0, y), vec2(60.0, 22.0)), "Review", BLUE, true).on_hover_text("Next suggestion (S)").clicked() {
-            self.next_suggestion();
-        }
-        let p = ui.painter();
-        let mut x = card.left() + 12.0;
-        let del = if cfg!(target_os = "macos") { ph::BACKSPACE } else { "Del" };
-        for (key, what) in [("S", "next"), (ph::KEY_RETURN, "accept"), (del, "reject")] {
-            x = keycap(p, pos2(x, card.bottom() - 15.0), key) + 5.0;
-            x = p.text(pos2(x, card.bottom() - 15.0), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 12.0;
-        }
-        ui.add_space(4.0);
-    }
-
     /// Notes of this image (click = centre and zoom on it).
     fn list_ui(&mut self, ui: &mut Ui) -> Option<(f32, Vec2)> {
-        section(ui, if self.label { "Labels in this image" } else { "On this image" });
+        section(ui, "Annotations in this image");
         if !self.list.iter().any(|n| self.shown(n)) {
-            let t = if self.label { "No labels yet. Drag on the image to draw a box." } else { "No notes yet. Press N, then click to pin a point or drag a region." };
-            hint(ui, t, PAD);
+            hint(ui, "Nothing yet. Drag a box, or click to pin a note.", PAD);
             return None;
         }
         let ctx = ui.ctx().clone();
@@ -1445,7 +1301,7 @@ impl Notes {
             };
             let (t, col) = match self.label(&n) {
                 Some(t) => (t, Color32::from_gray(230)),
-                None => ("Untitled".to_string(), Color32::from_gray(120)),
+                None => ((if n.kind == Kind::Pin { "Pin note" } else { "Note" }).to_string(), Color32::from_gray(150)),
             };
             let mut job = egui::text::LayoutJob::simple_singleline(t, FontId::proportional(12.0), col);
             job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 38.0);
@@ -1783,7 +1639,7 @@ mod tests {
     }
 
     #[test]
-    fn label_mode() {
+    fn annotate_mode() {
         let mut r = rig("/nonexistent/notes-ui-label.IIQ");
         let set = notes::power_pole_template();
         let (c1, c2) = (set.classes[0].id.clone(), set.classes[1].id.clone());
@@ -1796,12 +1652,16 @@ mod tests {
         r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0));
         assert_eq!(r.notes.list.len(), 1);
         assert_eq!((r.notes.list[0].kind, r.notes.list[0].pos, r.notes.list[0].class.as_ref()), (Kind::Rect, [0.125, 0.2, 0.375, 0.4], Some(&c1)));
-        assert!(r.notes.pick.as_ref().is_some_and(|p| p.new));
+        assert!(r.notes.edit.as_ref().is_some_and(|e| e.new && !e.focus));
         r.key(Key::Enter);
-        assert!(r.notes.pick.is_none());
-        // a click without a drag: no pin in Label mode
+        assert!(r.notes.edit.is_none());
+        // a click without a drag: a pin note, text focused; typing goes to it; Esc removes the new pin
         r.drag(pos2(600.0, 500.0), pos2(600.0, 500.0));
-        assert_eq!(r.notes.list.len(), 1);
+        assert_eq!((r.notes.list.len(), r.notes.list[1].kind, r.notes.list[1].class.as_ref()), (2, Kind::Pin, None));
+        r.frame(vec![Event::Text("pole 12".into())]);
+        assert_eq!(r.notes.list[1].text, "pole 12");
+        r.key(Key::Escape);
+        assert_eq!((r.notes.list.len(), r.notes.undo.len(), r.notes.label), (1, 1, true));
 
         // draw, Esc in the picker = the box is gone (and no undo step left behind)
         r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
@@ -1838,20 +1698,31 @@ mod tests {
         assert_eq!(r.notes.list.len(), 1);
 
         // Space: held = the canvas pans (no box), tapped = fit / 100 %
+        let k = r.notes.list.len();
         let space = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
         r.frame(vec![space(true)]);
         assert!(!r.notes.owns_pointer());
         r.drag(pos2(100.0, 400.0), pos2(200.0, 500.0));
-        assert_eq!(r.notes.list.len(), 1);
+        assert_eq!(r.notes.list.len(), k);
         r.frame(vec![space(false)]);
         assert!(!r.tap && r.notes.owns_pointer()); // it panned: not a tap
         r.frame(vec![space(true)]);
         r.frame(vec![space(false)]);
         assert!(r.tap);
 
-        // Esc (no picker) leaves Label mode
+        // "Note" chosen explicitly: the next box is a plain note in the note colour
+        r.notes.choose(None);
+        r.drag(pos2(100.0, 400.0), pos2(200.0, 500.0));
+        let n = r.notes.list.last().unwrap();
+        assert_eq!((n.kind, n.class.as_ref(), n.color, n.is_label()), (Kind::Rect, None, r.notes.color, false));
+        r.key(Key::Enter);
+
+        // Esc (no popover) leaves Annotate mode; outside it a drag draws nothing (the canvas pans)
         r.key(Key::Escape);
-        assert!(!r.notes.label);
+        assert!(!r.notes.label && !r.notes.owns_pointer());
+        let k = r.notes.list.len();
+        r.drag(pos2(500.0, 100.0), pos2(600.0, 200.0));
+        assert_eq!(r.notes.list.len(), k);
         r.notes.list.clear();
         r.notes.save();
     }
@@ -1861,8 +1732,7 @@ mod tests {
         let mut r = rig("/nonexistent/notes-ui-test.IIQ");
         r.notes.set = None;
         r.notes.list.clear();
-        r.key(Key::N); // tool on
-        assert!(r.notes.tool);
+        r.notes.label = true; // Annotate (N is app.rs's)
         r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0)); // click -> pin
         assert_eq!(r.notes.list.len(), 1);
         assert_eq!((r.notes.list[0].kind, r.notes.list[0].pos), (notes::Kind::Pin, [0.5, 0.5, 0.5, 0.5]));
@@ -1870,9 +1740,9 @@ mod tests {
         assert_eq!(r.notes.list[0].text, "crack");
         r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0)); // drag -> rect
         assert_eq!(r.notes.list.len(), 2);
-        assert_eq!((r.notes.list[1].kind, r.notes.list[1].pos), (notes::Kind::Rect, [0.125, 0.2, 0.375, 0.4]));
-        r.key(Key::N); // tool off (popover text not focused after the click away)
-        r.key(Key::Escape); // close the region's popover (it covers the pin)
+        // no project: a box is a plain note
+        assert_eq!((r.notes.list[1].kind, r.notes.list[1].pos, r.notes.list[1].class.as_ref()), (notes::Kind::Rect, [0.125, 0.2, 0.375, 0.4], None));
+        r.key(Key::Enter); // close the box's popover (it covers the pin)
         r.drag(pos2(400.0, 285.0), pos2(500.0, 285.0)); // grab the pin head and move it
         assert_eq!(r.notes.list[0].pos, [0.625, 0.5, 0.625, 0.5]);
         assert_eq!(r.notes.sel, Some(r.notes.list[0].id));
@@ -1886,6 +1756,7 @@ mod tests {
     fn classes_and_suggestions() {
         let mut r = rig("/nonexistent/notes-ui-classes.IIQ");
         r.notes.set = Some(notes::power_pole_template());
+        r.notes.label = true;
         r.frame(vec![]); // loads (empty) notes for the test image
         let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
         r.notes.list = vec![Note::new(1, Kind::Rect, [0.5, 0.5, 0.7, 0.7], [0; 4]), sugg(2, 0.9), sugg(3, 0.6), sugg(4, 0.5)];

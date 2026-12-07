@@ -280,7 +280,7 @@ impl Studio {
         if self.set.is_some() {
             return false;
         }
-        kit::empty(ui, icon, "No project yet", "Create a project in the sidebar, then add its defect classes in Label mode (L).");
+        kit::empty(ui, icon, "No project yet", "Create a project in the sidebar, then add its defect classes in Annotate (N).");
         true
     }
 
@@ -362,7 +362,7 @@ impl Studio {
         });
         kit::group(ui, |ui| {
             if set.classes.is_empty() {
-                kit::note(ui, ph::INFO, "No classes yet: add them in Label mode (Start labelling).", DIM);
+                kit::note(ui, ph::INFO, "No classes yet: add them in Annotate (Start labelling).", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -861,7 +861,7 @@ impl Studio {
         ui.add_space(6.0);
         kit::group(ui, |ui| {
             if with.is_empty() {
-                kit::note(ui, ph::INFO, "Nothing to review. Run the model, then accept or reject its boxes in Label mode.", DIM);
+                kit::note(ui, ph::INFO, "Nothing to review. Run the model, then accept or reject its boxes in Annotate (N).", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 0.0;
