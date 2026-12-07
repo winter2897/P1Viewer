@@ -329,6 +329,11 @@ impl Studio {
         self.jobs.insert(J::Versions, spawn(ctx, move |tx, _| tx.send(Msg::Versions(dataset::versions(&datasets_dir(&p))))));
     }
 
+    /// A training run or a detection is working (project rename / delete must wait).
+    pub fn busy(&self) -> bool {
+        self.jobs.contains_key(&J::Train) || self.jobs.contains_key(&J::Detect) || self.jobs.contains_key(&J::Pack)
+    }
+
     /// The model Suggest and Find run (`active_model`), for the Annotate panel.
     pub fn model(&self) -> Option<&PathBuf> {
         self.active_model()
@@ -772,8 +777,9 @@ pub enum NextStep {
 /// Lowest score `suggest` keeps.
 pub const SUGGEST_MIN: f32 = 0.05;
 
-fn datasets_dir(project: &str) -> PathBuf {
-    iiq::user_dir(false).join("datasets").join(project)
+/// `<user_dir>/datasets/<project>`, named like the models folder (`train::dir_name`).
+pub fn datasets_dir(project: &str) -> PathBuf {
+    iiq::user_dir(false).join("datasets").join(train::dir_name(project))
 }
 
 /// `<root>/<stamp>`, or `<stamp>-2…` if taken (two versions in one minute).

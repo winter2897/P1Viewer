@@ -1019,7 +1019,7 @@ impl Notes {
     /// Rename the active project, and the model / dataset folders named after it.
     fn rename_project(&mut self, old: &str, new: &str) {
         let res = notes::rename_project(old, new).and_then(|_| {
-            let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), iiq::user_dir(false).join("datasets").join(n)];
+            let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), crate::ai::datasets_dir(n)];
             for (a, b) in dirs(old).into_iter().zip(dirs(new)) {
                 if a.exists() && !b.exists() {
                     std::fs::rename(a, b)?;
@@ -1050,7 +1050,7 @@ impl Notes {
             }
             (self.cache, self.path) = (HashMap::new(), None); // reload the open image
         }
-        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), iiq::user_dir(false).join("datasets").join(name), backup].into_iter().filter(|p| p.exists()).collect();
+        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), crate::ai::datasets_dir(name), backup].into_iter().filter(|p| p.exists()).collect();
         match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
             Ok(()) => {
                 (self.set, self.labels) = (None, false);
