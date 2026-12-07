@@ -119,6 +119,8 @@ enum Msg {
     /// A model that failed to load, with the raw error.
     Broken(PathBuf, String),
     Saved(PathBuf),
+    /// Bytes in the training tools folder.
+    EnvSize(u64),
     /// Dataset or model export / import finished: the message, and an imported version to train on.
     Packed(Result<String, String>, Option<PathBuf>),
     /// Banner text and its raw detail (an import that needs the user's attention).
@@ -210,6 +212,8 @@ pub struct Studio {
     files: Vec<FileInfo>,
     health: Health,
     env: Option<train::EnvState>,
+    /// Size of the training tools folder (`train::env_dir`), 0 = not installed.
+    env_bytes: Option<u64>,
     versions: Vec<dataset::Version>,
     /// The dataset version Train uses; None = the current labels (a new version if they changed).
     train_on: Option<PathBuf>,
@@ -256,6 +260,7 @@ impl Studio {
             files: Vec::new(),
             health: Health::default(),
             env: None,
+            env_bytes: None,
             versions: Vec::new(),
             train_on: None,
             curve: Vec::new(),
@@ -292,7 +297,10 @@ impl Studio {
     fn refresh(&mut self, ctx: &egui::Context) {
         self.reload(ctx);
         if !self.jobs.contains_key(&J::Train) && !self.jobs.contains_key(&J::Install) {
-            self.jobs.insert(J::Env, spawn(ctx, |tx, _| tx.send(Msg::Env(train::env_state()))));
+            self.jobs.insert(J::Env, spawn(ctx, |tx, _| {
+                tx.send(Msg::Env(train::env_state()));
+                tx.send(Msg::EnvSize(dir_size(&train::env_dir())));
+            }));
         }
         self.list_models(ctx);
         self.list_versions(ctx);
@@ -401,6 +409,7 @@ impl Studio {
                     }
                 }
                 Msg::Env(s) => self.env = Some(s),
+                Msg::EnvSize(b) => self.env_bytes = Some(b),
                 Msg::Versions(v) => self.versions = v,
                 Msg::Banner(m, raw) => self.msg = Some((m, raw)),
                 Msg::Packed(r, version) => {
@@ -605,6 +614,7 @@ impl Studio {
             let t2 = tx.clone();
             let r = train::install_env(&move |s: &str, p| t2.progress(p, format!("Installing training tools · {s}")), cancel);
             tx.send(Msg::Env(train::env_state()));
+            tx.send(Msg::EnvSize(dir_size(&train::env_dir())));
             match r {
                 Ok(()) => tx.send(Msg::Packed(Ok("Training tools installed".into()), None)),
                 Err(_) if cancel.load(Ordering::Relaxed) => {}
@@ -858,9 +868,29 @@ impl Studio {
         if let Err(e) = trash::delete(p) {
             self.msg = Some((format!("Couldn't move it to the {TRASH}."), e.to_string()));
         }
+        if p == train::env_dir() {
+            (self.env, self.env_bytes) = (None, None);
+            self.refresh(ctx); // shows "Install training tools" again
+        }
         self.list_models(ctx);
         self.list_versions(ctx);
     }
+}
+
+/// Bytes under `dir` (symlinks not followed); 0 if it doesn't exist.
+fn dir_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => stack.push(e.path()),
+                Ok(m) => total += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    total
 }
 
 /// Changes since the in-use model's dataset version (all 0 = that version is unknown here).

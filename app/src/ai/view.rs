@@ -597,6 +597,32 @@ impl Studio {
             self.gen += 1; // the fingerprint Retrain compares depends on it
         }
         self.versions_list(ui, busy);
+        self.tools_row(ui, busy);
+    }
+
+    /// "Training tools · 1.7 GB · Show in Finder · Remove…" (once installed).
+    fn tools_row(&mut self, ui: &mut Ui, busy: bool) {
+        let Some(bytes) = self.env_bytes.filter(|&b| b > 0) else { return };
+        let installing = matches!(self.env, Some(train::EnvState::Installing)) || self.running(J::Install).is_some();
+        let blocked = if busy {
+            Some("Wait for training to finish")
+        } else if installing {
+            Some("Wait for the install to finish")
+        } else {
+            None
+        };
+        let (mut show, mut remove) = (false, false);
+        kit::section(ui, "Training tools", |ui| {
+            remove = kit::button(ui, ph::TRASH, "Remove…", Kind::Secondary, blocked);
+            show = kit::button(ui, ph::FOLDER_OPEN, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }, Kind::Secondary, None);
+            ui.label(RichText::new(format!("{}  ·  Python, PyTorch, RF-DETR. Only needed to train.", size(bytes))).size(11.0).color(DIM));
+        });
+        if show {
+            reveal(&train::env_dir());
+        }
+        if remove {
+            self.confirm_delete = Some(train::env_dir());
+        }
     }
 
     /// Details' "Start from": RF-DETR base, the model in use, or a model file of the same size.
@@ -848,7 +874,12 @@ impl Studio {
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
         let Some(p) = self.confirm_delete.clone() else { return };
-        let (title, body) = if p.is_dir() {
+        let (title, body) = if p == train::env_dir() {
+            (
+                format!("Move the training tools ({}) to the {TRASH}?", size(self.env_bytes.unwrap_or(0))),
+                "Projects, labels, datasets and models stay, and Suggest / Find keep working. Training needs them installed again (≈ 1 GB download).".to_string(),
+            )
+        } else if p.is_dir() {
             (format!("Move dataset version “{}” to the {TRASH}?", pretty(&name_of(&p))), "Models trained from it keep working.".to_string())
         } else {
             (format!("Move model “{}” to the {TRASH}?", stem(&p)), format!("You can put it back from the {TRASH}."))

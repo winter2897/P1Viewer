@@ -1940,11 +1940,14 @@ mod tests {
 
     /// Same temp HOME/APPDATA as loader.rs's test (env vars are process-wide): never the user's real notes.
     fn rig(img: &'static str) -> Rig {
+        // one rig at a time: they share HOME, the active project and the notes folder
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = std::env::temp_dir().join(format!("p1v-test-{}", std::process::id()));
         std::env::set_var("HOME", &home);
         std::env::set_var("APPDATA", &home);
         let ctx = egui::Context::default();
-        Rig { notes: super::Notes::new(&ctx), ctx, t: 0.0, img, tap: false }
+        Rig { notes: super::Notes::new(&ctx), ctx, t: 0.0, img, tap: false, _lock: lock }
     }
 
     /// Drives `Notes::canvas` headlessly: 1000x750 image shown at 0.8 = exactly the 800x600 screen.
@@ -1955,6 +1958,7 @@ mod tests {
         img: &'static str,
         /// `Notes::keys` said Space was tapped (last frame).
         tap: bool,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
     impl Rig {
         fn frame(&mut self, events: Vec<Event>) {
