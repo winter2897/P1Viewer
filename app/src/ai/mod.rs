@@ -28,7 +28,7 @@ const LOG_LINES: usize = 300;
 const TINY_PX: f32 = 12.0;
 const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 /// Shown when a model can't be loaded; the raw error goes on hover.
-const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or retrain.";
+const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or train again.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -41,19 +41,19 @@ enum Tab {
 struct Prefs {
     /// Legacy: the studio's own folder list, moved into the project once (`reload`).
     folders: Vec<PathBuf>,
-    /// Details: model size (`train::SIZES`), dataset tile (source px), epochs, batch size, resolution.
+    /// Advanced: model size (`train::SIZES`), dataset tile (source px), rounds, batch size.
+    /// The resolution follows the tile (`resolution`).
     arch: String,
     tile: u32,
     epochs: u32,
     batch: u32,
-    res: u32,
     /// project -> the .p1model in use
     active_model: BTreeMap<String, PathBuf>,
-    /// Details' "Start from".
+    /// Advanced's "Start from".
     start: Start,
 }
 
-/// Weights a training run starts from (Details).
+/// Weights a training run starts from (Advanced).
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 enum Start {
     /// RF-DETR's COCO weights.
@@ -68,7 +68,7 @@ enum Start {
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, active_model: BTreeMap::new(), start: Start::Coco }
+        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, active_model: BTreeMap::new(), start: Start::Coco }
     }
 }
 
@@ -215,15 +215,20 @@ pub struct Studio {
     /// Size of the training tools folder (`train::env_dir`), 0 = not installed.
     env_bytes: Option<u64>,
     versions: Vec<dataset::Version>,
-    /// The dataset version Train uses; None = the current labels (a new version if they changed).
+    /// "Train on this once": the training set the next run uses; cleared when it starts.
+    /// None = the current labels (a new training set if they changed).
     train_on: Option<PathBuf>,
-    curve: Vec<(u32, f32, Option<f32>, Option<f32>)>,
+    /// "Install tools & train": start training once the install finishes.
+    train_after: bool,
+    /// (round, mAP50) of the current / last run.
+    curve: Vec<(u32, Option<f32>)>,
     epochs: u32,
     log: VecDeque<String>,
     /// Last run: the result line, or the error.
     train_end: Option<Result<String, String>>,
-    /// The two "Details" disclosures (Train, Models).
+    /// Disclosures: Train's "Advanced", its "Show log", Models' "Details".
     details: bool,
+    show_log: bool,
     model_details: bool,
     models: Vec<ModelRow>,
     /// Models whose network failed to load (raw error), though their meta reads fine.
@@ -263,11 +268,13 @@ impl Studio {
             env_bytes: None,
             versions: Vec::new(),
             train_on: None,
+            train_after: false,
             curve: Vec::new(),
             epochs: 0,
             log: VecDeque::new(),
             train_end: None,
             details: false,
+            show_log: false,
             model_details: false,
             models: Vec::new(),
             broken: HashMap::new(),
@@ -428,9 +435,9 @@ impl Studio {
                             self.log.pop_front();
                         }
                     }
-                    train::Event::Epoch { epoch, epochs, loss, map50, map50_95 } => {
+                    train::Event::Epoch { epoch, epochs, map50, .. } => {
                         self.epochs = epochs;
-                        self.curve.push((epoch, loss, map50, map50_95));
+                        self.curve.push((epoch, map50));
                     }
                     train::Event::Done { model } => {
                         // Put in use for the project it was trained for (the user may have switched since).
@@ -438,12 +445,11 @@ impl Studio {
                         if let Some(m) = &meta {
                             self.p.active_model.insert(m.project.clone(), model.clone());
                         }
-                        let s = meta.map(|m| format!(" — score {}", score(m.metrics.map50))).unwrap_or_default();
-                        self.toast = Some(format!("Model ready{s}"));
-                        self.train_end = Some(Ok(format!("Done{s}. Now in use: press Find in Annotate (N).")));
-                        if self.tab == Tab::Train {
-                            self.open = false; // back to the images, unless reading Models
+                        let s = meta.as_ref().map_or_else(|| "Model ready.".into(), result_line);
+                        if !self.open {
+                            self.toast = Some(s.clone()); // the Studio stays open on the result
                         }
+                        self.train_end = Some(Ok(s));
                         self.list_models(ctx);
                         self.list_versions(ctx);
                     }
@@ -473,6 +479,13 @@ impl Studio {
                 }
             }
         }
+        // "Install tools & train": the install ended; train if it worked and nothing blocks now.
+        if self.train_after && self.running(J::Install).is_none() {
+            self.train_after = false;
+            if matches!(self.env, Some(train::EnvState::Ready { .. })) && self.running(J::Train).is_none() && self.train_line().0 {
+                self.start_train(ctx);
+            }
+        }
     }
 
     fn folders(&self) -> Vec<PathBuf> {
@@ -497,7 +510,7 @@ impl Studio {
 
     /// What changed since the in-use model's dataset (counts), or None without a model in use.
     /// A dataset this app no longer has (imported model, deleted version, or one made before
-    /// versions recorded labels) gives all zeros: Next says Find, Retrain stays enabled.
+    /// versions recorded labels) gives all zeros: Next says Find, Train stays enabled.
     fn since_model(&self) -> Option<Since> {
         self.active_model()?;
         let Some(v) = self.model_version().filter(|v| !v.stats.labels.is_empty()) else { return Some(Since::default()) };
@@ -507,14 +520,14 @@ impl Studio {
         Some(Since { labels: had.values().sum(), new, images: v.stats.images, new_images: done.saturating_sub(v.stats.images) })
     }
 
-    /// Retrain would cut exactly the in-use model's dataset (same done images, boxes, rejected
-    /// suggestions, classes and tile) with the same Details: nothing to learn.
+    /// Train would cut exactly the in-use model's training set (same done images, boxes, rejected
+    /// suggestions, classes and tile) with the same Advanced settings: nothing to learn.
     fn up_to_date(&self) -> bool {
         let same = self.model_version().is_some_and(|v| !v.fingerprint.is_empty() && v.fingerprint == self.health.fp);
         same && self.scanned.is_some() && !self.settings_changed()
     }
 
-    /// The weights file Details' "Start from" points at (None = COCO), or why it can't be used.
+    /// The weights file Advanced's "Start from" points at (None = COCO), or why it can't be used.
     fn start_point(&self) -> Result<Option<PathBuf>, String> {
         self.start_of(&self.p.start)
     }
@@ -542,7 +555,7 @@ impl Studio {
         }
     }
 
-    /// Details' "Model file…": a `.p1model` with weights (its size is kept), or an RF-DETR `.pth`.
+    /// Advanced's "Model file…": a `.p1model` with weights (its size is kept), or an RF-DETR `.pth`.
     fn pick_start(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("P1Viewer model or RF-DETR weights", &["p1model", "pth"]).pick_file() else { return };
         if path.extension().is_some_and(|e| e == "pth") {
@@ -556,10 +569,36 @@ impl Studio {
         }
     }
 
-    /// Training settings (Details) differ from the in-use model's; unknown counts as different.
+    /// Training settings (Advanced) differ from the in-use model's; unknown counts as different.
     fn settings_changed(&self) -> bool {
         let m = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).and_then(|r| r.meta.as_ref().ok());
-        m.is_none_or(|m| (m.arch.as_str(), m.tile, m.resolution, m.epochs, m.batch) != (self.p.arch.as_str(), self.p.tile, self.p.res, self.p.epochs, self.p.batch))
+        let res = resolution(&self.p.arch, self.p.tile);
+        m.is_none_or(|m| (m.arch.as_str(), m.tile, m.resolution, m.epochs, m.batch) != (self.p.arch.as_str(), self.p.tile, res, self.p.epochs, self.p.batch))
+    }
+
+    /// The Train page's one sentence (same rule and words as the Annotate panel's Next line), an
+    /// image to Show for it, and whether Train could run now if the training tools were installed.
+    fn train_line(&self) -> (bool, String, Option<PathBuf>) {
+        let Some(set) = &self.set else { return (false, String::new(), None) };
+        if self.scanned.is_none() {
+            return (false, "Counting images…".into(), None);
+        }
+        if let Some(v) = self.train_on.as_ref().and_then(|p| self.versions.iter().find(|v| &v.path == p)) {
+            return (true, format!("Training set of {} (chosen in Advanced).", view::pretty(&name_of(&v.path))), None); // trained as it is
+        }
+        let not_done = |labelled: bool| self.files.iter().find(|f| !f.done && (!labelled || !f.counts.is_empty())).map(|f| f.path.clone());
+        let ready: Vec<String> = self.ready().iter().map(|c| c.name.clone()).collect();
+        match decide(true, None, ready, self.health.more, None) {
+            NextStep::Label => (false, label_hint(&set.classes, &self.health), not_done(true)),
+            NextStep::MarkDone { more } => (false, format!("Mark {} done to train (some are kept aside to test the model).", plural(more, "more image")), not_done(true).or_else(|| not_done(false))),
+            NextStep::Train { classes } => match (self.start_point(), self.since_model()) {
+                (Err(e), _) => (false, format!("Start from: {e}"), None),
+                _ if self.up_to_date() => (false, "Up to date: your model already learned from these done images with these settings.".into(), None),
+                (_, Some(s)) if s.new > 0 => (true, format!("{} since your model.", plural(s.new, "new label")), None),
+                _ => (true, format!("Ready to train {}.", classes.join(", ")), None),
+            },
+            _ => (false, String::new(), None), // decide gives only the three above without a model or a job
+        }
     }
 
     // --- actions (all long work on threads) ---------------------------------------
@@ -628,10 +667,10 @@ impl Studio {
     fn start_train(&mut self, ctx: &egui::Context) {
         let Some(set) = self.set.clone() else { return };
         let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
-        let (arch, res) = (self.p.arch.clone(), train::valid_resolution(&self.p.arch, self.p.res));
+        let (arch, res) = (self.p.arch.clone(), resolution(&self.p.arch, self.p.tile));
         let start = self.start_point().ok().flatten(); // the Train button is blocked on Err
         let topts = train::TrainOpts { arch, epochs: self.p.epochs, batch: self.p.batch, resolution: res, start, ..Default::default() };
-        let chosen = self.train_on.clone().filter(|p| p.join("dataset.json").exists());
+        let chosen = self.train_on.take().filter(|p| p.join("dataset.json").exists()); // "once"
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
         self.log.clear();
@@ -642,11 +681,11 @@ impl Studio {
             let fp = dataset::fingerprint(&files, &set, &opts);
             let ds = match chosen.map(|p| (p, true)).or_else(|| dataset::versions(&root).into_iter().next().filter(|v| v.fingerprint == fp).map(|v| (v.path, false))) {
                 Some((p, true)) => {
-                    tx.log(format!("Training on the chosen dataset {}", name_of(&p)));
+                    tx.log(format!("Training on the chosen training set {}", name_of(&p)));
                     p
                 }
                 Some((v, _)) => {
-                    tx.log(format!("Labels unchanged since dataset {}: reusing it", name_of(&v)));
+                    tx.log(format!("Labels unchanged since training set {}: reusing it", name_of(&v)));
                     v
                 }
                 None => {
@@ -656,7 +695,7 @@ impl Studio {
                         let _ = std::fs::remove_dir_all(&out); // never leave half a version
                         return fail(format!("Preparing the images failed: {e}"));
                     }
-                    tx.log(format!("Dataset {} created", name_of(&out)));
+                    tx.log(format!("Training set {} created", name_of(&out)));
                     tx.send(Msg::Versions(dataset::versions(&root)));
                     out
                 }
@@ -677,10 +716,10 @@ impl Studio {
                             tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · round {epoch} of {epochs}"));
                         }
                         let end = matches!(e, train::Event::Done { .. } | train::Event::Failed(_));
-                        // Promise "continue" only when the checkpoint is there and matches Details.
+                        // Promise "continue" only when the checkpoint is there and matches Advanced.
                         let e = match e {
                             train::Event::Failed(c) if c == train::CANCELLED && train::resumable(&ds.join("run"), &topts) => {
-                                train::Event::Failed("Stopped. Train again with the same labels and Details to continue where it left off.".into())
+                                train::Event::Failed("Stopped. Train again with the same labels and settings to continue where it left off.".into())
                             }
                             e => e,
                         };
@@ -704,7 +743,7 @@ impl Studio {
     /// Why `suggest` / `find` can't run now.
     fn detect_blocked(&self) -> Option<&'static str> {
         if self.running(J::Detect).is_some() {
-            Some("Detection is already running")
+            Some("Find is already running")
         } else if self.active_model().is_none() {
             Some("No trained model yet")
         } else {
@@ -750,7 +789,7 @@ impl Studio {
         decide(self.project.is_some(), working, ready, self.health.more, self.since_model())
     }
 
-    /// Open the Studio on Train (the panel's "Train…" / "Retrain").
+    /// Open the Studio on Train (the panel's "Train…").
     pub fn open_train(&mut self, ctx: &egui::Context) {
         if !self.open {
             self.toggle(ctx);
@@ -829,8 +868,8 @@ impl Studio {
         let Some(out) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).set_file_name(name).save_file() else { return };
         let v = v.to_path_buf();
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
-            tx.progress(0.0, "Exporting the dataset…");
-            let r = dataset::pack(&v, &out).map(|_| format!("Dataset exported to {}", name_of(&out))).map_err(|e| format!("Export failed: {e}"));
+            tx.progress(0.0, "Exporting the training set…");
+            let r = dataset::pack(&v, &out).map(|_| format!("Training set exported to {}", name_of(&out))).map_err(|e| format!("Export failed: {e}"));
             tx.send(Msg::Packed(r, None));
         }));
     }
@@ -840,7 +879,7 @@ impl Studio {
     fn import_version(&mut self, ctx: &egui::Context) {
         let Some(file) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).pick_file() else { return };
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
-            tx.progress(0.0, "Importing the dataset…");
+            tx.progress(0.0, "Importing the training set…");
             let r = dataset::unpack(&file, &|p: &str| datasets_dir(p)).and_then(|(mut set, dir)| {
                 match notes::load_project(&set.name) {
                     Ok(here) => {
@@ -854,7 +893,7 @@ impl Studio {
                     }
                 }
                 notes::set_active_project(&set.name)?;
-                Ok((format!("Dataset {} added to project {}: ready to train", name_of(&dir), set.name), dir))
+                Ok((format!("Training set {} added to project {}: ready to train", name_of(&dir), set.name), dir))
             });
             match r {
                 Ok((m, dir)) => tx.send(Msg::Packed(Ok(m), Some(dir))),
@@ -917,7 +956,7 @@ fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, 
     match model {
         // ponytail: retrain at +20 % labels (at least 10), or at +20 % done images (at least 5):
         // reviewed images with only rejected suggestions or no defects are negatives worth
-        // learning. Smaller changes (a moved box) only unlock Train's Retrain button.
+        // learning. Smaller changes (a moved box) only unlock the Train button.
         Some(s) if trainable && ((s.new > 0 && s.new * 5 >= s.labels.max(50)) || (s.new_images > 0 && s.new_images * 5 >= s.images.max(25))) => NextStep::Retrain { new: s.new },
         Some(_) => NextStep::Find,
         None if ready.is_empty() => NextStep::Label,
@@ -952,13 +991,49 @@ fn class_note(file: &notes::LabelSet, here: &notes::LabelSet) -> Option<String> 
     (!missing.is_empty()).then(|| format!("This dataset has classes project “{}” doesn't have here ({}): add them in Annotate (N), or its model's boxes show without names.", here.name, missing.join(", ")))
 }
 
-/// mAP50 as a plain "61 / 100" (`SCORE_TIP` says what it is).
-fn score(map50: f32) -> String {
-    format!("{:.0} / 100", map50 * 100.0)
+/// A model's quality: mAP50 as "61 / 100 (fair)" (`QUALITY_TIP` says what it is).
+fn quality(map50: f32) -> String {
+    let q = (map50 * 100.0).round();
+    // ponytail: poor < 40, fair 40–70, good > 70 is a first guess; tune after a few real trainings.
+    let word = if q < 40.0 { "poor" } else if q <= 70.0 { "fair" } else { "good" };
+    format!("{q:.0} / 100 ({word})")
 }
 
-/// Hover text wherever a score is shown.
-const SCORE_TIP: &str = "Score = mAP50 × 100, measured on the images set aside to check the model. It is high when the model finds the defects with well-placed boxes and few false alarms. It is not the share of defects found. Higher is better.";
+/// Hover text wherever a quality is shown.
+const QUALITY_TIP: &str = "Quality = mAP50 × 100, measured on the images kept aside to test the model. It is high when the model finds the defects with well-placed boxes and few false alarms. It is not the share of defects found. Higher is better.";
+
+/// "Model ready · quality 61 / 100 (fair) · weakest: Rust 40 — label more of it."
+fn result_line(m: &detect::Meta) -> String {
+    let s = format!("Model ready · quality {}", quality(m.metrics.map50));
+    let weakest = m.classes.iter().filter_map(|c| Some((c.name.as_str(), *m.metrics.per_class.get(&c.id)?))).min_by(|a, b| a.1.total_cmp(&b.1));
+    match weakest {
+        Some((name, v)) if m.classes.len() > 1 => format!("{s} · weakest: {name} {:.0} — label more of it.", v * 100.0),
+        _ => format!("{s}."),
+    }
+}
+
+/// The Annotate panel's "Next" while labelling (`notes.rs` `label_hint`), from the Studio's scan:
+/// the class closest to trainable and what it still needs.
+fn label_hint(classes: &[notes::Class], h: &Health) -> String {
+    let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
+    let Some(c) = classes.iter().max_by_key(|c| get(&h.done, &c.id)) else { return "Add the defect classes to label.".into() };
+    let need = MIN_PER_CLASS.saturating_sub(get(&h.done, &c.id));
+    match get(&h.open, &c.id) {
+        o if o >= need => format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name),
+        o if o > 0 => format!("Label {need} more {} to train ({o} of them in images not done yet).", c.name),
+        _ => format!("Label {need} more {} to train.", c.name),
+    }
+}
+
+/// "1 label", "3 labels".
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The resolution a size trains a tile at: the nearest it supports (no control of its own).
+fn resolution(arch: &str, tile: u32) -> u32 {
+    train::resolutions(arch).into_iter().min_by_key(|r| r.abs_diff(tile)).unwrap_or_else(|| train::valid_resolution(arch, tile))
+}
 
 /// What the user should do next (Annotate panel's "Next" line). PLAN §11.
 #[derive(Clone, Debug, PartialEq)]
@@ -1074,7 +1149,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
         let dets = decode(f).and_then(|img| {
             let t2 = tx.clone();
             let name2 = name.clone();
-            m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: detecting")), cancel).map_err(|e| e.to_string())
+            m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: finding defects")), cancel).map_err(|e| e.to_string())
         });
         match dets {
             Ok(dets) => {
@@ -1229,6 +1304,35 @@ mod tests {
         assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)), None);
         assert_eq!(import_note(&meta, "Mine", Some("Mine"), Some(&set)), None); // adopted into the open project
         assert_eq!(class_note(&file, &set), None);
-        assert_eq!(score(0.614), "61 / 100");
+        assert_eq!(quality(0.614), "61 / 100 (fair)");
+        assert_eq!(quality(0.394), "39 / 100 (poor)");
+        assert_eq!(quality(0.71), "71 / 100 (good)");
+        let per = |v: &[(&str, f32)]| v.iter().map(|(k, x)| (k.to_string(), *x)).collect();
+        let mut m = detect::Meta { classes: vec![class("rust", "Rust"), class("nest", "Bird nest")], ..Default::default() };
+        (m.metrics.map50, m.metrics.per_class) = (0.61, per(&[("rust", 0.4), ("nest", 0.8)]));
+        assert_eq!(result_line(&m), "Model ready · quality 61 / 100 (fair) · weakest: Rust 40 — label more of it.");
+        m.classes.pop();
+        assert_eq!(result_line(&m), "Model ready · quality 61 / 100 (fair).");
+    }
+
+    #[test]
+    fn resolution_follows_tile() {
+        assert_eq!(resolution("rfdetr-m", 1120), 1120);
+        assert_eq!(resolution("rfdetr-m", 1680), 1344); // nearest the size supports
+        assert_eq!(resolution("rfdetr-l", 640), 704); // never below the size's own
+        assert_eq!(resolution("rfdetr-n", 640), 640);
+    }
+
+    #[test]
+    fn label_hints() {
+        let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
+        let mut h = Health::default();
+        assert_eq!(label_hint(&[], &h), "Add the defect classes to label.");
+        h.done.insert("rust".into(), 70);
+        assert_eq!(label_hint(&[c("nest"), c("rust")], &h), "Label 30 more rust to train.");
+        h.open.insert("rust".into(), 5);
+        assert_eq!(label_hint(&[c("rust")], &h), "Label 30 more rust to train (5 of them in images not done yet).");
+        h.open.insert("rust".into(), 32);
+        assert_eq!(label_hint(&[c("rust")], &h), "Mark images done: 32 labels of rust wait in images not done yet.");
     }
 }

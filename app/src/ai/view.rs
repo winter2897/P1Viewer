@@ -9,7 +9,7 @@ use egui_phosphor::regular as ph;
 
 const PAGES: [(Tab, &str, &str, &str); 2] = [
     (Tab::Train, ph::CHART_LINE_UP, "Train", "Teach a model this project's defects from the images marked done."),
-    (Tab::Models, ph::CUBE, "Models", "The model in use runs when you press Suggest or Find in Annotate (N)."),
+    (Tab::Models, ph::CUBE, "Models", "The model in use runs when you press Find defects in Annotate (N)."),
 ];
 
 fn stem(p: &Path) -> String {
@@ -17,7 +17,7 @@ fn stem(p: &Path) -> String {
 }
 
 /// "20261207-0941" (or "-2") -> "7 Dec 2026, 09:41"; anything else unchanged.
-fn pretty(name: &str) -> String {
+pub(super) fn pretty(name: &str) -> String {
     const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let Some(s) = name.get(..13).filter(|s| s.bytes().enumerate().all(|(i, c)| if i == 8 { c == b'-' } else { c.is_ascii_digit() })) else {
         return name.to_string();
@@ -202,9 +202,6 @@ impl Studio {
         if crate::adjust::icon_button(ui, close, ph::X, "Close (A / Esc)").clicked() {
             self.open = false;
         }
-        if crate::adjust::icon_button(ui, close.translate(vec2(-30.0, 0.0)), ph::ARROWS_CLOCKWISE, "Refresh").clicked() {
-            self.refresh(ui.ctx());
-        }
         if let Some((m, raw)) = self.msg.clone() {
             ui.add_space(8.0);
             egui::Frame::new().fill(ORANGE.gamma_multiply(0.16)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -270,7 +267,7 @@ impl Studio {
         self.annotate_button(ui);
         ui.add_space(6.0);
         ui.vertical_centered(|ui| {
-            if kit::button(ui, ph::FILE_ARROW_UP, "Import dataset…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…")) {
+            if kit::button(ui, ph::FILE_ARROW_UP, "Import training set…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…")) {
                 self.import_version(ui.ctx());
             }
         });
@@ -324,7 +321,7 @@ impl Studio {
             return None;
         }
         let go = self.ready_card(ui);
-        self.train_card(ui);
+        let go = self.train_card(ui).or(go);
         let busy = self.running(J::Train).is_some();
         if busy || !self.curve.is_empty() || !self.log.is_empty() {
             self.live(ui);
@@ -333,9 +330,13 @@ impl Studio {
         go
     }
 
-    /// "Ready?": per class ready / left out, then what blocks training, with numbers and Show.
+    /// "Ready?": each class's labels in done images against the 100 it needs, then notes that
+    /// don't block training (what does is the Train card's one sentence).
     fn ready_card(&mut self, ui: &mut Ui) -> Option<PathBuf> {
         let set = self.set.clone().unwrap_or_default();
+        if set.classes.is_empty() {
+            return None; // the Train card says what to do
+        }
         let (total, done) = (self.files.len(), self.files.iter().filter(|f| f.done).count());
         let counting = self.scanned.is_none();
         kit::section(ui, "Ready?", |ui| {
@@ -343,15 +344,7 @@ impl Studio {
             ui.label(RichText::new(s).size(11.0).color(DIM));
         });
         let mut go = None;
-        let mut annotate = false;
         kit::group(ui, |ui| {
-            if set.classes.is_empty() {
-                ui.horizontal(|ui| {
-                    kit::note(ui, ph::INFO, "No defect classes yet: add them in Annotate.", DIM);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| annotate = kit::button(ui, "", "Open Annotate", Kind::Secondary, None));
-                });
-                return;
-            }
             ui.spacing_mut().item_spacing.y = 0.0;
             for (i, c) in set.classes.iter().enumerate() {
                 if i > 0 {
@@ -366,52 +359,34 @@ impl Studio {
                 kit::dot(p, pos2(r.left() + 28.0, r.center().y), c.color);
                 let name_w = (r.width() * 0.28).clamp(90.0, 180.0);
                 kit::text(p, pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT, name_w - 8.0);
-                let right = r.right() - 4.0;
-                let (status, col) = if ok { ("Ready".to_string(), GREEN) } else { (format!("left out · needs {} more", MIN_PER_CLASS - n), DIM) };
-                kit::text(p, pos2(right, r.center().y), Align2::RIGHT_CENTER, &status, FontId::proportional(11.5), col, 150.0);
-                let count_x = right - 156.0;
+                let count_x = r.right() - 4.0;
                 p.text(pos2(count_x, r.center().y), Align2::RIGHT_CENTER, format!("{n} / {MIN_PER_CLASS}"), kit::mono(11.5), TEXT);
-                let bar = Rect::from_min_max(pos2(r.left() + 40.0 + name_w, r.center().y - 2.0), pos2(count_x - 76.0, r.center().y + 2.0));
+                let bar = Rect::from_min_max(pos2(r.left() + 40.0 + name_w, r.center().y - 2.0), pos2(count_x - 86.0, r.center().y + 2.0));
                 if bar.width() > 20.0 {
                     kit::bar(p, bar, n as f32 / MIN_PER_CLASS as f32, if ok { GREEN } else { BLUE });
                 }
                 if open > 0 {
-                    resp.on_hover_text(format!("+{open} more in images not marked done yet"));
+                    resp.on_hover_text(format!("+{open} more in images not done yet"));
                 }
             }
-            // Blockers and warnings, with numbers; "Show" jumps to an example image.
+            // Notes that don't block training; "Show" jumps to an example image.
             let mut warn: Vec<(&str, Color32, String, Option<PathBuf>)> = Vec::new();
-            if !counting && self.ready().is_empty() {
-                warn.push((ph::WARNING, ORANGE, format!("No class has {MIN_PER_CLASS} labels in done images yet: label more, then mark the images done (D)."), None));
-            }
-            if self.health.more > 0 {
-                let first = self.files.iter().find(|f| !f.done && !f.counts.is_empty()).or_else(|| self.files.iter().find(|f| !f.done)).map(|f| f.path.clone());
-                let more = self.health.more;
-                warn.push((ph::WARNING, ORANGE, format!("Mark {more} more image{} done: some are set aside to check the model.", if more == 1 { "" } else { "s" }), first));
-            }
             for id in &self.health.not_in_valid {
                 let name = set.class(id).map_or(id.as_str(), |c| c.name.as_str());
-                warn.push((ph::WARNING, ORANGE, format!("{name} isn't in any of the images set aside to check the model, so how well it is found can't be measured. Label it in more flights."), None));
+                warn.push((ph::WARNING, ORANGE, format!("{name} isn't in any of the images kept aside to test the model, so how well it is found can't be measured. Label it in more flights."), None));
             }
             let tiny: usize = self.files.iter().map(|f| f.tiny).sum();
             if tiny > 0 {
                 let first = self.files.iter().find(|f| f.tiny > 0).map(|f| f.path.clone());
                 warn.push((ph::WARNING, ORANGE, format!("{tiny} box{} smaller than {TINY_PX:.0} px: too small to learn. Draw a little larger, or delete.", if tiny == 1 { " is" } else { "es are" }), first));
             }
-            let open: usize = self.health.open.values().sum();
-            if open > 0 {
-                let first = self.files.iter().find(|f| !f.done && !f.counts.is_empty()).map(|f| f.path.clone());
-                warn.push((ph::INFO, DIM, format!("{open} label{} in images not marked done: left out until those images are done.", if open == 1 { " is" } else { "s are" }), first));
-            }
             let unknown: Vec<&str> = self.health.done.keys().chain(self.health.open.keys()).filter(|k| set.class(k).is_none()).map(|s| s.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
             if !unknown.is_empty() {
                 warn.push((ph::INFO, DIM, format!("Ignored: labels of classes not in this project ({}).", unknown.join(", ")), None));
             }
-            if warn.is_empty() && !counting {
-                let names: Vec<&str> = self.ready().iter().map(|c| c.name.as_str()).collect();
-                warn.push((ph::CHECK_CIRCLE, GREEN, format!("Ready to train {}.", names.join(", ")), None));
+            if !warn.is_empty() {
+                ui.add_space(6.0);
             }
-            ui.add_space(6.0);
             ui.spacing_mut().item_spacing.y = 6.0;
             for (icon, col, s, file) in &warn {
                 kit::hairline(ui);
@@ -432,15 +407,14 @@ impl Studio {
                 });
             }
         });
-        if annotate {
-            self.start_labeling = true;
-        }
         go
     }
 
-    /// "Install training tools" while they are missing (or installing): needs no project or labels.
+    /// "Install training tools" while they are missing and Train is blocked for another reason
+    /// (or installing): needs no project or labels. When only the tools block Train, the Train
+    /// card's "Install tools & train" does both instead.
     fn install_card(&mut self, ui: &mut Ui) {
-        let missing = matches!(self.env, Some(train::EnvState::Missing));
+        let missing = matches!(self.env, Some(train::EnvState::Missing)) && !self.train_line().0;
         if !missing && self.running(J::Install).is_none() {
             return;
         }
@@ -469,37 +443,24 @@ impl Studio {
         }
     }
 
-    /// The Train button, what it will train, and the last result.
-    fn train_card(&mut self, ui: &mut Ui) {
-        let set = self.set.clone().unwrap_or_default();
-        let ready = self.ready().len();
-        let done = self.files.iter().filter(|f| f.done).count();
-        let chosen = self.train_on.as_ref().and_then(|p| self.versions.iter().find(|v| &v.path == p)).map(|v| (pretty(&name_of(&v.path)), v.stats.images));
-        let blocked = if chosen.is_some() {
-            None // a chosen version is trained as it is
-        } else if self.scanned.is_none() {
-            Some("Counting images…".to_string())
-        } else if set.classes.is_empty() {
-            Some("Add defect classes in Annotate first.".to_string())
-        } else if ready == 0 {
-            Some(format!("No class has {MIN_PER_CLASS} labels in done images yet."))
-        } else if self.health.more > 0 {
-            Some(format!("Mark {} more images done first.", self.health.more))
-        } else {
-            None
+    /// The page's state card: one button (blue only when it can run), the page's one sentence
+    /// with Show or Open Annotate when that helps, and the last run's result.
+    fn train_card(&mut self, ui: &mut Ui) -> Option<PathBuf> {
+        let (can, line, file) = self.train_line();
+        let no_classes = self.set.as_ref().is_some_and(|s| s.classes.is_empty());
+        let installing = self.running(J::Install).is_some() || matches!(self.env, Some(train::EnvState::Installing));
+        let install_first = can && !installing && matches!(self.env, Some(train::EnvState::Missing));
+        let (blocked, line) = match &self.env {
+            _ if !can => (Some(line.clone()), line),
+            _ if installing => {
+                let s = if self.train_after { "Training starts when the training tools are installed." } else { "Installing the training tools…" };
+                (Some(s.to_string()), s.to_string())
+            }
+            None => (Some("Checking the training tools…".to_string()), "Checking the training tools…".to_string()),
+            _ if install_first => (None, format!("{line} The training tools install first ({}).", train::INSTALL_SIZE)),
+            _ => (None, line),
         };
-        let env = match &self.env {
-            None => Some("Checking the training tools…"),
-            Some(train::EnvState::Installing) => Some("Installing the training tools…"),
-            Some(train::EnvState::Missing) => Some("Install the training tools first."),
-            Some(train::EnvState::Ready { .. }) => None,
-        };
-        let new = self.since_model().map_or(0, |s| s.new);
-        let up_to_date = chosen.is_none() && self.up_to_date();
-        let blocked = blocked.or(env.map(String::from)).or_else(|| self.start_point().err().map(|e| format!("Start from: {e}"))).or_else(|| {
-            up_to_date.then(|| "Your model already learned from these done images, boxes and rejected suggestions with these settings. Label or review more images, or change Details, then retrain.".to_string())
-        });
-        let (mut start, mut stop) = (false, false);
+        let (mut start, mut stop, mut go, mut annotate) = (false, false, None, false);
         ui.add_space(14.0);
         kit::group(ui, |ui| {
             if let Some(job) = self.running(J::Train) {
@@ -507,23 +468,22 @@ impl Studio {
             } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
-                    let label = if self.active_model().is_some() { "Retrain" } else { "Train" };
-                    start = kit::big_button(ui, ph::PLAY, label, blocked.as_deref());
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let since = if new > 0 { format!("  ·  {new} new labels since the model in use") } else { String::new() };
-                        let what = match &chosen {
-                            Some((name, images)) => format!("Dataset {name}  ·  {images} images  (chosen in Details)"),
-                            None => format!("{ready} class{}  ·  {done} done images{since}", if ready == 1 { "" } else { "es" }),
-                        };
-                        ui.label(RichText::new(what).font(semibold(12.5)).color(TEXT));
-                        let env = match &self.env {
-                            Some(train::EnvState::Ready { device, .. }) => format!("Runs on this computer: {}. Takes from minutes to hours.", device_name(device)),
-                            Some(train::EnvState::Missing) => "Needs the training tools: install them above.".to_string(),
-                            _ => String::new(),
-                        };
-                        ui.add(egui::Label::new(RichText::new(env).size(11.5).color(DIM)).truncate());
-                    });
+                    start = match install_first {
+                        true => kit::big_button(ui, ph::DOWNLOAD_SIMPLE, "Install tools & train", None),
+                        false => kit::big_button(ui, ph::PLAY, "Train", blocked.as_deref()),
+                    };
+                    let w = ui.available_width() - if no_classes { 130.0 } else if file.is_some() { 70.0 } else { 0.0 };
+                    // painted, so it centres on the button whether it takes one line or two
+                    let g = ui.painter().layout(line.clone(), FontId::proportional(12.5), TEXT, w);
+                    let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y.max(38.0)), Sense::hover());
+                    ui.painter().galley(pos2(r.left(), r.center().y - g.size().y / 2.0), g, TEXT);
+                    if no_classes || file.is_some() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match no_classes {
+                            true => annotate = kit::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Secondary, None),
+                            false if kit::button(ui, "", "Show", Kind::Secondary, None) => go = file.clone(),
+                            false => {}
+                        });
+                    }
                 });
             }
             match &self.train_end {
@@ -532,75 +492,72 @@ impl Studio {
                 None => {}
             }
         });
-        if start {
+        if start && install_first {
+            self.train_after = true;
+            self.install_tools(ui.ctx());
+        } else if start {
             self.start_train(ui.ctx());
         }
         if stop {
             self.cancel(J::Train);
         }
+        self.start_labeling |= annotate;
+        go
     }
 
-    /// One disclosure row; returns the new open state.
-    fn disclosure(ui: &mut Ui, open: bool, summary: &str) -> bool {
+    /// One disclosure row (`title`, then a dim `summary`); returns the new open state.
+    fn disclosure(ui: &mut Ui, open: bool, title: &str, summary: &str) -> bool {
         let (r, resp) = kit::row(ui, 28.0, false);
         let p = ui.painter();
         p.text(pos2(r.left() + 8.0, r.center().y), Align2::CENTER_CENTER, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, FontId::proportional(11.0), DIM);
-        p.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, "Details", semibold(11.5), TEXT);
-        kit::text(p, pos2(r.left() + 80.0, r.center().y), Align2::LEFT_CENTER, summary, FontId::proportional(11.0), DIM, r.width() - 90.0);
+        let t = p.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, title, semibold(11.5), TEXT);
+        kit::text(p, pos2(t.right() + 12.0, r.center().y), Align2::LEFT_CENTER, summary, FontId::proportional(11.0), DIM, r.right() - t.right() - 22.0);
         open ^ resp.clicked()
     }
 
-    /// Train's "Details": training options and the dataset versions.
+    /// Train's "Advanced" (closed by default): training settings, training sets, training tools.
     fn details(&mut self, ui: &mut Ui, busy: bool) {
         ui.add_space(10.0);
-        let (v, tile) = (self.versions.len(), self.p.tile);
-        if train::valid_resolution(&self.p.arch, self.p.res) != self.p.res {
-            self.p.res = train::valid_resolution(&self.p.arch, self.p.res); // size changed, or an old pref
-        }
+        let tile = self.p.tile;
         let size = train::size_name(&self.p.arch).to_string();
-        let summary = format!("{size}  ·  {} rounds  ·  batch {}  ·  {} px  ·  tile {} px  ·  {v} dataset version{}", self.p.epochs, self.p.batch, self.p.res, self.p.tile, if v == 1 { "" } else { "s" });
-        self.details = Self::disclosure(ui, self.details, &summary);
+        self.details = Self::disclosure(ui, self.details, "Advanced", "");
         if !self.details {
             return;
         }
         kit::group(ui, |ui| {
             kit::narrow(ui, 460.0, |ui| {
                 let mut e = self.p.epochs as f32;
-                kit::slider(ui, "Rounds (epochs)", "Passes over the training images", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
+                kit::slider(ui, "Rounds", "Passes over the training images", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
                 self.p.epochs = e as u32;
                 let mut b = self.p.batch as f32;
                 kit::slider(ui, "Batch size", "Lower it if training runs out of GPU memory", &mut b, 1.0, 32.0, 1.0, train::TrainOpts::default().batch as f32, !busy, |v| format!("{v:.0}"));
                 self.p.batch = b as u32;
                 let resp = kit::field_dropdown(ui, "Model size", &size, !busy).on_hover_text("Larger finds more but trains and runs slower. All sizes offered are Apache-2.0.");
                 egui::Popup::menu(&resp).show(|ui| {
-                    for (arch, name, res) in train::SIZES {
-                        ui.selectable_value(&mut self.p.arch, arch.to_string(), format!("{name}  ·  {res} px base"));
+                    for (arch, name, _) in train::SIZES {
+                        ui.selectable_value(&mut self.p.arch, arch.to_string(), name);
                     }
                 });
-                let resp = kit::field_dropdown(ui, "Resolution", &format!("{} px", self.p.res), !busy);
-                egui::Popup::menu(&resp).show(|ui| {
-                    for v in train::resolutions(&self.p.arch) {
-                        ui.selectable_value(&mut self.p.res, v, format!("{v} px"));
-                    }
-                });
-                let resp = kit::field_dropdown(ui, "Tile size", &format!("{} px", self.p.tile), !busy);
+                // The resolution follows the tile (`resolution`): no control of its own.
+                let res = resolution(&self.p.arch, self.p.tile);
+                let value = if res == self.p.tile { format!("{res} px") } else { format!("{} px  ·  trains at {res} px", self.p.tile) };
+                let resp = kit::field_dropdown(ui, "Tile size", &value, !busy).on_hover_text("Images are cut into tiles of this size at full resolution; training uses the nearest resolution the model size supports.");
                 egui::Popup::menu(&resp).show(|ui| {
                     for v in [640, 896, 1120, 1344, 1680] {
                         ui.selectable_value(&mut self.p.tile, v, format!("{v} px"));
                     }
                 });
-                ui.label(RichText::new("Images are cut into tiles at full resolution; keep the resolution equal to the tile size so nothing is downscaled.").size(10.5).color(FAINT));
                 self.start_field(ui, busy);
             });
         });
         if self.p.tile != tile {
-            self.gen += 1; // the fingerprint Retrain compares depends on it
+            self.gen += 1; // the fingerprint Train compares depends on it
         }
         self.versions_list(ui, busy);
         self.tools_row(ui, busy);
     }
 
-    /// "Training tools · 1.7 GB · Show in Finder · Remove…" (once installed).
+    /// "Training tools · 1.7 GB · runs on … · Show in Finder · Remove…" (once installed).
     fn tools_row(&mut self, ui: &mut Ui, busy: bool) {
         let Some(bytes) = self.env_bytes.filter(|&b| b > 0) else { return };
         let installing = matches!(self.env, Some(train::EnvState::Installing)) || self.running(J::Install).is_some();
@@ -615,7 +572,11 @@ impl Studio {
         kit::section(ui, "Training tools", |ui| {
             remove = kit::button(ui, ph::TRASH, "Remove…", Kind::Secondary, blocked);
             show = kit::button(ui, ph::FOLDER_OPEN, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }, Kind::Secondary, None);
-            ui.label(RichText::new(format!("{}  ·  Python, PyTorch, RF-DETR. Only needed to train.", size(bytes))).size(11.0).color(DIM));
+            let device = match &self.env {
+                Some(train::EnvState::Ready { device, .. }) => format!("  ·  runs on {}", device_name(device)),
+                _ => String::new(),
+            };
+            ui.label(RichText::new(format!("{}  ·  Python, PyTorch, RF-DETR{device}", size(bytes))).size(11.0).color(DIM));
         });
         if show {
             reveal(&train::env_dir());
@@ -625,7 +586,7 @@ impl Studio {
         }
     }
 
-    /// Details' "Start from": RF-DETR base, the model in use, or a model file of the same size.
+    /// Advanced's "Start from": RF-DETR base, the model in use, or a model file of the same size.
     fn start_field(&mut self, ui: &mut Ui, busy: bool) {
         let in_use = self.active_model().map(|m| pretty(&stem(m)));
         let value = match &self.p.start {
@@ -652,7 +613,7 @@ impl Studio {
         }
     }
 
-    /// Curve, stats and log of the current / last run.
+    /// Round, quality so far and its curve for the current / last run; the log behind "Show log".
     fn live(&mut self, ui: &mut Ui) {
         kit::section(ui, "Progress", |_| {});
         kit::group(ui, |ui| {
@@ -662,12 +623,16 @@ impl Studio {
                 ui,
                 &[
                     ("Round", last.map_or("—".into(), |c| format!("{} / {epochs}", c.0)), Color32::WHITE),
-                    ("Score (so far)", last.and_then(|c| c.2).map_or("—".into(), score), BLUE),
+                    ("Quality (so far)", last.and_then(|c| c.1).map_or("—".into(), quality), BLUE),
                 ],
             );
             ui.add_space(6.0);
             chart(ui, &self.curve, epochs);
-            ui.add_space(6.0);
+            ui.add_space(2.0);
+            self.show_log = Self::disclosure(ui, self.show_log, if self.show_log { "Hide log" } else { "Show log" }, "");
+            if !self.show_log {
+                return;
+            }
             egui::Frame::new().fill(Color32::from_black_alpha(80)).corner_radius(8).inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::vertical().id_salt("ai_log").max_height(96.0).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
@@ -685,16 +650,16 @@ impl Studio {
 
     fn versions_list(&mut self, ui: &mut Ui, busy: bool) {
         let mut import = false;
-        kit::section(ui, "Dataset versions", |ui| {
+        kit::section(ui, "Training sets", |ui| {
             import = kit::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, (busy || self.running(J::Pack).is_some()).then_some("Busy…"));
-            ui.label(RichText::new("Click one to train on it; click again for the current labels").size(11.0).color(DIM));
+            ui.label(RichText::new("Click one to train on it once; click again to undo").size(11.0).color(DIM));
         });
         if import {
             self.import_version(ui.ctx());
         }
         kit::group(ui, |ui| {
             if self.versions.is_empty() {
-                kit::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here.", DIM);
+                kit::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here as a training set.", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -725,7 +690,7 @@ impl Studio {
                 let x = r.left() + 34.0;
                 let tr = kit::text(p, pos2(x, r.top() + 14.0), Align2::LEFT_CENTER, &pretty(&name), semibold(12.5), TEXT, 220.0);
                 if chosen {
-                    pill(p, pos2(tr.right() + 8.0, tr.center().y), "Train on this", BLUE);
+                    pill(p, pos2(tr.right() + 8.0, tr.center().y), "Train on this once", BLUE);
                 } else if i == 0 {
                     pill(p, pos2(tr.right() + 8.0, tr.center().y), "Latest", Color32::from_white_alpha(28));
                 }
@@ -808,10 +773,10 @@ impl Studio {
                     Ok(meta) => {
                         let n = meta.classes.len();
                         let title = if meta.trained_at.len() >= 16 { pretty(&stamp(&meta.trained_at)) } else { stem(&m.path) };
-                        let tip = format!("{SCORE_TIP}\n\nmAP50 {:.3}  ·  mAP50-95 {:.3}", meta.metrics.map50, meta.metrics.map50_95);
+                        let tip = format!("{QUALITY_TIP}\n\nmAP50 {:.3}  ·  mAP50-95 {:.3}", meta.metrics.map50, meta.metrics.map50_95);
                         match broken {
                             Some(e) => (title, BROKEN.to_string(), RED, e.clone()),
-                            None => (title, format!("{}  ·  {n} class{}  ·  score {}", train::size_name(&meta.arch), if n == 1 { "" } else { "es" }, score(meta.metrics.map50)), DIM, tip),
+                            None => (title, format!("{}  ·  {n} class{}  ·  quality {}", train::size_name(&meta.arch), if n == 1 { "" } else { "es" }, quality(meta.metrics.map50)), DIM, tip),
                         }
                     }
                     Err(e) => (stem(&m.path), BROKEN.to_string(), RED, e.clone()),
@@ -829,15 +794,15 @@ impl Studio {
         }
         let Some(meta) = self.models.iter().find(|m| Some(&m.path) == active.as_ref()).and_then(|m| m.meta.as_ref().ok()).cloned() else { return };
         ui.add_space(10.0);
-        let ds = meta.dataset["version"].as_str().map_or(String::new(), |v| format!("  ·  dataset {}", pretty(v)));
-        self.model_details = Self::disclosure(ui, self.model_details, &format!("model in use: score per class, mAP, tile{ds}"));
+        let ds = meta.dataset["version"].as_str().map_or(String::new(), |v| format!("  ·  training set {}", pretty(v)));
+        self.model_details = Self::disclosure(ui, self.model_details, "Details", &format!("model in use: quality per class, mAP, tile{ds}"));
         if !self.model_details {
             return;
         }
         kit::tiles(
             ui,
             &[
-                ("Score", score(meta.metrics.map50), BLUE),
+                ("Quality", quality(meta.metrics.map50), BLUE),
                 ("mAP50", format!("{:.3}", meta.metrics.map50), BLUE),
                 ("mAP50-95", format!("{:.3}", meta.metrics.map50_95), CYAN),
                 ("Size", train::size_name(&meta.arch).to_string(), Color32::WHITE),
@@ -858,12 +823,12 @@ impl Studio {
                 kit::dot(p, pos2(r.left() + 10.0, r.center().y), c.color);
                 let name_w = (r.width() * 0.3).clamp(90.0, 180.0);
                 kit::text(p, pos2(r.left() + 24.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.5), TEXT, name_w - 8.0);
-                p.text(pos2(r.right() - 2.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), score), kit::mono(11.5), TEXT);
-                let bar = Rect::from_min_max(pos2(r.left() + 24.0 + name_w, r.center().y - 2.0), pos2(r.right() - 90.0, r.center().y + 2.0));
+                p.text(pos2(r.right() - 2.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), quality), kit::mono(11.5), TEXT);
+                let bar = Rect::from_min_max(pos2(r.left() + 24.0 + name_w, r.center().y - 2.0), pos2(r.right() - 140.0, r.center().y + 2.0));
                 kit::bar(p, bar, v.unwrap_or(0.0), BLUE);
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Score per class (mAP50 × 100), on the images set aside to check the model of {}", pretty(&stamp(&meta.trained_at)))).size(10.5).color(FAINT)).on_hover_text(SCORE_TIP);
+            ui.label(RichText::new(format!("Quality per class (mAP50 × 100), on the images kept aside to test the model of {}", pretty(&stamp(&meta.trained_at)))).size(10.5).color(FAINT)).on_hover_text(QUALITY_TIP);
             let from = match meta.start_from.as_str() {
                 "" | "coco" => "RF-DETR base (COCO)".to_string(),
                 f => f.to_string(),
@@ -877,10 +842,10 @@ impl Studio {
         let (title, body) = if p == train::env_dir() {
             (
                 format!("Move the training tools ({}) to the {TRASH}?", size(self.env_bytes.unwrap_or(0))),
-                "Projects, labels, datasets and models stay, and Suggest / Find keep working. Training needs them installed again (≈ 1 GB download).".to_string(),
+                "Projects, labels, training sets and models stay, and Find keeps working. Training needs them installed again (≈ 1 GB download).".to_string(),
             )
         } else if p.is_dir() {
-            (format!("Move dataset version “{}” to the {TRASH}?", pretty(&name_of(&p))), "Models trained from it keep working.".to_string())
+            (format!("Move training set “{}” to the {TRASH}?", pretty(&name_of(&p))), "Models trained from it keep working.".to_string())
         } else {
             (format!("Move model “{}” to the {TRASH}?", stem(&p)), format!("You can put it back from the {TRASH}."))
         };
@@ -933,24 +898,20 @@ fn progress(ui: &mut Ui, job: &Job, stop: &str) -> bool {
     cancel
 }
 
-/// mAP50 ("Score") / mAP50-95 (left axis, 0–100) and loss ("Error", own scale, right axis) per epoch.
-fn chart(ui: &mut Ui, curve: &[(u32, f32, Option<f32>, Option<f32>)], epochs: u32) {
+/// Quality (mAP50 × 100) per round, on a 0–100 axis.
+fn chart(ui: &mut Ui, curve: &[(u32, Option<f32>)], epochs: u32) {
     let h = (ui.available_width() * 0.32).clamp(150.0, 220.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    resp.on_hover_text(SCORE_TIP);
+    resp.on_hover_text(QUALITY_TIP);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 8.0, Color32::from_black_alpha(70));
-    let plot = Rect::from_min_max(rect.min + vec2(40.0, 30.0), rect.max - vec2(44.0, 24.0));
+    let plot = Rect::from_min_max(rect.min + vec2(40.0, 26.0), rect.max - vec2(20.0, 24.0));
     let small = FontId::proportional(10.0);
-    let max_loss = curve.iter().map(|c| c.1).fold(0.0f32, f32::max).max(1e-6);
     for k in 0..=4 {
         let t = k as f32 / 4.0;
         let y = plot.bottom() - plot.height() * t;
         p.hline(plot.x_range(), y, Stroke::new(1.0, Color32::from_white_alpha(if k == 0 { 30 } else { 11 })));
         p.text(pos2(plot.left() - 8.0, y), Align2::RIGHT_CENTER, format!("{:.0}", t * 100.0), small.clone(), DIM);
-        if !curve.is_empty() {
-            p.text(pos2(plot.right() + 8.0, y), Align2::LEFT_CENTER, format!("{:.2}", max_loss * t), small.clone(), ORANGE.gamma_multiply(0.75));
-        }
     }
     let epochs = epochs.max(1);
     let step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000].into_iter().find(|s| epochs / s <= 5).unwrap_or(epochs);
@@ -958,52 +919,31 @@ fn chart(ui: &mut Ui, curve: &[(u32, f32, Option<f32>, Option<f32>)], epochs: u3
         let x = plot.left() + plot.width() * e as f32 / epochs as f32;
         p.text(pos2(x, plot.bottom() + 11.0), Align2::CENTER_CENTER, e.to_string(), small.clone(), DIM);
     }
-    p.text(pos2(plot.left() - 8.0, rect.top() + 14.0), Align2::RIGHT_CENTER, "score", small.clone(), DIM);
-    p.text(pos2(plot.right() + 8.0, rect.top() + 14.0), Align2::LEFT_CENTER, "error", small.clone(), ORANGE.gamma_multiply(0.75));
-    // legend
-    let mut lx = plot.left();
-    // ponytail: plain names; mAP50 / mAP50-95 / loss are what the lines are (hover-free chart)
-    for (name, col) in [("Score", BLUE), ("Score, tight boxes", CYAN), ("Error", ORANGE)] {
-        p.line_segment([pos2(lx, rect.top() + 14.0), pos2(lx + 14.0, rect.top() + 14.0)], Stroke::new(2.0, col));
-        let g = p.layout_no_wrap(name.into(), FontId::proportional(10.5), Color32::from_gray(210));
-        let w = g.size().x;
-        p.galley(pos2(lx + 20.0, rect.top() + 14.0 - g.size().y / 2.0), g, Color32::WHITE);
-        lx += w + 38.0;
-    }
-    if curve.is_empty() {
-        p.text(plot.center(), Align2::CENTER_CENTER, "The model's score appears here after each round", FontId::proportional(12.0), FAINT);
-        return;
-    }
+    p.text(pos2(plot.left() - 8.0, rect.top() + 12.0), Align2::RIGHT_CENTER, "quality", small.clone(), DIM);
+    p.text(pos2(plot.right(), plot.bottom() + 11.0), Align2::RIGHT_CENTER, "round", small, DIM);
     let x = |e: u32| plot.left() + plot.width() * e as f32 / epochs as f32;
     let y = |v: f32| plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
-    let map50: Vec<egui::Pos2> = curve.iter().filter_map(|c| Some(pos2(x(c.0), y(c.2?)))).collect();
-    // soft fill under mAP50
-    if map50.len() > 1 {
-        let mut mesh = egui::Mesh::default();
-        for w in map50.windows(2) {
-            let i = mesh.vertices.len() as u32;
-            let (top, bot) = (BLUE.gamma_multiply(0.28), BLUE.gamma_multiply(0.0));
-            mesh.colored_vertex(w[0], top);
-            mesh.colored_vertex(w[1], top);
-            mesh.colored_vertex(pos2(w[1].x, plot.bottom()), bot);
-            mesh.colored_vertex(pos2(w[0].x, plot.bottom()), bot);
-            mesh.add_triangle(i, i + 1, i + 2);
-            mesh.add_triangle(i, i + 2, i + 3);
-        }
-        p.add(egui::Shape::mesh(mesh));
+    let pts: Vec<egui::Pos2> = curve.iter().filter_map(|c| Some(pos2(x(c.0), y(c.1?)))).collect();
+    let Some(&last) = pts.last() else {
+        p.text(plot.center(), Align2::CENTER_CENTER, "The model's quality appears here after each round", FontId::proportional(12.0), FAINT);
+        return;
+    };
+    // soft fill under the line
+    let mut mesh = egui::Mesh::default();
+    for w in pts.windows(2) {
+        let i = mesh.vertices.len() as u32;
+        let (top, bot) = (BLUE.gamma_multiply(0.28), BLUE.gamma_multiply(0.0));
+        mesh.colored_vertex(w[0], top);
+        mesh.colored_vertex(w[1], top);
+        mesh.colored_vertex(pos2(w[1].x, plot.bottom()), bot);
+        mesh.colored_vertex(pos2(w[0].x, plot.bottom()), bot);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
     }
-    let series = [
-        (curve.iter().map(|c| pos2(x(c.0), y(c.1 / max_loss))).collect::<Vec<_>>(), ORANGE, 1.5),
-        (curve.iter().filter_map(|c| Some(pos2(x(c.0), y(c.3?)))).collect(), CYAN, 2.0),
-        (map50, BLUE, 2.2),
-    ];
-    for (pts, col, wd) in series {
-        if let Some(&last) = pts.last() {
-            if pts.len() > 1 {
-                p.add(egui::Shape::line(pts, Stroke::new(wd, col)));
-            }
-            p.circle_filled(last, 3.5, col);
-            p.circle_stroke(last, 3.5, Stroke::new(1.5, Color32::from_black_alpha(120)));
-        }
+    p.add(egui::Shape::mesh(mesh));
+    if pts.len() > 1 {
+        p.add(egui::Shape::line(pts, Stroke::new(2.2, BLUE)));
     }
+    p.circle_filled(last, 3.5, BLUE);
+    p.circle_stroke(last, 3.5, Stroke::new(1.5, Color32::from_black_alpha(120)));
 }
