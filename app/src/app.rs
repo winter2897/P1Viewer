@@ -6,6 +6,7 @@
 mod flow;
 
 use crate::adjust::{self, AdjustUi};
+use crate::ai::Event;
 use crate::canvas;
 use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader, Tier};
@@ -562,7 +563,7 @@ impl App {
         if self.done_modal_keys(ctx) {
             return;
         }
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.open {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.is_open() {
             return;
         }
         if self.crop.is_some() {
@@ -1061,7 +1062,7 @@ impl App {
                     if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box to add a label, click to add a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::SPARKLE, self.ai.open, "AI Studio (A): train a model, find defects").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.is_open(), "AI Studio (A): train a model, find defects").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });
@@ -1462,10 +1463,10 @@ impl eframe::App for App {
                 self.status_bar(ui, img);
                 if self.crop.is_some() {
                     self.crop_bar(ui, img, full);
-                } else if !self.ai.open {
+                } else if !self.ai.is_open() {
                     self.bottom_bar(ui, img, full);
                 }
-                if !self.ai.open {
+                if !self.ai.is_open() {
                     self.toolbar(ui, full);
                 }
                 if self.show_info {
@@ -1481,51 +1482,52 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
-        let picked = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
-        if let Some(t) = self.ai.toast.take() {
-            self.toast(t);
-        }
-        let touched = std::mem::take(&mut self.ai.touched);
-        for p in &touched {
-            self.notes.invalidate(p);
-        }
-        if !touched.is_empty() {
-            self.scan(&ctx, touched);
-        }
-        self.say_after_done(&ctx);
-        if let Some(p) = self.ai.opened.take() {
-            self.notes.open_project(&p);
-        }
-        if std::mem::take(&mut self.ai.found) {
-            self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
-            self.notes.select_first_suggestion(); // Find finished, staying on this image
-        }
-        if std::mem::take(&mut self.ai.start_labeling) {
-            self.set_label(true);
-            self.flow.jump = true;
-            if self.files.is_empty() {
-                // nothing open: the project's first folder
-                if let Some(d) = self.notes.project().and_then(|p| ::notes::load_project(p).ok()).and_then(|s| s.folders.first().cloned()) {
-                    self.open(d);
-                }
-            }
-        }
+        self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
         if edited {
             if let Some(p) = self.current().cloned() {
                 let s = label_state(&p, self.notes.project(), self.notes.min_score());
                 self.flow.st.insert(p, s);
             }
         }
-        if let Some(p) = picked {
-            // Review: straight into Annotate, on the images that have suggestions
-            self.set_label(true);
-            self.flow.filter = Filter::Suggest;
-            self.grid = false;
-            match self.files.iter().position(|f| *f == p) {
-                Some(i) => self.go(i),
-                None => self.open(p),
+        let mut touched = Vec::new();
+        for e in self.ai.drain() {
+            match e {
+                Event::Toast(t) => self.toast(t),
+                Event::Touched(p) => {
+                    self.notes.invalidate(&p);
+                    touched.push(p);
+                }
+                Event::OpenProject(p) => self.notes.open_project(&p),
+                Event::Found => {
+                    self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
+                    self.notes.select_first_suggestion(); // Find finished, staying on this image
+                }
+                Event::StartLabelling => {
+                    self.set_label(true);
+                    self.flow.jump = true;
+                    if self.files.is_empty() {
+                        // nothing open: the project's first folder
+                        if let Some(d) = self.notes.project().and_then(|p| ::notes::load_project(p).ok()).and_then(|s| s.folders.first().cloned()) {
+                            self.open(d);
+                        }
+                    }
+                }
+                Event::Show(p) => {
+                    // Review: straight into Annotate, on the images that have suggestions
+                    self.set_label(true);
+                    self.flow.filter = Filter::Suggest;
+                    self.grid = false;
+                    match self.files.iter().position(|f| *f == p) {
+                        Some(i) => self.go(i),
+                        None => self.open(p),
+                    }
+                }
             }
         }
+        if !touched.is_empty() {
+            self.scan(&ctx, touched);
+        }
+        self.say_after_done(&ctx);
         if let Some(t) = self.notes.take_toast() {
             self.toast(t);
         }

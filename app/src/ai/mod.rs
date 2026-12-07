@@ -98,18 +98,26 @@ fn disk_key() -> DiskKey {
 
 // --- studio -------------------------------------------------------------------
 
+/// What the Studio tells the viewer; app.rs takes them each frame (`Studio::drain`).
+pub enum Event {
+    /// One-line message for the viewer's toast (training finished, Find finished).
+    Toast(String),
+    /// An image whose notes a job rewrote on disk: the viewer reloads it.
+    Touched(PathBuf),
+    /// A folder Find found something: switch the filter to Suggestions.
+    Found,
+    /// A dataset import opened this project: the Annotate panel follows.
+    OpenProject(String),
+    /// An "Open Annotate" button: turn Annotate on.
+    StartLabelling,
+    /// "Show": go to this image (the Studio closed itself).
+    Show(PathBuf),
+}
+
 pub struct Studio {
-    pub open: bool,
-    /// Images whose notes a job rewrote on disk; app.rs hands them to the viewer to reload.
-    pub touched: Vec<PathBuf>,
-    /// Set by the "Annotate" buttons; app.rs turns Label mode on and clears it.
-    pub start_labeling: bool,
-    /// One-line message for the viewer's toast (training finished, Find finished); app.rs takes it.
-    pub toast: Option<String>,
-    /// Set when a folder Find finishes; app.rs switches the filter to Suggestions and clears it.
-    pub found: bool,
-    /// A dataset import opened this project; app.rs hands it to the Annotate panel.
-    pub opened: Option<String>,
+    open: bool,
+    /// For app.rs, in the order they happened (`drain`).
+    events: Vec<Event>,
     p: Prefs,
     jobs: HashMap<J, Job>,
     project: Option<String>,
@@ -162,11 +170,7 @@ impl Studio {
         let p = ctx.data_mut(|d| d.get_persisted::<Prefs>(Id::unique(PREFS))).unwrap_or_default();
         let mut s = Studio {
             open: false,
-            touched: Vec::new(),
-            start_labeling: false,
-            toast: None,
-            found: false,
-            opened: None,
+            events: Vec::new(),
             p,
             jobs: HashMap::new(),
             project: None,
@@ -203,6 +207,15 @@ impl Studio {
             s.details = t == "advanced";
         }
         s
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// The events since the last call (toasts, rewritten images, "Show", …), oldest first.
+    pub fn drain(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
     }
 
     /// Open or close.

@@ -56,14 +56,13 @@ fn reveal(p: &Path) {
 }
 
 impl Studio {
-    /// Draws the studio when open. `dir`: the viewer's folder. Returns an image the viewer should
-    /// jump to ("Show"; the studio closes itself then).
-    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, _current: Option<&PathBuf>) -> Option<PathBuf> {
+    /// Draws the studio when open. `dir`: the viewer's folder. "Show" closes it with `Event::Show`.
+    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, _current: Option<&PathBuf>) {
         self.poll(ctx);
         if !self.open {
             // poll may have changed them (a finished training puts its model in use)
             ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), self.p.clone()));
-            return None;
+            return;
         }
         self.sync(ctx);
         let screen = ctx.content_rect();
@@ -80,11 +79,11 @@ impl Studio {
         });
         self.delete_dialog(ctx);
         let key_a = !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::A));
-        if (resp.should_close() && self.confirm_delete.is_none()) || key_a || go.is_some() || self.start_labeling {
+        if (resp.should_close() && self.confirm_delete.is_none()) || key_a || go.is_some() {
             self.open = false;
         }
+        self.events.extend(go.map(Event::Show));
         ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), self.p.clone()));
-        go
     }
 
     fn page(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) -> Option<PathBuf> {
@@ -253,7 +252,12 @@ impl Studio {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             match &st.action {
-                Action::NewProject | Action::AddClasses => self.start_labeling |= ui::big_button(ui, ph::BOUNDING_BOX, "Open Annotate", None),
+                Action::NewProject | Action::AddClasses => {
+                    if ui::big_button(ui, ph::BOUNDING_BOX, "Open Annotate", None) {
+                        self.events.push(Event::StartLabelling);
+                        self.open = false;
+                    }
+                }
                 Action::ShowImage(p) => {
                     if ui::big_button(ui, ph::IMAGE, "Show", None) {
                         go = Some(p.clone());

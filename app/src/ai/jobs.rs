@@ -133,12 +133,13 @@ impl Studio {
                 Msg::Versions(v) => self.versions = v,
                 Msg::Banner(m, raw) => self.msg = Some((m, raw)),
                 Msg::Packed(r, version) => {
-                    self.toast = Some(r.unwrap_or_else(|e| e));
+                    self.events.push(Event::Toast(r.unwrap_or_else(|e| e)));
                     self.reload(ctx); // an import may have switched the project
                     self.list_versions(ctx);
                     self.list_models(ctx);
                     if version.is_some() {
-                        (self.train_on, self.opened) = (version, self.project.clone());
+                        self.train_on = version;
+                        self.events.extend(self.project.clone().map(Event::OpenProject));
                     }
                 }
                 Msg::Train(e) => match e {
@@ -161,7 +162,7 @@ impl Studio {
                         let s = meta.as_ref().map_or_else(|| ("Model ready".into(), None), result_line);
                         if !self.open {
                             // the Studio stays open on the result; closed, it goes to a toast
-                            self.toast = Some(s.1.as_ref().map_or(s.0.clone(), |w| format!("{}. {w}", s.0)));
+                            self.events.push(Event::Toast(s.1.as_ref().map_or(s.0.clone(), |w| format!("{}. {w}", s.0))));
                         }
                         self.train_end = Some(Ok(s));
                         self.list_models(ctx);
@@ -175,7 +176,7 @@ impl Studio {
                 Msg::Models(v) => self.models = v,
                 Msg::Progress(..) => unreachable!("handled per job"),
                 Msg::Provider(p) => self.provider = Some(p),
-                Msg::Saved(p) => self.touched.push(p),
+                Msg::Saved(p) => self.events.push(Event::Touched(p)),
                 Msg::Broken(p, e) => {
                     self.broken.insert(p, e);
                 }
@@ -183,11 +184,14 @@ impl Studio {
                     // One image: the panel shows its suggestions; a folder run reports here.
                     match r {
                         Ok(s) if n > 1 => {
-                            self.found = !s.starts_with("Found 0 "); // ponytail: count via the message, it's ours
-                            self.toast = Some(s);
+                            let found = !s.starts_with("Found 0 "); // ponytail: count via the message, it's ours
+                            self.events.push(Event::Toast(s));
+                            if found {
+                                self.events.push(Event::Found);
+                            }
                         }
                         Ok(_) => {}
-                        Err(e) => self.toast = Some(e),
+                        Err(e) => self.events.push(Event::Toast(e)),
                     }
                     self.gen += 1; // recount
                 }
