@@ -108,13 +108,12 @@ impl Studio {
         ui.label(RichText::new("Project").size(10.5).color(DIM));
         ui.add_space(3.0);
         // Read-only: projects are created, switched and edited in the Annotate panel.
-        let (r, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-        ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(60));
+        let (r, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
         let (name, col) = match &self.project {
             Some(p) => (p.as_str(), Color32::WHITE),
             None => ("No project", DIM),
         };
-        kit::text(ui.painter(), pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), col, r.width() - 20.0);
+        kit::text(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER, name, semibold(12.5), col, r.width());
         resp.on_hover_text("Switch or edit projects in Annotate (N)");
 
         ui.add_space(16.0);
@@ -597,7 +596,7 @@ impl Studio {
             return;
         }
         let mut import = false;
-        kit::section(ui, "Models", |ui| {
+        kit::section(ui, "", |ui| {
             import = kit::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, None);
         });
         if import {
@@ -627,7 +626,7 @@ impl Studio {
                 if in_use {
                     let g = ui.painter().layout_no_wrap("In use".into(), semibold(10.5), Color32::WHITE);
                     pill(ui.painter(), pos2(slot.right() - g.size().x - 14.0, slot.center().y), "In use", BLUE);
-                } else {
+                } else if m.meta.is_ok() && !self.broken.contains_key(&m.path) {
                     let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     if kit::button(&mut c, "", "Use", Kind::Secondary, None) {
                         use_it = Some(m.path.clone());
@@ -661,7 +660,7 @@ impl Studio {
         if let Some(src) = export {
             self.export_model(&src);
         }
-        let Some((path, meta)) = self.models.iter().find(|m| Some(&m.path) == active.as_ref()).and_then(|m| Some((m.path.clone(), m.meta.as_ref().ok()?.clone()))) else { return };
+        let Some(meta) = self.models.iter().find(|m| Some(&m.path) == active.as_ref()).and_then(|m| m.meta.as_ref().ok()).cloned() else { return };
         ui.add_space(10.0);
         let ds = meta.dataset["version"].as_str().map_or(String::new(), |v| format!("  ·  dataset {}", pretty(v)));
         self.model_details = Self::disclosure(ui, self.model_details, &format!("model in use: per class, mAP, tile{ds}"));
@@ -696,7 +695,7 @@ impl Studio {
                 kit::bar(p, bar, v.unwrap_or(0.0), BLUE);
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("mAP50 per class, on the images set aside to check {}", stem(&path))).size(10.5).color(FAINT));
+            ui.label(RichText::new(format!("mAP50 per class, on the images set aside to check the model of {}", pretty(&stamp(&meta.trained_at)))).size(10.5).color(FAINT));
         });
     }
 
@@ -756,7 +755,7 @@ fn progress(ui: &mut Ui, job: &Job, stop: &str) -> bool {
     cancel
 }
 
-/// mAP50 / mAP50-95 (left axis, 0–1) and loss (own scale, right axis) per epoch.
+/// mAP50 ("Finds") / mAP50-95 (left axis, 0–1) and loss ("Error", own scale, right axis) per epoch.
 fn chart(ui: &mut Ui, curve: &[(u32, f32, Option<f32>, Option<f32>)], epochs: u32) {
     let h = (ui.available_width() * 0.32).clamp(150.0, 220.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -780,11 +779,12 @@ fn chart(ui: &mut Ui, curve: &[(u32, f32, Option<f32>, Option<f32>)], epochs: u3
         let x = plot.left() + plot.width() * e as f32 / epochs as f32;
         p.text(pos2(x, plot.bottom() + 11.0), Align2::CENTER_CENTER, e.to_string(), small.clone(), DIM);
     }
-    p.text(pos2(plot.left() - 8.0, rect.top() + 14.0), Align2::RIGHT_CENTER, "mAP", small.clone(), DIM);
-    p.text(pos2(plot.right() + 8.0, rect.top() + 14.0), Align2::LEFT_CENTER, "loss", small.clone(), ORANGE.gamma_multiply(0.75));
+    p.text(pos2(plot.left() - 8.0, rect.top() + 14.0), Align2::RIGHT_CENTER, "finds", small.clone(), DIM);
+    p.text(pos2(plot.right() + 8.0, rect.top() + 14.0), Align2::LEFT_CENTER, "error", small.clone(), ORANGE.gamma_multiply(0.75));
     // legend
     let mut lx = plot.left();
-    for (name, col) in [("mAP50", BLUE), ("mAP50-95", CYAN), ("Loss", ORANGE)] {
+    // ponytail: plain names; mAP50 / mAP50-95 / loss are what the lines are (hover-free chart)
+    for (name, col) in [("Finds", BLUE), ("Finds, tight boxes", CYAN), ("Error", ORANGE)] {
         p.line_segment([pos2(lx, rect.top() + 14.0), pos2(lx + 14.0, rect.top() + 14.0)], Stroke::new(2.0, col));
         let g = p.layout_no_wrap(name.into(), FontId::proportional(10.5), Color32::from_gray(210));
         let w = g.size().x;
@@ -792,7 +792,7 @@ fn chart(ui: &mut Ui, curve: &[(u32, f32, Option<f32>, Option<f32>)], epochs: u3
         lx += w + 38.0;
     }
     if curve.is_empty() {
-        p.text(plot.center(), Align2::CENTER_CENTER, "Loss and mAP appear here after each epoch", FontId::proportional(12.0), FAINT);
+        p.text(plot.center(), Align2::CENTER_CENTER, "How well it finds defects appears here after each round", FontId::proportional(12.0), FAINT);
         return;
     }
     let x = |e: u32| plot.left() + plot.width() * e as f32 / epochs as f32;
