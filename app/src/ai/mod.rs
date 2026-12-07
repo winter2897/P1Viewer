@@ -14,7 +14,7 @@ mod view;
 use ::{dataset, detect, notes, train};
 
 use crate::loader;
-pub use status::{duration, Action, Here, Status};
+pub use status::{Action, Here, Status};
 use status::{health, Facts, Health, Since, Tools};
 use egui::Id;
 use notes::{Kind, Note, MIN_PER_CLASS};
