@@ -80,13 +80,27 @@ fn p1model_round_trip() {
     let p2 = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
     assert_ne!(p, p2);
     let other = d.join("other-models");
-    let imported = import_into(&other, &p).unwrap();
+    let imported = import_into(&other, &p, None).unwrap();
+    assert_eq!(import_into(&other, &p, Some("Mine")).unwrap().parent().unwrap(), other.join("Mine"));
     assert_eq!(read_meta(&imported).unwrap(), m);
     assert_eq!(list_in(&models, "Cột điện – Khách A").len(), 2);
     assert_eq!(list_in(&other, "Cột điện – Khách A"), vec![imported]);
     assert!(list_in(&models, "nope").is_empty());
     assert!(read_meta(&onnx).is_err());
     fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn resume_only_with_same_opts() {
+    let out = tmp("resume");
+    let opts = TrainOpts::default();
+    assert!(!resumable(&out, &opts)); // no checkpoint
+    fs::write(out.join("last.ckpt"), b"x").unwrap();
+    assert!(!resumable(&out, &opts)); // checkpoint without its options
+    fs::write(out.join("opts.json"), opts_key(&opts).to_string()).unwrap();
+    assert!(resumable(&out, &opts));
+    assert!(!resumable(&out, &TrainOpts { batch: 1, ..opts }));
+    fs::remove_dir_all(&out).unwrap();
 }
 
 /// Tiny synthetic COCO dataset in the `dataset::export` layout: red/blue boxes on grey.

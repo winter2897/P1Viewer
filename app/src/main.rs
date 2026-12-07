@@ -20,6 +20,7 @@ use std::sync::Arc;
 static ALLOC: bigalloc::BigMmap = bigalloc::BigMmap;
 
 fn main() -> eframe::Result {
+    train::set_app_version(env!("CARGO_PKG_VERSION"));
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     // Empty icon = eframe leaves the Dock icon alone (else it swaps in the egui logo at launch).
     #[cfg(not(windows))]

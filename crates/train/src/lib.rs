@@ -237,8 +237,15 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
     let script = env.join("train.py");
     fs::write(&script, TRAIN_PY)?;
     let last = out.join("last.ckpt");
-    let py_opts = json!({"arch": opts.arch, "epochs": opts.epochs, "batch": opts.batch, "resolution": opts.resolution,
-                         "device": opts.device, "resume": last.exists().then_some(&last)});
+    // A checkpoint made with other settings would fail late or ignore them: resume only on a match.
+    let resume = resumable(out, opts);
+    if !resume {
+        let _ = fs::remove_file(&last);
+    }
+    let key = opts_key(opts);
+    fs::write(out.join("opts.json"), key.to_string())?;
+    let mut py_opts = key;
+    py_opts["resume"] = json!(resume.then_some(&last));
     let log_path = out.join("train.log");
     let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut child = python(env)
@@ -280,6 +287,17 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
         }
     });
     Ok(Run { rx, stdin: Mutex::new(stdin) })
+}
+
+/// `out_dir` holds a stopped run's `last.ckpt` made with exactly `opts`: `start` continues it.
+pub fn resumable(out_dir: &Path, opts: &TrainOpts) -> bool {
+    let saved = fs::read(out_dir.join("opts.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    out_dir.join("last.ckpt").exists() && saved == Some(opts_key(opts))
+}
+
+/// The options a checkpoint depends on, as saved next to it (`opts.json`).
+fn opts_key(o: &TrainOpts) -> Value {
+    json!({"arch": o.arch, "epochs": o.epochs, "batch": o.batch, "resolution": o.resolution, "device": o.device})
 }
 
 #[derive(Debug, PartialEq)]
@@ -387,15 +405,16 @@ pub fn read_meta(p1model: &Path) -> io::Result<Value> {
     Ok(meta)
 }
 
-/// Copy a `.p1model` (e.g. trained on another machine) into `models_dir()/<its project>/`.
-pub fn import_model(path: &Path) -> io::Result<PathBuf> {
-    import_into(&models_dir(), path)
+/// Copy a `.p1model` (e.g. trained on another machine) into `models_dir()/<project>/`: the
+/// project it was trained for, or `to` (another project with the same class ids).
+pub fn import_model(path: &Path, to: Option<&str>) -> io::Result<PathBuf> {
+    import_into(&models_dir(), path, to)
 }
 
-fn import_into(models: &Path, path: &Path) -> io::Result<PathBuf> {
+fn import_into(models: &Path, path: &Path, to: Option<&str>) -> io::Result<PathBuf> {
     let meta = read_meta(path)?;
     let stem = path.file_stem().and_then(OsStr::to_str).unwrap_or("model");
-    let dest = unique(&models.join(dir_name(meta["project"].as_str().unwrap_or_default())), stem);
+    let dest = unique(&models.join(dir_name(to.unwrap_or(meta["project"].as_str().unwrap_or_default()))), stem);
     fs::create_dir_all(dest.parent().unwrap())?;
     fs::copy(path, &dest)?;
     Ok(dest)

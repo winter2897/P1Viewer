@@ -64,10 +64,12 @@ enum J {
     Scan,
     Env,
     Train,
+    /// Installing the training tools (its own button: needs no labels).
+    Install,
     Models,
     Versions,
     Detect,
-    /// Export or import of a dataset version.
+    /// Export or import of a dataset version or a model file.
     Pack,
 }
 
@@ -100,8 +102,10 @@ enum Msg {
     /// A model that failed to load, with the raw error.
     Broken(PathBuf, String),
     Saved(PathBuf),
-    /// Dataset export / import finished: the message, and an imported version to train on.
+    /// Dataset or model export / import finished: the message, and an imported version to train on.
     Packed(Result<String, String>, Option<PathBuf>),
+    /// Banner text and its raw detail (an import that needs the user's attention).
+    Banner(String, String),
 }
 
 struct Job {
@@ -148,6 +152,8 @@ struct Health {
     not_in_valid: Vec<String>,
     /// More done images the split needs before it sets any aside for validation (0 = enough).
     more: usize,
+    /// `dataset::fingerprint` of what Train would cut now (empty without a project).
+    fp: String,
 }
 
 /// What a scan depends on besides the folder contents: the notes and projects folders' change
@@ -206,6 +212,9 @@ pub struct Studio {
     provider: Option<String>,
     /// Banner text, and the raw detail shown on hover.
     msg: Option<(String, String)>,
+    /// A model file trained for another project whose class ids match the open one, waiting for
+    /// "Add to the open project" or "Add to <its project>" (the banner's buttons): (file, its project, it exists here).
+    adopt: Option<(PathBuf, String, bool)>,
 }
 
 impl Studio {
@@ -243,6 +252,7 @@ impl Studio {
             confirm_delete: None,
             provider: None,
             msg: None,
+            adopt: None,
         };
         // Dev / screenshot aid: `P1_AI_STUDIO=train|models` opens that page at launch.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
@@ -264,7 +274,7 @@ impl Studio {
     /// Re-read the project, then rescan labels, env state, versions and models in the background.
     fn refresh(&mut self, ctx: &egui::Context) {
         self.reload(ctx);
-        if !self.jobs.contains_key(&J::Train) {
+        if !self.jobs.contains_key(&J::Train) && !self.jobs.contains_key(&J::Install) {
             self.jobs.insert(J::Env, spawn(ctx, |tx, _| tx.send(Msg::Env(train::env_state()))));
         }
         self.list_models(ctx);
@@ -288,6 +298,8 @@ impl Studio {
             self.train_on = None;
             self.files.clear();
             self.health = Health::default();
+            // The old project's models must not run (`active_model` falls back to the list).
+            (self.models, self.versions) = (Vec::new(), Vec::new());
             self.list_models(ctx);
             self.list_versions(ctx);
         }
@@ -373,10 +385,12 @@ impl Studio {
                 }
                 Msg::Env(s) => self.env = Some(s),
                 Msg::Versions(v) => self.versions = v,
+                Msg::Banner(m, raw) => self.msg = Some((m, raw)),
                 Msg::Packed(r, version) => {
                     self.toast = Some(r.unwrap_or_else(|e| e));
                     self.reload(ctx); // an import may have switched the project
                     self.list_versions(ctx);
+                    self.list_models(ctx);
                     if version.is_some() {
                         (self.train_on, self.opened) = (version, self.project.clone());
                     }
@@ -393,19 +407,22 @@ impl Studio {
                         self.curve.push((epoch, loss, map50, map50_95));
                     }
                     train::Event::Done { model } => {
-                        // The new model is put in use: it was trained on more labels.
-                        if let Some(p) = &self.project {
-                            self.p.active_model.insert(p.clone(), model.clone());
+                        // Put in use for the project it was trained for (the user may have switched since).
+                        let meta = detect::read_meta(&model).ok();
+                        if let Some(m) = &meta {
+                            self.p.active_model.insert(m.project.clone(), model.clone());
                         }
-                        let finds = detect::read_meta(&model).map(|m| format!(" — finds {} of defects", pct(m.metrics.map50))).unwrap_or_default();
-                        self.toast = Some(format!("Model ready{finds}"));
-                        self.train_end = Some(Ok(format!("Done{finds}. Now in use: press Find in Annotate (N).")));
-                        self.open = false; // back to the images
+                        let s = meta.map(|m| format!(" — score {}", score(m.metrics.map50))).unwrap_or_default();
+                        self.toast = Some(format!("Model ready{s}"));
+                        self.train_end = Some(Ok(format!("Done{s}. Now in use: press Find in Annotate (N).")));
+                        if self.tab == Tab::Train {
+                            self.open = false; // back to the images, unless reading Models
+                        }
                         self.list_models(ctx);
                         self.list_versions(ctx);
                     }
                     train::Event::Failed(e) => {
-                        self.train_end = Some(Err(if e == train::CANCELLED { "Stopped. Train again to continue where it left off.".into() } else { e }));
+                        self.train_end = Some(Err(if e == train::CANCELLED { "Stopped.".into() } else { e }));
                         self.list_versions(ctx);
                     }
                 },
@@ -445,18 +462,30 @@ impl Studio {
         self.set.iter().flat_map(|s| &s.classes).filter(|c| self.health.done.get(&c.id).copied().unwrap_or(0) >= MIN_PER_CLASS).collect()
     }
 
-    /// (labels the in-use model's dataset had, labels of ready classes added since), or None
-    /// without a model in use. A dataset this app no longer has (imported model, deleted version,
-    /// or one made before versions recorded labels) counts as up to date.
-    fn since_model(&self) -> Option<(usize, usize)> {
+    /// The dataset version the in-use model was trained on, if this app still has it.
+    fn model_version(&self) -> Option<&dataset::Version> {
         let m = self.active_model()?;
-        let meta = self.models.iter().find(|r| &r.path == m).and_then(|r| r.meta.as_ref().ok());
-        let name = meta.and_then(|m| m.dataset["version"].as_str());
-        let Some(had) = self.versions.iter().find(|v| Some(name_of(&v.path).as_str()) == name).map(|v| &v.stats.labels).filter(|l| !l.is_empty()) else {
-            return Some((0, 0));
-        };
+        let name = self.models.iter().find(|r| &r.path == m)?.meta.as_ref().ok()?.dataset["version"].as_str()?;
+        self.versions.iter().find(|v| name_of(&v.path) == name)
+    }
+
+    /// What changed since the in-use model's dataset (counts), or None without a model in use.
+    /// A dataset this app no longer has (imported model, deleted version, or one made before
+    /// versions recorded labels) gives all zeros: Next says Find, Retrain stays enabled.
+    fn since_model(&self) -> Option<Since> {
+        self.active_model()?;
+        let Some(v) = self.model_version().filter(|v| !v.stats.labels.is_empty()) else { return Some(Since::default()) };
+        let had = &v.stats.labels;
         let new = self.ready().iter().map(|c| self.health.done.get(&c.id).copied().unwrap_or(0).saturating_sub(had.get(&c.id).copied().unwrap_or(0))).sum();
-        Some((had.values().sum(), new))
+        let done = self.files.iter().filter(|f| f.done).count();
+        Some(Since { labels: had.values().sum(), new, images: v.stats.images, new_images: done.saturating_sub(v.stats.images) })
+    }
+
+    /// Retrain would cut exactly the in-use model's dataset (same done images, boxes, rejected
+    /// suggestions, classes and tile) with the same Details: nothing to learn.
+    fn up_to_date(&self) -> bool {
+        let same = self.model_version().is_some_and(|v| !v.fingerprint.is_empty() && v.fingerprint == self.health.fp);
+        same && self.scanned.is_some() && !self.settings_changed()
     }
 
     /// Training settings (Details) differ from the in-use model's; unknown counts as different.
@@ -473,11 +502,17 @@ impl Studio {
         if self.scanned == Some(self.gen) || self.jobs.contains_key(&J::Scan) {
             return;
         }
-        let (gen, folders, full) = (self.gen, self.folders(), self.open);
+        let (gen, folders, full, set, tile) = (self.gen, self.folders(), self.open, self.set.clone(), self.p.tile);
         self.jobs.insert(J::Scan, spawn(ctx, move |tx, _| {
             let files: Vec<PathBuf> = folders.iter().flat_map(|d| loader::list_dir(d)).collect();
-            let infos: Vec<FileInfo> = files.into_iter().map(|path| scan_file(path, &project, full)).collect();
-            let h = health(&infos);
+            let infos: Vec<FileInfo> = files.iter().map(|path| scan_file(path.clone(), &project, full)).collect();
+            let mut h = health(&infos);
+            if let Some(set) = set {
+                // Same opts as `start_train`. ponytail: re-reads the done images' notes the scan just
+                // read; hand them over if scans of big projects get slow.
+                let classes = set.classes.iter().filter(|c| h.done.get(&c.id).copied().unwrap_or(0) >= MIN_PER_CLASS).map(|c| c.id.clone()).collect();
+                h.fp = dataset::fingerprint(&files, &set, &dataset_opts(tile, classes));
+            }
             tx.send(Msg::Scan(gen, project, infos, h));
         }));
     }
@@ -505,27 +540,32 @@ impl Studio {
         }
     }
 
-    /// The Train button: install the tools if missing, reuse the newest dataset version when the
-    /// done images and their labels haven't changed since (else cut a new one), then train.
+    /// "Install training tools": download the Python env (needs no project or labels).
+    fn install_tools(&mut self, ctx: &egui::Context) {
+        self.jobs.insert(J::Install, spawn(ctx, |tx, cancel| {
+            let t2 = tx.clone();
+            let r = train::install_env(&move |s: &str, p| t2.progress(p, format!("Installing training tools · {s}")), cancel);
+            tx.send(Msg::Env(train::env_state()));
+            match r {
+                Ok(()) => tx.send(Msg::Packed(Ok("Training tools installed".into()), None)),
+                Err(_) if cancel.load(Ordering::Relaxed) => {}
+                Err(e) => tx.send(Msg::Banner("Installing the training tools failed. Check the internet connection and try again.".into(), e.to_string())),
+            }
+        }));
+    }
+
+    /// The Train button: reuse the newest dataset version when the done images and their labels
+    /// haven't changed since (else cut a new one), then train.
     fn start_train(&mut self, ctx: &egui::Context) {
         let Some(set) = self.set.clone() else { return };
-        let opts = dataset::Opts { tile: self.p.tile, classes: self.ready().iter().map(|c| c.id.clone()).collect(), ..Default::default() };
+        let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
         let topts = train::TrainOpts { epochs: self.p.epochs, batch: self.p.batch, resolution: self.p.res, ..Default::default() };
-        let install = matches!(self.env, Some(train::EnvState::Missing));
         let chosen = self.train_on.clone().filter(|p| p.join("dataset.json").exists());
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
         self.log.clear();
         self.jobs.insert(J::Train, spawn(ctx, move |tx, cancel| {
             let fail = |e: String| tx.send(Msg::Train(train::Event::Failed(if cancel.load(Ordering::Relaxed) { train::CANCELLED.into() } else { e })));
-            if install {
-                let t2 = tx.clone();
-                let r = train::install_env(&move |s: &str, p| t2.progress(p, format!("Installing training tools · {s}")), cancel);
-                tx.send(Msg::Env(train::env_state()));
-                if let Err(e) = r {
-                    return fail(format!("Installing the training tools failed: {e}"));
-                }
-            }
             tx.progress(0.0, "Checking labels");
             let root = datasets_dir(&set.name);
             let fp = dataset::fingerprint(&files, &set, &opts);
@@ -551,6 +591,9 @@ impl Studio {
                 }
             };
             tx.progress(0.0, "Starting training");
+            if train::resumable(&ds.join("run"), &topts) {
+                tx.log("Continuing the stopped run");
+            }
             let run = match train::start(&ds, &topts, &ds.join("run")) {
                 Ok(r) => r,
                 Err(e) => return fail(e.to_string()),
@@ -563,6 +606,13 @@ impl Studio {
                             tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · round {epoch} of {epochs}"));
                         }
                         let end = matches!(e, train::Event::Done { .. } | train::Event::Failed(_));
+                        // Promise "continue" only when the checkpoint is there and matches Details.
+                        let e = match e {
+                            train::Event::Failed(c) if c == train::CANCELLED && train::resumable(&ds.join("run"), &topts) => {
+                                train::Event::Failed("Stopped. Train again with the same labels and Details to continue where it left off.".into())
+                            }
+                            e => e,
+                        };
                         tx.send(Msg::Train(e));
                         if end {
                             break;
@@ -592,7 +642,7 @@ impl Studio {
     }
 
     /// Label mode's "Suggest": run the model in use on one image, keeping every box scoring
-    /// >= `SUGGEST_MIN` (the panel's confidence slider filters them live). Err = why it can't run.
+    /// >= `keep_min` (the panel's confidence slider filters them live). Err = why it can't run.
     pub fn suggest(&mut self, ctx: &egui::Context, file: &Path) -> Result<(), &'static str> {
         if let Some(why) = self.detect_blocked() {
             return Err(why);
@@ -602,8 +652,9 @@ impl Studio {
     }
 
     /// The panel's "Find in this folder": add the files' folders to the project, then run the
-    /// model in use on exactly `files` (the panel passes the folder's not-done images), keeping
-    /// >= `SUGGEST_MIN`. The result arrives as a toast. Same Err reasons as `suggest`.
+    /// model in use on exactly `files` (the panel passes the folder's not-done images; one marked
+    /// done meanwhile is skipped), keeping >= `keep_min`. The result arrives as a toast. Same Err
+    /// reasons as `suggest`.
     pub fn find(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) -> Result<(), &'static str> {
         if let Some(why) = self.detect_blocked() {
             return Err(why);
@@ -644,29 +695,61 @@ impl Studio {
     fn start_detect(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         let Some(model) = self.active_model().cloned() else { return };
         let colors: HashMap<String, [u8; 4]> = self.set.iter().flat_map(|s| &s.classes).map(|c| (c.id.clone(), c.color)).collect();
-        self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| tx.send(Msg::Detected(files.len(), run_detect(tx, cancel, &model, &files, SUGGEST_MIN, &colors)))));
+        let show = self.set.as_ref().and_then(|s| s.min_score).unwrap_or(0.5);
+        // Find (many files) skips images marked done since it started; Suggest runs on what it's asked.
+        let skip_done = (files.len() > 1).then(|| self.project.clone()).flatten();
+        self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| {
+            let r = run_detect(tx, cancel, &model, &files, show, skip_done.as_deref(), &colors);
+            tx.send(Msg::Detected(files.len(), r))
+        }));
     }
 
     /// Copy a .p1model into the project it was trained for (`train::import_model`) and say so
-    /// when that isn't the open one, or when it finds classes that project doesn't have.
+    /// when that isn't the open one, or when it finds classes that project doesn't have. A model
+    /// of another project whose class ids all exist in the open one waits in `adopt` instead.
     fn import_model(&mut self, ctx: &egui::Context) {
         let Some(src) = rfd::FileDialog::new().add_filter("P1Viewer model", &["p1model"]).pick_file() else { return };
-        match train::import_model(&src).and_then(|dst| detect::read_meta(&dst)) {
-            Ok(meta) => {
-                let set = notes::load_project(&meta.project).ok();
-                self.msg = import_note(&meta, self.project.as_deref(), set.as_ref()).map(|s| (s, String::new()));
-                self.list_models(ctx);
+        let meta = match detect::read_meta(&src) {
+            Ok(m) => m,
+            Err(e) => return self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
+        };
+        if let (Some(open), Some(set)) = (&self.project, &self.set) {
+            if &meta.project != open && !meta.classes.is_empty() && meta.classes.iter().all(|c| set.class(&c.id).is_some()) {
+                let exists = notes::load_project(&meta.project).is_ok();
+                self.adopt = Some((src, meta.project, exists));
+                return;
             }
-            Err(e) => self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
         }
+        self.copy_model(ctx, src, None);
     }
 
-    fn export_model(&mut self, src: &Path) {
-        if let Some(dst) = rfd::FileDialog::new().set_file_name(src.file_name().unwrap_or_default().to_string_lossy()).save_file() {
-            if let Err(e) = std::fs::copy(src, &dst) {
-                self.msg = Some(("Export failed.".into(), e.to_string()));
+    /// Copy a model file into `to` (else its own project) off the UI thread; banner as `import_note`.
+    fn copy_model(&mut self, ctx: &egui::Context, src: PathBuf, to: Option<String>) {
+        let open = self.project.clone();
+        self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
+            tx.progress(0.0, "Importing the model…");
+            match train::import_model(&src, to.as_deref()).and_then(|dst| detect::read_meta(&dst)) {
+                Ok(meta) => {
+                    let into = to.unwrap_or(meta.project.clone());
+                    let set = notes::load_project(&into).ok();
+                    if let Some(m) = import_note(&meta, &into, open.as_deref(), set.as_ref()) {
+                        tx.send(Msg::Banner(m, String::new()));
+                    }
+                    tx.send(Msg::Packed(Ok(format!("Model added to “{into}”")), None));
+                }
+                Err(e) => tx.send(Msg::Banner("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
             }
-        }
+        }));
+    }
+
+    fn export_model(&mut self, ctx: &egui::Context, src: &Path) {
+        let Some(dst) = rfd::FileDialog::new().set_file_name(src.file_name().unwrap_or_default().to_string_lossy()).save_file() else { return };
+        let src = src.to_path_buf();
+        self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
+            tx.progress(0.0, "Exporting the model…");
+            let r = std::fs::copy(&src, &dst).map(|_| format!("Model exported to {}", name_of(&dst))).map_err(|e| format!("Export failed: {e}"));
+            tx.send(Msg::Packed(r, None));
+        }));
     }
 
     /// Save a dataset version as one `.p1dataset` file, to train on another computer.
@@ -688,9 +771,16 @@ impl Studio {
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
             tx.progress(0.0, "Importing the dataset…");
             let r = dataset::unpack(&file, &|p: &str| datasets_dir(p)).and_then(|(mut set, dir)| {
-                if notes::load_project(&set.name).is_err() {
-                    set.folders.clear(); // the other computer's image folders
-                    notes::save_project(&set)?;
+                match notes::load_project(&set.name) {
+                    Ok(here) => {
+                        if let Some(w) = class_note(&set, &here) {
+                            tx.send(Msg::Banner(w, String::new()));
+                        }
+                    }
+                    Err(_) => {
+                        set.folders.clear(); // the other computer's image folders
+                        notes::save_project(&set)?;
+                    }
                 }
                 notes::set_active_project(&set.name)?;
                 Ok((format!("Dataset {} added to project {}: ready to train", name_of(&dir), set.name), dir))
@@ -712,9 +802,20 @@ impl Studio {
     }
 }
 
+/// Changes since the in-use model's dataset version (all 0 = that version is unknown here).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Since {
+    /// Labels the version had, and labels of ready classes added since.
+    labels: usize,
+    new: usize,
+    /// Images the version had, and done images added since (with or without defects).
+    images: usize,
+    new_images: usize,
+}
+
 /// `next_step` as a pure function of the scan: project?, running job progress, ready class names,
-/// done images still needed for validation, and (labels the model had, labels added since).
-fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, model: Option<(usize, usize)>) -> NextStep {
+/// done images still needed for validation, and what changed since the model in use.
+fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, model: Option<Since>) -> NextStep {
     if !project {
         return NextStep::NoProject;
     }
@@ -723,8 +824,10 @@ fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, 
     }
     let trainable = !ready.is_empty() && more == 0;
     match model {
-        // ponytail: retrain at +20 % labels (at least 10); per-class if one lagging class matters
-        Some((had, new)) if trainable && new > 0 && new * 5 >= had.max(50) => NextStep::Retrain { new },
+        // ponytail: retrain at +20 % labels (at least 10), or at +20 % done images (at least 5):
+        // reviewed images with only rejected suggestions or no defects are negatives worth
+        // learning. Smaller changes (a moved box) only unlock Train's Retrain button.
+        Some(s) if trainable && ((s.new > 0 && s.new * 5 >= s.labels.max(50)) || (s.new_images > 0 && s.new_images * 5 >= s.images.max(25))) => NextStep::Retrain { new: s.new },
         Some(_) => NextStep::Find,
         None if ready.is_empty() => NextStep::Label,
         None if more > 0 => NextStep::MarkDone { more },
@@ -732,11 +835,12 @@ fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, 
     }
 }
 
-/// After an import: where the model went if not the open project, and classes its project lacks.
-fn import_note(meta: &detect::Meta, open: Option<&str>, set: Option<&notes::LabelSet>) -> Option<String> {
+/// After an import into project `into`: where the model went if not the open project, and
+/// classes `into` lacks.
+fn import_note(meta: &detect::Meta, into: &str, open: Option<&str>, set: Option<&notes::LabelSet>) -> Option<String> {
     let mut v = Vec::new();
-    if open != Some(meta.project.as_str()) {
-        v.push(format!("Added to “{}”, the project it was trained for.", meta.project));
+    if open != Some(into) {
+        v.push(if into == meta.project { format!("Added to “{into}”, the project it was trained for.") } else { format!("Added to “{into}”.") });
     }
     match set {
         None => v.push("That project doesn't exist here: create it in Annotate (N) to use the model.".into()),
@@ -750,10 +854,20 @@ fn import_note(meta: &detect::Meta, open: Option<&str>, set: Option<&notes::Labe
     (!v.is_empty()).then(|| v.join(" "))
 }
 
-/// mAP50 as the plain-language "finds NN %".
-fn pct(map50: f32) -> String {
-    format!("{:.0} %", map50 * 100.0)
+/// A dataset imported into an existing project of the same name: warn when its classes aren't
+/// all in the project here (a model trained on it would report classes the project lacks).
+fn class_note(file: &notes::LabelSet, here: &notes::LabelSet) -> Option<String> {
+    let missing: Vec<&str> = file.classes.iter().filter(|c| here.class(&c.id).is_none()).map(|c| c.name.as_str()).collect();
+    (!missing.is_empty()).then(|| format!("This dataset has classes project “{}” doesn't have here ({}): add them in Annotate (N), or its model's boxes show without names.", here.name, missing.join(", ")))
 }
+
+/// mAP50 as a plain "61 / 100" (`SCORE_TIP` says what it is).
+fn score(map50: f32) -> String {
+    format!("{:.0} / 100", map50 * 100.0)
+}
+
+/// Hover text wherever a score is shown.
+const SCORE_TIP: &str = "Score = mAP50 × 100, measured on the images set aside to check the model. It is high when the model finds the defects with well-placed boxes and few false alarms. It is not the share of defects found. Higher is better.";
 
 /// What the user should do next (Annotate panel's "Next" line). PLAN §11.
 #[derive(Clone, Debug, PartialEq)]
@@ -766,7 +880,8 @@ pub enum NextStep {
     MarkDone { more: usize },
     /// Ready to train these class names.
     Train { classes: Vec<String> },
-    /// A model exists and `new` labels were added since its dataset.
+    /// A model exists and enough changed since its dataset: `new` labels were added (0 = the
+    /// change is reviewed images: rejected suggestions, no-defect images).
     Retrain { new: usize },
     /// A model is in use and nothing changed: run it on the folder.
     Find,
@@ -774,8 +889,18 @@ pub enum NextStep {
     Working(f32),
 }
 
-/// Lowest score `suggest` keeps.
-pub const SUGGEST_MIN: f32 = 0.05;
+/// Lowest score detection stores (lower still if the project's confidence slider is lower):
+/// below it a box is almost always noise, and stored boxes count as hard negatives once rejected.
+pub const SUGGEST_MIN: f32 = 0.2;
+
+fn keep_min(show: f32) -> f32 {
+    SUGGEST_MIN.min(show)
+}
+
+/// Dataset options Train uses (and the scan fingerprints).
+fn dataset_opts(tile: u32, classes: Vec<String>) -> dataset::Opts {
+    dataset::Opts { tile, classes, ..Default::default() }
+}
 
 /// `<user_dir>/datasets/<project>`, named like the models folder (`train::dir_name`).
 pub fn datasets_dir(project: &str) -> PathBuf {
@@ -835,8 +960,9 @@ fn health(files: &[FileInfo]) -> Health {
     h
 }
 
-/// Background: run `model` over `files`, writing results as `Suggested` notes.
-fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], min: f32, colors: &HashMap<String, [u8; 4]>) -> Result<String, String> {
+/// Background: run `model` over `files` (skipping those done in `skip_done` by their turn),
+/// writing boxes >= `keep_min(show)` as `Suggested` notes. The summary counts those >= `show`.
+fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], show: f32, skip_done: Option<&str>, colors: &HashMap<String, [u8; 4]>) -> Result<String, String> {
     tx.progress(0.0, "Loading model");
     let m = detect::Model::load(model).map_err(|e| {
         tx.send(Msg::Broken(model.to_path_buf(), e.to_string()));
@@ -844,32 +970,46 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], min
     })?;
     tx.send(Msg::Provider(m.provider.clone()));
     let tag = model.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let (n, mut total, mut failed) = (files.len() as f32, 0, 0);
+    let (n, mut total, mut hidden, mut failed) = (files.len() as f32, 0, 0, 0);
     for (i, f) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(format!("Cancelled after {i} images ({total} suggestions)"));
+        }
+        if skip_done.is_some_and(|p| notes::is_done(f, p)) {
+            continue;
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         tx.progress(i as f32 / n, format!("{name}: decoding"));
         let dets = decode(f).and_then(|img| {
             let t2 = tx.clone();
             let name2 = name.clone();
-            m.detect(&img, min, &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: detecting")), cancel).map_err(|e| e.to_string())
+            m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: detecting")), cancel).map_err(|e| e.to_string())
         });
         match dets {
             Ok(dets) => {
                 let mut list = notes::load(f);
-                let k = merge_suggestions(&mut list, &dets, &tag, colors);
+                merge_suggestions(&mut list, &dets, &tag, colors);
                 notes::save(f, &list).map_err(|e| format!("Couldn't save notes for {name}: {e}"))?;
                 tx.send(Msg::Saved(f.clone()));
-                total += k;
+                let (s, h) = shown(&list, show);
+                (total, hidden) = (total + s, hidden + h);
             }
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(format!("Cancelled after {i} images ({total} suggestions)")),
             Err(_) => failed += 1,
         }
     }
     let skipped = if failed > 0 { format!(", {failed} images couldn't be read") } else { String::new() };
-    Ok(format!("Found {total} possible defect{} in {} image{}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
+    let below = if hidden > 0 { format!(" (+{hidden} below {:.0} % confidence)", show * 100.0) } else { String::new() };
+    Ok(format!("Found {total} possible defect{} in {} image{}{below}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
+}
+
+/// Suggestions in `list` scoring >= `show` (what the panel shows), and below it.
+fn shown(list: &[Note], show: f32) -> (usize, usize) {
+    let scores = list.iter().filter_map(|n| match n.status {
+        Status::Suggested { score, .. } => Some(score),
+        _ => None,
+    });
+    scores.fold((0, 0), |(a, b), s| if s >= show { (a + 1, b) } else { (a, b + 1) })
 }
 
 fn decode(p: &Path) -> Result<iiq::Image, String> {
@@ -907,9 +1047,12 @@ fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 // --- small widgets ------------------------------------------------------------
 
-/// "2026-12-06T09:41:00Z" -> "20261206-0941"
+/// "2026-12-06T09:41:00Z" -> "20261206-0941"; anything shorter or not ASCII unchanged.
 fn stamp(iso: &str) -> String {
-    format!("{}{}{}-{}{}", &iso[0..4], &iso[5..7], &iso[8..10], &iso[11..13], &iso[14..16])
+    match iso.get(..16).filter(|s| s.is_ascii()) {
+        Some(s) => format!("{}{}{}-{}{}", &s[0..4], &s[5..7], &s[8..10], &s[11..13], &s[14..16]),
+        None => iso.to_string(),
+    }
 }
 
 fn device_name(d: &str) -> &str {
@@ -949,6 +1092,9 @@ mod tests {
         let new = list.iter().find(|n| n.class.as_deref() == Some("crack") && n.status != Status::Manual).unwrap();
         assert_eq!((new.color, new.id), ([1, 2, 3, 255], 4));
         assert_eq!(stamp("2026-12-06T09:41:07Z"), "20261206-0941");
+        assert_eq!(stamp("2026-12-06T09:4é"), "2026-12-06T09:4é"); // no byte-slice panic
+        assert_eq!(shown(&list, 0.8), (2, 0));
+        assert_eq!(shown(&list, 0.9), (0, 2));
     }
 
     #[test]
@@ -960,14 +1106,21 @@ mod tests {
         assert_eq!(decide(true, None, vec![], 11, None), Label);
         assert_eq!(decide(true, None, rust(), 11, None), MarkDone { more: 11 });
         assert_eq!(decide(true, None, rust(), 0, None), Train { classes: rust() });
+        let s = |labels, new| Some(Since { labels, new, images: 100, new_images: 0 });
         // a model in use: Find until enough new labels (>= 20 %, at least 10) to be worth retraining
-        assert_eq!(decide(true, None, rust(), 0, Some((400, 79))), Find);
-        assert_eq!(decide(true, None, rust(), 0, Some((400, 80))), Retrain { new: 80 });
-        assert_eq!(decide(true, None, rust(), 0, Some((20, 9))), Find);
-        assert_eq!(decide(true, None, rust(), 0, Some((20, 10))), Retrain { new: 10 });
-        assert_eq!(decide(true, None, rust(), 0, Some((0, 0))), Find); // dataset unknown (imported)
-        assert_eq!(decide(true, None, rust(), 3, Some((100, 50))), Find); // can't train right now
-        assert_eq!(decide(true, None, vec![], 0, Some((100, 50))), Find);
+        assert_eq!(decide(true, None, rust(), 0, s(400, 79)), Find);
+        assert_eq!(decide(true, None, rust(), 0, s(400, 80)), Retrain { new: 80 });
+        assert_eq!(decide(true, None, rust(), 0, s(20, 9)), Find);
+        assert_eq!(decide(true, None, rust(), 0, s(20, 10)), Retrain { new: 10 });
+        assert_eq!(decide(true, None, rust(), 0, Some(Since::default())), Find); // dataset unknown (imported)
+        assert_eq!(decide(true, None, rust(), 3, s(100, 50)), Find); // can't train right now
+        assert_eq!(decide(true, None, vec![], 0, s(100, 50)), Find);
+        // reviewed images without new labels (rejected suggestions, no defects): +20 %, at least 5
+        let neg = |images, new_images| Some(Since { labels: 400, new: 0, images, new_images });
+        assert_eq!(decide(true, None, rust(), 0, neg(100, 19)), Find);
+        assert_eq!(decide(true, None, rust(), 0, neg(100, 20)), Retrain { new: 0 });
+        assert_eq!(decide(true, None, rust(), 0, neg(14, 4)), Find);
+        assert_eq!(decide(true, None, rust(), 0, neg(14, 5)), Retrain { new: 0 });
     }
 
     #[test]
@@ -976,11 +1129,15 @@ mod tests {
         let meta = detect::Meta { project: "Poles A".into(), classes: vec![class("rust", "Rust"), class("nest", "Bird nest")], ..Default::default() };
         let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
         let mut set = notes::LabelSet { name: "Poles A".into(), classes: vec![c("rust")], ..Default::default() };
-        assert_eq!(import_note(&meta, Some("Poles A"), Some(&set)).as_deref(), Some("It finds classes the project doesn't have (Bird nest): add them in Annotate (N) to review those boxes."));
-        assert!(import_note(&meta, Some("Other"), Some(&set)).unwrap().starts_with("Added to “Poles A”, the project it was trained for. It finds"));
-        assert!(import_note(&meta, Some("Other"), None).unwrap().ends_with("doesn't exist here: create it in Annotate (N) to use the model."));
+        assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)).as_deref(), Some("It finds classes the project doesn't have (Bird nest): add them in Annotate (N) to review those boxes."));
+        assert!(import_note(&meta, "Poles A", Some("Other"), Some(&set)).unwrap().starts_with("Added to “Poles A”, the project it was trained for. It finds"));
+        assert!(import_note(&meta, "Poles A", Some("Other"), None).unwrap().ends_with("doesn't exist here: create it in Annotate (N) to use the model."));
+        let file = notes::LabelSet { classes: vec![c("rust"), c("nest")], ..set.clone() };
+        assert!(class_note(&file, &set).unwrap().contains("(nest)"));
         set.classes.push(c("nest"));
-        assert_eq!(import_note(&meta, Some("Poles A"), Some(&set)), None);
-        assert_eq!(pct(0.614), "61 %");
+        assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)), None);
+        assert_eq!(import_note(&meta, "Mine", Some("Mine"), Some(&set)), None); // adopted into the open project
+        assert_eq!(class_note(&file, &set), None);
+        assert_eq!(score(0.614), "61 / 100");
     }
 }
