@@ -4,8 +4,8 @@
 //! `dataset.json` (opts, stats, label set). Tiles are cut at native resolution
 //! (small defects only show at 100 %), never downscaled.
 
-mod shim;
-use shim::{Kind, LabelSet, Note, Status};
+
+use notes::{Kind, LabelSet, Note, Status};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -70,7 +70,7 @@ pub struct Stats {
 /// hard-negative tiles; Pins and Suggested are ignored (and kept out of the
 /// random negatives). `out` must be empty, missing or a previous export.
 pub fn export(files: &[PathBuf], set: &LabelSet, opts: &Opts, out: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
-    let items: Vec<(PathBuf, Labels)> = files.iter().map(|f| (f.clone(), labels_of(&shim::load(f), &opts.classes))).filter(|(_, l)| !l.boxes.is_empty() || !l.rejected.is_empty()).collect();
+    let items: Vec<(PathBuf, Labels)> = files.iter().map(|f| (f.clone(), labels_of(&notes::load(f), &opts.classes))).filter(|(_, l)| !l.boxes.is_empty() || !l.rejected.is_empty()).collect();
     run(&items, set, opts, out, &|p| iiq::decode_raw(p).map_err(|e| io::Error::other(format!("{}: {e}", p.display()))), progress, cancel)
 }
 

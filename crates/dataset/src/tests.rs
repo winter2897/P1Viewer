@@ -8,7 +8,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn set() -> LabelSet {
-    let c = |id: &str, name: &str| shim::Class { id: id.into(), name: name.into(), color: [255, 0, 0, 255], key: None };
+    let c = |id: &str, name: &str| notes::Class { id: id.into(), name: name.into(), color: [255, 0, 0, 255], key: None };
     LabelSet { name: "Poles".into(), classes: vec![c("crack", "Crack"), c("rust", "Rust")] }
 }
 
@@ -29,7 +29,7 @@ fn keep_rule_and_clip() {
 
 #[test]
 fn label_selection() {
-    let n = |kind, class: Option<&str>, status| Note { kind, pos: [0.3, 0.3, 0.1, 0.1], class: class.map(Into::into), status };
+    let n = |kind, class: Option<&str>, status| Note { class: class.map(Into::into), status, ..Note::new(0, kind, [0.3, 0.3, 0.1, 0.1], [0; 4]) };
     let notes = [
         n(Kind::Rect, Some("rust"), Status::Manual),
         n(Kind::Rect, Some("other"), Status::Manual),
@@ -191,7 +191,7 @@ fn real_samples() {
         ]});
         std::fs::create_dir_all(notes::dir()).unwrap();
         std::fs::write(notes::file_for(f), serde_json::to_vec(&notes).unwrap()).unwrap();
-        assert_eq!(shim::load(f).len(), 4);
+        assert_eq!(notes::load(f).len(), 4);
     }
     let out = std::env::var_os("P1V_DATASET_OUT").map(PathBuf::from).unwrap_or_else(|| tmp("real"));
     let t = std::time::Instant::now();
