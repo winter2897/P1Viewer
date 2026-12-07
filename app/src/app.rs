@@ -401,7 +401,7 @@ impl App {
     fn toggle_done(&mut self) {
         let Some(p) = self.current().cloned() else { return };
         let Some(project) = self.notes.project().map(str::to_owned) else {
-            self.toast("Choose a label project first (right panel)");
+            self.toast("Choose a project first (Annotate panel)");
             return;
         };
         let done = !::notes::is_done(&p, &project);
@@ -774,7 +774,7 @@ impl App {
         if k(Modifiers::NONE, Key::A) {
             self.ai.toggle(ctx);
         }
-        if k(Modifiers::NONE, Key::L) {
+        if k(Modifiers::NONE, Key::N) {
             self.set_label(!self.notes.label);
         }
         if self.notes.label && k(Modifiers::NONE, Key::D) {
@@ -1230,8 +1230,7 @@ impl App {
                     if tool(ui, ph::SLIDERS_HORIZONTAL, self.show_adjust, "Adjustments (E)").clicked() {
                         self.show_adjust = !self.show_adjust;
                     }
-                    self.notes.toolbar(ui);
-                    if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Label: draw defect boxes (L) · D: done").clicked() {
+                    if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box, click to pin a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
                     if tool(ui, ph::SPARKLE, self.ai.open, "AI Studio (A)").clicked() {
