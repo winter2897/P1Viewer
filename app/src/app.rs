@@ -1562,6 +1562,16 @@ impl App {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(format!("{done} / {n} done")).size(11.5).color(Color32::from_gray(200)));
         });
+        // An empty filter would show nothing: stay, and say why instead.
+        if let Some(f) = pick.filter(|&f| scanned && counts[f as usize] == 0 && f != Filter::All) {
+            pick = None;
+            self.toast(match f {
+                Filter::Suggest if self.ai.model().is_none() => "No suggestions: there is no model yet. Next, in Annotate (N), says what training needs.",
+                Filter::Suggest => "No suggestions here yet: press Find in this folder (Annotate › AI).",
+                Filter::ToLabel => "Every image here is done.",
+                _ => "No image is done yet: press D once an image is labeled.",
+            });
+        }
         if let Some(f) = pick {
             self.flow.filter = f;
             let vis = self.visible();

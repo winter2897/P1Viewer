@@ -318,6 +318,11 @@ impl Studio {
         self.jobs.insert(J::Versions, spawn(ctx, move |tx, _| tx.send(Msg::Versions(dataset::versions(&datasets_dir(&p))))));
     }
 
+    /// The model Suggest and Find run (`active_model`), for the Annotate panel.
+    pub fn model(&self) -> Option<&PathBuf> {
+        self.active_model()
+    }
+
     /// The model in use: the one chosen with "Use", else the newest readable one.
     fn active_model(&self) -> Option<&PathBuf> {
         self.p.active_model.get(self.project.as_ref()?).filter(|p| self.models.iter().any(|m| &m.path == *p)).or_else(|| self.models.iter().find(|m| m.meta.is_ok()).map(|m| &m.path))

@@ -148,8 +148,6 @@ pub struct Notes {
     space: Option<bool>,
     /// Why the last Suggest click could not run.
     suggest_err: Option<&'static str>,
-    /// Active project's newest trained model: (project, checked at, model).
-    model: Option<(String, f64, Option<PathBuf>)>,
     /// Images of the active project (its folders + the open one), for the class totals.
     proj_files: Option<(String, Vec<PathBuf>)>,
     /// Done marks of the active project (project, image -> done), read lazily.
@@ -162,7 +160,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, model: None, proj_files: None, done: None, warm: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -1325,12 +1323,7 @@ impl Notes {
     fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
         let ctx = ui.ctx().clone();
         let Some(project) = self.set.as_ref().map(|s| s.name.clone()) else { return };
-        // newest trained model (re-checked every few seconds: training happens in AI Studio)
-        let now = ui.input(|i| i.time);
-        if self.model.as_ref().is_none_or(|(p, t, _)| *p != project || now - t > 3.0) {
-            self.model = Some((project.clone(), now, train::list_models(&project).into_iter().next()));
-        }
-        let model = self.model.as_ref().and_then(|m| m.2.clone());
+        let model = ai.model().cloned(); // the one Suggest / Find run: chosen in Models, else newest
         let min = self.min_score();
         let all: Vec<f32> = self.list.iter().filter(|n| n.status != Status::Rejected).filter_map(score).collect();
         let shown = all.iter().filter(|s| **s >= min).count();
