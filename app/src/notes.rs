@@ -28,6 +28,9 @@ const RESERVED: &str = "ADEFGHINRS";
 /// Find in this folder's estimate: seconds per image, plus loading the model the first time.
 const FIND_SECS: (f32, f32) = (2.4, 20.0);
 
+/// Height of the Next footer (section bar + two-line row).
+const NEXT_H: f32 = 30.0 + 50.0;
+
 /// Labels per class: [in done images, in images not done yet].
 type Counts = [BTreeMap<String, usize>; 2];
 
@@ -781,19 +784,19 @@ impl Notes {
                     close = true;
                 }
 
-                // class chips (boxes, when the project has classes): "Note" + the classes
+                // class chips (boxes, when the project has classes): the classes, then "Note"
                 if let Some(s) = set.as_ref().filter(|s| n.kind == Kind::Rect && !s.classes.is_empty()) {
                     caption(ui, "Class");
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                        let plain = notes::Class { id: String::new(), name: "Note".into(), color: self.color, key: None };
-                        if chip(ui, &plain, n.class.is_none()).on_hover_text("Plain note: not used for training").clicked() {
-                            class = Some(None);
-                        }
                         for c in &s.classes {
                             if chip(ui, c, n.class.as_deref() == Some(c.id.as_str())).clicked() {
                                 class = Some(Some(c.id.clone()));
                             }
+                        }
+                        let plain = notes::Class { id: String::new(), name: "Note".into(), color: self.color, key: None };
+                        if chip(ui, &plain, n.class.is_none()).on_hover_text("Plain note: not used for training").clicked() {
+                            class = Some(None);
                         }
                     });
                 }
@@ -890,7 +893,8 @@ impl Notes {
         let x = full.right() - PANEL_W - 10.0 - right_inset;
         // ponytail: the centred toolbar is ~300 pt wide; drop below it when the panel would cover it
         let y = if x < full.center().x + 160.0 { full.top() + 96.0 } else { full.top() + 46.0 };
-        let max_h = (full.bottom() - 90.0 - y).max(140.0); // stays above the bottom bar
+        // ponytail: stays above the filmstrip (76) + filter bar (30) that Annotate turns on (app.rs)
+        let max_h = (full.bottom() - 116.0 - y).max(140.0);
         self.panel_left = Some(x);
         // D (app.rs) toggles the open image's done mark: re-read it
         // ponytail: one small file read per painted frame; an app.rs hook if it ever shows in a profile
@@ -904,7 +908,8 @@ impl Notes {
                 ui.set_max_height(max_h);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 self.header_ui(ui);
-                egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+                // Next stays in view under the scrolling part
+                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h - 44.0 - NEXT_H).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     self.project_ui(ui);
                     if self.labels {
@@ -914,9 +919,9 @@ impl Notes {
                     }
                     focus = self.list_ui(ui);
                     self.suggest_ui(ui, ai, folder);
-                    self.next_ui(ui, ai, folder, counts.as_ref());
                     self.export_ui(ui, folder);
                 });
+                self.next_ui(ui, ai, folder, counts.as_ref());
             });
         });
         focus.or(jump)
@@ -1236,7 +1241,7 @@ impl Notes {
                     }
                     let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
                     let more = if more > 0 { format!("\n+{more} in images not done yet") } else { String::new() };
-                    if resp.on_hover_text(format!("{here} in this image · {n} ready: labels in done images ({} needed to train){key}{more}", notes::MIN_PER_CLASS)).clicked() {
+                    if resp.on_hover_text(format!("{n} / {} ready: labels in done images{more}\n{here} in this image{key}", notes::MIN_PER_CLASS)).clicked() {
                         self.choose(Some(c.id.clone()));
                         if let Some(id) = sel {
                             self.assign(id, Some(c.id.clone()));
@@ -1435,7 +1440,11 @@ impl Notes {
             ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{done} / {} done", folder.len()), FontId::proportional(10.5), DIM);
             frac = Some(done as f32 / folder.len().max(1) as f32);
         }
-        let step = if project.is_none() { N::NoProject } else { ai.next_step(&ctx) };
+        let step = match ai.next_step(&ctx) {
+            _ if project.is_none() => N::NoProject,
+            N::NoProject => N::Label, // the Studio hasn't loaded the panel's project yet
+            s => s,
+        };
         let (text, button) = match &step {
             N::NoProject => ("Create a project with the defect classes to find.".to_string(), Some("New project…")),
             N::Label => (self.label_hint(counts), None),
@@ -1450,8 +1459,8 @@ impl Notes {
                 (format!("{what}… {:.0}%", p * 100.0), (what == "Training").then_some("Show"))
             }
         };
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 46.0), Sense::hover());
-        let bw = if button.is_some() { 84.0 } else { 0.0 };
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, NEXT_H - 34.0), Sense::hover());
+        let bw = button.map_or(0.0, |b| ui.painter().layout_no_wrap(b.into(), semibold(12.0), Color32::WHITE).size().x + 34.0);
         let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(11.5), Color32::from_gray(225), r.width() - 2.0 * PAD - bw);
         job.wrap.max_rows = 2;
         let g = ui.painter().layout_job(job);
