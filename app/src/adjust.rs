@@ -151,7 +151,7 @@ fn pill(ui: &mut Ui, r: Rect, text: &str, fill: Color32) -> egui::Response {
     resp
 }
 
-fn dropdown(ui: &mut Ui, r: Rect, text: &str) -> egui::Response {
+pub fn dropdown(ui: &mut Ui, r: Rect, text: &str) -> egui::Response {
     let resp = ui.interact(r, Id::unique(("dropdown", r.min.y as i32)), Sense::click());
     ui.painter().rect_filled(r, 6.0, Color32::from_black_alpha(if resp.hovered() { 90 } else { 60 }));
     ui.painter().text(pos2(r.left() + 10.0, r.center().y), egui::Align2::LEFT_CENTER, text, FontId::proportional(12.0), Color32::WHITE);
@@ -168,7 +168,7 @@ pub fn icon_button(ui: &mut Ui, r: Rect, icon: &str, tip: &str) -> egui::Respons
     resp
 }
 
-fn section(ui: &mut Ui, title: &str) {
+pub fn section(ui: &mut Ui, title: &str) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, Color32::from_white_alpha(9));
     ui.painter().hline(r.x_range(), r.bottom(), Stroke::new(1.0, Color32::from_black_alpha(60)));
