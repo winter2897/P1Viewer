@@ -24,7 +24,7 @@ const PREFS: &str = "notes.prefs";
 const DRAG_MIN: f32 = 6.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = note tool, S = next suggestion): not class shortcuts.
-const RESERVED: &str = "EFGINRS";
+const RESERVED: &str = "AEFGINRS";
 
 /// Where the image is on screen this frame (canvas transform + geometry adjustments).
 #[derive(Clone)]
@@ -138,6 +138,16 @@ impl Notes {
 
     pub fn take_toast(&mut self) -> Option<String> {
         self.toast.take()
+    }
+
+    /// `p`'s notes were rewritten on disk (AI Studio detection): drop the stale copy so the
+    /// next frame reloads it and a later save can't overwrite the new suggestions.
+    // ponytail: an edit saved in the same frame as the detector's write can still lose one side; a per-file lock if that ever bites.
+    pub fn invalidate(&mut self, p: &Path) {
+        self.cache.remove(p);
+        if self.path.as_deref() == Some(p) {
+            self.path = None;
+        }
     }
 
     fn sync(&mut self, path: &Path) {

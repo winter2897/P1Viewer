@@ -1424,7 +1424,11 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
-        if let Some(p) = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx)) {
+        let picked = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
+        for p in self.ai.touched.drain(..) {
+            self.notes.invalidate(&p);
+        }
+        if let Some(p) = picked {
             self.grid = false;
             match self.files.iter().position(|f| *f == p) {
                 Some(i) => self.go(i),

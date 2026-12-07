@@ -2325,6 +2325,8 @@ dependencies = [
 name = "p1viewer"
 version = "0.1.1"
 dependencies = [
+ "dataset",
+ "detect",
  "eframe",
  "egui",
  "egui-phosphor",
@@ -2338,6 +2340,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "train",
  "trash",
  "winresource",
 ]

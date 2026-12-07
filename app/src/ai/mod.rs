@@ -7,10 +7,8 @@
 //! Options persist in egui memory, which eframe saves to its storage.
 
 mod kit;
-mod stub;
 mod view;
-// Merge: delete stub.rs and make this `use ::{dataset, detect, notes, train};`.
-use stub::{dataset, detect, notes, train};
+use ::{dataset, detect, notes, train};
 
 use crate::loader;
 use egui::Id;
@@ -114,6 +112,7 @@ enum Msg {
     Models(Vec<ModelRow>),
     Provider(String),
     Detected(Result<String, String>),
+    Saved(PathBuf),
 }
 
 struct Job {
@@ -151,6 +150,8 @@ fn spawn(ctx: &egui::Context, f: impl FnOnce(&Tx, &AtomicBool) + Send + 'static)
 
 pub struct Studio {
     pub open: bool,
+    /// Images whose notes a job rewrote on disk; app.rs hands them to the viewer to reload.
+    pub touched: Vec<PathBuf>,
     p: Prefs,
     jobs: HashMap<J, Job>,
     projects: Vec<String>,
@@ -183,6 +184,7 @@ impl Studio {
         let p = ctx.data_mut(|d| d.get_persisted::<Prefs>(Id::unique(PREFS))).unwrap_or_default();
         let mut s = Studio {
             open: false,
+            touched: Vec::new(),
             p,
             jobs: HashMap::new(),
             projects: Vec::new(),
@@ -318,6 +320,7 @@ impl Studio {
                 Msg::Models(v) => self.models = v,
                 Msg::Progress(..) => unreachable!("handled per job"),
                 Msg::Provider(p) => self.provider = Some(p),
+                Msg::Saved(p) => self.touched.push(p),
                 Msg::Detected(r) => {
                     self.detect_end = Some(r);
                     self.scanned = None; // recount pending suggestions
@@ -512,6 +515,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], min
                 let mut list = notes::load(f);
                 let k = merge_suggestions(&mut list, &dets, &tag, colors);
                 notes::save(f, &list).map_err(|e| format!("Couldn't save notes for {name}: {e}"))?;
+                tx.send(Msg::Saved(f.clone()));
                 total += k;
             }
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(format!("Cancelled after {i} images ({total} suggestions)")),

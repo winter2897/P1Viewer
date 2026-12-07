@@ -48,7 +48,7 @@ jobs:
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive -Path target\release\P1Viewer.exe, LICENSE, README.md -DestinationPath "dist\P1Viewer-$v-windows-x64.zip"
+          Compress-Archive -Path target\release\P1Viewer.exe, target\release\DirectML.dll, LICENSE, README.md -DestinationPath "dist\P1Viewer-$v-windows-x64.zip"
           Copy-Item "target\installer\P1Viewer-$v-Setup.exe" dist\
 
       - uses: actions/upload-artifact@v5

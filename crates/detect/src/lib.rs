@@ -2,8 +2,8 @@
 //!
 //! Model contract (RF-DETR ONNX export): input `[N, 3, R, R]` f32 RGB, `[0,1]` then
 //! ImageNet mean/std; outputs `dets` `[N, Q, 4]` normalised cxcywh and `labels`
-//! `[N, Q, C]` logits (sigmoid, no NMS). Logit slot `i` is `meta.classes[i]`; slots
-//! past the list (RF-DETR's background slot) and classes with an empty `id` are ignored.
+//! `[N, Q, C]` logits (sigmoid, no NMS). Class `i` reads logit column `meta.classes[i].logit`
+//! (default `i`); other columns and classes with an empty `id` are ignored.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -40,6 +40,9 @@ pub struct MetaClass {
     pub id: String,
     pub name: String,
     pub color: [u8; 4],
+    /// Column of this class in the ONNX `labels` output (ai-train writes `i + 1`: column 0 is
+    /// the dataset's supercategory). Missing = list position.
+    pub logit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -391,9 +394,10 @@ fn decode(
 ) -> Vec<(String, Raw)> {
     let mut v: Vec<(usize, usize, f32)> = Vec::new(); // query, class, score
     for (q, row) in logits.chunks_exact(c).enumerate() {
-        for (k, &l) in row.iter().enumerate().take(classes.len()) {
+        for (k, cl) in classes.iter().enumerate() {
+            let Some(&l) = row.get(cl.logit.unwrap_or(k)) else { continue };
             let s = 1.0 / (1.0 + (-l).exp());
-            if s >= min && !classes[k].id.is_empty() {
+            if s >= min && !cl.id.is_empty() {
                 v.push((q, k, s));
             }
         }
@@ -573,6 +577,12 @@ mod tests {
             r.pos
         );
         assert!(!r.cut);
+        // ai-train's layout: class 0 lives in logit column 1 (column 0 = supercategory).
+        let shifted = vec![MetaClass { id: "a".into(), logit: Some(1), ..Default::default() }];
+        let d = decode(&boxes[..4], &[9.0, -9.0, 0.0], 3, &shifted, 0.3, &t, 4000, 2000);
+        assert!(d.is_empty(), "column 0 must not count as class 0");
+        let d = decode(&boxes[..4], &[-9.0, 5.0, 0.0], 3, &shifted, 0.3, &t, 4000, 2000);
+        assert_eq!(d.len(), 1);
         // Touching an inner edge = cut; the same edge at the image border is not.
         let edge = [0.05, 0.5, 0.1, 0.2];
         assert!(

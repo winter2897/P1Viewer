@@ -4,3 +4,4 @@
 # Private: real survey screenshots and third-party UI reference (kept locally, never published)
 /app/screenshots/
 /docs/ui-reference.webp
+__pycache__/

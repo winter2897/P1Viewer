@@ -11,7 +11,7 @@
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleVersion</key><string>@VERSION@</string>
 	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
-	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSMinimumSystemVersion</key><string>13.4</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
 	<key>NSHighResolutionCapable</key><true/>

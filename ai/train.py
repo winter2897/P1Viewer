@@ -101,7 +101,8 @@ def train(dataset, out, opts):
         emit("log", msg=f"test evaluation skipped: {e}")
 
     emit("log", msg="exporting ONNX")
-    onnx = Path(final.export(output_dir=str(out / "export"), verbose=False))
+    # Static batch 4: fastest on CoreML (crates/detect pads the last batch).
+    onnx = Path(final.export(output_dir=str(out / "export"), batch_size=4, verbose=False))
     onnx = onnx.replace(out / "model.onnx")
     metrics = {"map50": best.get("map50"), "map50_95": best.get("map50_95"), "per_class": best.get("per_class", {}),
                "best_epoch": best.get("epoch"), "test": test}

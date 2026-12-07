@@ -9,7 +9,7 @@
 Browse hundreds of 100-megapixel aerial frames instantly, inspect every pixel of the RAW,<br>
 adjust non-destructively on the GPU, and pin notes on anything that looks wrong.
 
-[![macOS 13+](https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white)](#install)
+[![macOS 13.4+](https://img.shields.io/badge/macOS-13.4%2B-000000?logo=apple&logoColor=white)](#install)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#windows)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-native-0A84FF)](#performance)
 [![Rust](https://img.shields.io/badge/Rust-1.95%2B-B7410E?logo=rust&logoColor=white)](#build-from-source)
@@ -144,7 +144,7 @@ Found a file that doesn't open? Please [open an issue](https://github.com/winter
 3. First launch: the app is ad-hoc signed, so **right-click → Open** once and confirm.
 4. Optional: to make P1Viewer the default for IIQ files, select any `.IIQ` in Finder → **Get Info** → **Open with: P1Viewer** → **Change All…**
 
-Requires macOS 13 or later on Apple Silicon.
+Requires macOS 13.4 or later on Apple Silicon.
 
 ### Windows
 

@@ -8,7 +8,7 @@ APP=$TARGET/P1Viewer.app
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' app/Cargo.toml | head -1)
 [ -n "$VERSION" ] || { echo "cannot read version from app/Cargo.toml" >&2; exit 1; }
 
-cargo build --release -p p1viewer
+MACOSX_DEPLOYMENT_TARGET=13.4 cargo build --release -p p1viewer  # ONNX Runtime static lib targets 13.4
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

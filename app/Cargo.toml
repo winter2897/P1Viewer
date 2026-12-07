@@ -14,6 +14,9 @@ winresource = "0.1"   # used by build.rs only when targeting Windows
 iiq.workspace = true
 pipeline.workspace = true
 notes = { path = "../crates/notes" }
+dataset.workspace = true
+detect.workspace = true
+train.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
