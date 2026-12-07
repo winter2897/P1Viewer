@@ -217,7 +217,7 @@ pub struct App {
     /// What the canvas painted this frame (image, adjustments), for the histogram.
     painted: Option<(ImageId, Adjustments)>,
     hist: Option<((ImageId, Adjustments), Hist)>,
-    notes: crate::notes::Notes,
+    notes: crate::annotate::Notes,
     ai: crate::ai::Studio,
     flow: Flow,
 }
@@ -265,7 +265,7 @@ impl App {
             crop: None,
             painted: None,
             hist: None,
-            notes: crate::notes::Notes::new(&cc.egui_ctx),
+            notes: crate::annotate::Notes::new(&cc.egui_ctx),
             ai: crate::ai::Studio::new(&cc.egui_ctx),
             flow: {
                 let (tx, rx) = std::sync::mpsc::channel();
