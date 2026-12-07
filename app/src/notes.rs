@@ -117,6 +117,9 @@ pub struct Notes {
     set: Option<LabelSet>,
     /// Label-set editor open (in the panel).
     labels: bool,
+    /// Project name being edited (edit mode), and "delete project?" asked.
+    rename: Option<String>,
+    del_confirm: bool,
     /// "New project" form: name, start from the Power pole template.
     new_project: (String, bool),
     /// View to centre on a note (next suggestion), handed to app.rs by `panel`.
@@ -151,7 +154,7 @@ impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -921,7 +924,7 @@ impl Notes {
     fn project_ui(&mut self, ui: &mut Ui) {
         let bar = section(ui, "Project");
         if self.set.is_some() {
-            let (icon, tip) = if self.labels { (ph::CHECK, "Done editing classes") } else { (ph::PENCIL_SIMPLE, "Edit classes") };
+            let (icon, tip) = if self.labels { (ph::CHECK, "Done editing") } else { (ph::PENCIL_SIMPLE, "Edit project: name, classes, delete") };
             if adjust::icon_button(ui, Rect::from_center_size(pos2(bar.right() - PAD - 10.0, bar.center().y), vec2(24.0, 24.0)), icon, tip).clicked() {
                 self.labels = !self.labels;
             }
@@ -929,6 +932,20 @@ impl Notes {
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 34.0), Sense::hover());
         let field = Rect::from_min_max(pos2(r.left() + PAD, r.top() + 5.0), pos2(r.right() - 36.0, r.bottom() - 5.0));
         let cur = self.set.as_ref().map(|s| s.name.clone());
+        if !self.labels {
+            (self.rename, self.del_confirm) = (None, false);
+        }
+        if let (true, Some(old)) = (self.labels, cur.clone()) {
+            // edit mode: the name is a text field, renamed on Enter / leaving it
+            let buf = self.rename.get_or_insert_with(|| old.clone());
+            ui.painter().rect_filled(field, 6.0, Color32::from_black_alpha(60));
+            let te = ui.put(field, egui::TextEdit::singleline(buf).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(10, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0))).on_hover_text("Project name");
+            let new = buf.trim().to_string();
+            if te.lost_focus() && new != old {
+                self.rename_project(&old, &new);
+            }
+            return;
+        }
         let resp = adjust::dropdown(ui, field, cur.as_deref().unwrap_or("None"));
         let mut pick = None;
         egui::Popup::menu(&resp).show(|ui| {
@@ -949,6 +966,41 @@ impl Notes {
                 Ok(s) => self.set = Some(s),
                 Err(e) => self.toast = Some(format!("Could not open project {name}: {e}")),
             }
+        }
+    }
+
+    /// Rename the active project, and the model / dataset folders named after it.
+    fn rename_project(&mut self, old: &str, new: &str) {
+        let res = notes::rename_project(old, new).and_then(|_| {
+            for sub in ["models", "datasets"] {
+                let (a, b) = (iiq::user_dir(false).join(sub).join(old), iiq::user_dir(false).join(sub).join(new));
+                if a.exists() && !b.exists() {
+                    std::fs::rename(a, b)?;
+                }
+            }
+            notes::load_project(new)
+        });
+        match res {
+            Ok(s) => {
+                self.set = Some(s);
+                self.toast = Some(format!("Renamed to {new}"));
+            }
+            Err(e) => {
+                self.rename = Some(old.to_string());
+                self.toast = Some(format!("Could not rename: {e}"));
+            }
+        }
+    }
+
+    /// Move the project, its models and dataset versions to the Trash. Annotations stay on the images.
+    fn delete_project(&mut self, name: &str) {
+        let paths: Vec<PathBuf> = [notes::project_path(name), iiq::user_dir(false).join("models").join(name), iiq::user_dir(false).join("datasets").join(name)].into_iter().filter(|p| p.exists()).collect();
+        match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
+            Ok(()) => {
+                (self.set, self.labels) = (None, false);
+                self.toast = Some(format!("Project {name} moved to the Trash"));
+            }
+            Err(e) => self.toast = Some(format!("Could not delete the project: {e}")),
         }
     }
 
@@ -1060,6 +1112,27 @@ impl Notes {
             set.classes.push(notes::Class { id: set.new_id("New class"), name: "New class".into(), color: notes::PALETTE[set.classes.len() % notes::PALETTE.len()].1, key });
             changed = true;
         }
+        // delete project (asks once, inline)
+        ui.add_space(6.0);
+        let red = Color32::from_rgb(255, 69, 58);
+        let name = set.name.clone();
+        let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::click());
+        let mut delete = false;
+        if self.del_confirm {
+            ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Move to Trash? Image annotations stay.", FontId::proportional(11.5), DIM);
+            delete = pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 128.0, r.top() + 4.0), pos2(r.right() - PAD - 66.0, r.bottom() - 4.0)), "Delete", red, true).clicked();
+            if pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 60.0, r.top() + 4.0), pos2(r.right() - PAD, r.bottom() - 4.0)), "Cancel", Color32::from_white_alpha(28), true).clicked() {
+                self.del_confirm = false;
+            }
+        } else {
+            if resp.hovered() {
+                ui.painter().rect_filled(r.shrink2(vec2(PAD - 6.0, 3.0)), 6.0, Color32::from_white_alpha(14));
+            }
+            ui.painter().text(pos2(r.left() + PAD + 9.0, r.center().y), Align2::CENTER_CENTER, ph::TRASH, FontId::proportional(13.0), red);
+            ui.painter().text(pos2(r.left() + PAD + 26.0, r.center().y), Align2::LEFT_CENTER, "Delete project…", semibold(12.0), red);
+            let resp = resp.on_hover_text("Moves the project, its models and dataset versions to the Trash");
+            self.del_confirm = resp.clicked();
+        }
         if changed {
             // folders are added outside this editor (notes::add_folder): keep them
             if let Ok(disk) = notes::load_project(&set.name) {
@@ -1068,6 +1141,9 @@ impl Notes {
             if let Err(e) = notes::save_project(set) {
                 self.toast = Some(format!("Could not save project: {e}"));
             }
+        }
+        if delete {
+            self.delete_project(&name);
         }
     }
 

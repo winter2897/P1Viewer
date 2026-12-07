@@ -270,6 +270,51 @@ pub fn save_project(s: &LabelSet) -> io::Result<()> {
     std::fs::rename(&tmp, &f)
 }
 
+/// File of a project's label set (to move it to the Trash).
+pub fn project_path(name: &str) -> PathBuf {
+    project_file(name)
+}
+
+/// Rename a project: its file, the active project and the per-image done marks (keyed by name).
+/// Models / dataset folders named after the project are the caller's.
+pub fn rename_project(old: &str, new: &str) -> io::Result<()> {
+    let new = new.trim();
+    if new.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "project name is empty"));
+    }
+    if new != old && list_projects().iter().any(|n| n == new) {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("a project named {new} already exists")));
+    }
+    let mut s = load_project(old)?;
+    s.name = new.to_string();
+    save_project(&s)?;
+    if project_file(old) != project_file(new) {
+        std::fs::remove_file(project_file(old))?;
+    }
+    if active_project().as_deref() == Some(old) {
+        set_active_project(new)?;
+    }
+    // ponytail: scans every notes file once; fine for tens of thousands of images
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let f = e.path();
+        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
+        let Some(t) = nf.done.remove(old) else { continue };
+        nf.done.insert(new.to_string(), t);
+        let tmp = f.with_extension("tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&nf)?)?;
+        std::fs::rename(&tmp, &f)?;
+    }
+    Ok(())
+}
+
+/// Forget the active project if it is `name` (after deleting it).
+pub fn clear_active_project(name: &str) -> io::Result<()> {
+    match active_project().as_deref() == Some(name) {
+        true => std::fs::remove_file(active_file()),
+        false => Ok(()),
+    }
+}
+
 /// Remember `dir` as one of `project`'s image folders (no-op if already there).
 pub fn add_folder(project: &str, dir: &Path) -> io::Result<()> {
     let mut s = load_project(project)?;
@@ -557,7 +602,16 @@ mod tests {
         add_folder(&set.name, Path::new("/nonexistent/f")).unwrap();
         add_folder(&set.name, Path::new("/nonexistent/f")).unwrap();
         assert_eq!(load_project(&set.name).unwrap().folders, vec![PathBuf::from("/nonexistent/f")]);
-        std::fs::remove_file(project_file(&set.name)).unwrap();
-        std::fs::remove_file(active_file()).unwrap();
+        let img = Path::new("/nonexistent/rename.IIQ");
+        set_done(img, &set.name, true).unwrap();
+        rename_project(&set.name, "Pole B").unwrap();
+        assert!(is_done(img, "Pole B") && !is_done(img, &set.name));
+        assert_eq!(active_project().as_deref(), Some("Pole B"));
+        assert!(!project_file(&set.name).exists() && load_project("Pole B").unwrap().folders.len() == 1);
+        assert!(rename_project("Pole B", " ").is_err());
+        set_done(img, "Pole B", false).unwrap();
+        clear_active_project("Pole B").unwrap();
+        assert_eq!(active_project(), None);
+        std::fs::remove_file(project_file("Pole B")).unwrap();
     }
 }
