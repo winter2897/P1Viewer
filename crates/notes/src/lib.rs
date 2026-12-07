@@ -342,6 +342,21 @@ pub fn strip_project(project: &str, backup: Option<&Path>) -> io::Result<(usize,
     Ok((boxes, images))
 }
 
+/// Remove `project`'s done marks from every image (project deleted: a new project of the same
+/// name must not inherit them). Boxes stay. Returns how many images changed.
+pub fn forget_done(project: &str) -> io::Result<usize> {
+    let mut n = 0;
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let f = e.path();
+        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
+        if nf.done.remove(project).is_some() {
+            write(&nf.path, &nf.notes, nf.done)?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 /// Forget the active project if it is `name` (after deleting it).
 pub fn clear_active_project(name: &str) -> io::Result<()> {
     match active_project().as_deref() == Some(name) {
