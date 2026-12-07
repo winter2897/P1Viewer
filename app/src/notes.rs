@@ -25,6 +25,11 @@ const DRAG_MIN: f32 = 6.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
+/// Find in this folder's estimate: seconds per image, plus loading the model the first time.
+const FIND_SECS: (f32, f32) = (2.4, 20.0);
+
+/// Labels per class: [in done images, in images not done yet].
+type Counts = [BTreeMap<String, usize>; 2];
 
 /// Where the image is on screen this frame (canvas transform + geometry adjustments).
 #[derive(Clone)]
@@ -84,8 +89,6 @@ struct Edit {
     id: u64,
     /// Focus the text field (pins).
     focus: bool,
-    /// Just drawn: Esc removes it.
-    new: bool,
     /// `undo.len()` when it opened: its edits collapse into one undo step.
     hist: usize,
 }
@@ -136,25 +139,27 @@ pub struct Notes {
     undo: Vec<Vec<Note>>,
     redo: Vec<Vec<Note>>,
     saved: Vec<Note>,
-    /// Label mode hides suggestions scoring below this (confidence slider).
-    min_score: f32,
     /// Labels-list row under the pointer: its box is highlighted.
     hl: Option<u64>,
     /// Space held in Label mode: Some(panned since pressed).
     space: Option<bool>,
     /// Why the last Suggest click could not run.
     suggest_err: Option<&'static str>,
-    /// Active project has a trained model: (project, checked at, yes).
-    model: Option<(String, f64, bool)>,
+    /// Active project's newest trained model: (project, checked at, model).
+    model: Option<(String, f64, Option<PathBuf>)>,
     /// Images of the active project (its folders + the open one), for the class totals.
     proj_files: Option<(String, Vec<PathBuf>)>,
+    /// Done marks of the active project (project, image -> done), read lazily.
+    done: Option<(String, HashMap<PathBuf, bool>)>,
+    /// A detection ran this session (the model load is cheaper after the first).
+    warm: bool,
 }
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, model: None, proj_files: None, done: None, warm: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -208,6 +213,9 @@ impl Notes {
 
     fn sync(&mut self, path: &Path) {
         if self.path.as_deref() != Some(path) {
+            if let (Some((_, d)), Some(old)) = (&mut self.done, &self.path) {
+                d.remove(old);
+            }
             self.list = notes::load(path);
             self.cache.insert(path.to_path_buf(), self.list.clone());
             self.path = Some(path.to_path_buf());
@@ -253,31 +261,22 @@ impl Notes {
         self.save();
     }
 
-    /// Close the popover: `cancel` removes a just-drawn note (and its undo steps);
-    /// otherwise its edits become one undo step.
-    fn close_edit(&mut self, cancel: bool) {
+    /// Close the popover (↩, ⌘↩, Done, Esc, click-away): the note stays (⌘Z removes it), its edits
+    /// become one undo step, and nothing is selected, so a class key picks the class of the next box.
+    fn close_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
-        if cancel && e.new {
-            if let Some(before) = self.undo.get(e.hist).cloned() {
-                self.list = before;
-                self.undo.truncate(e.hist);
-                self.saved = self.list.clone();
-                self.sel = None;
-                self.write();
-            }
-        } else {
-            self.undo.truncate(e.hist + 1);
-        }
+        self.undo.truncate(e.hist + 1);
+        self.sel = None;
     }
 
     /// Open the popover on `id`.
-    fn open_edit(&mut self, id: u64, focus: bool, new: bool, hist: usize) {
-        self.edit = Some(Edit { id, focus, new, hist });
+    fn open_edit(&mut self, id: u64, focus: bool, hist: usize) {
+        self.edit = Some(Edit { id, focus, hist });
     }
 
     /// Undo (or redo) one saved change of this image.
     fn undo(&mut self, redo: bool) {
-        self.close_edit(false);
+        self.close_edit();
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some(prev) = from.pop() else { return };
         to.push(std::mem::replace(&mut self.list, prev));
@@ -304,9 +303,34 @@ impl Notes {
         }
     }
 
-    /// Drawn and listed: not rejected, and in Annotate mode no suggestion under the slider.
+    /// Drawn and listed: not rejected, and no suggestion under the confidence slider.
     fn shown(&self, n: &Note) -> bool {
-        n.status != Status::Rejected && !(self.label && score(n).is_some_and(|s| s < self.min_score))
+        n.status != Status::Rejected && score(n).is_none_or(|s| s >= self.min_score())
+    }
+
+    /// The project's one confidence threshold (panel slider; `LabelSet.min_score`, None = 50 %).
+    fn min_score(&self) -> f32 {
+        self.set.as_ref().and_then(|s| s.min_score).unwrap_or(0.5)
+    }
+
+    /// Save the active project, keeping the folders added outside the panel (`notes::add_folder`).
+    fn save_set(&mut self) {
+        let Some(set) = &mut self.set else { return };
+        if let Ok(disk) = notes::load_project(&set.name) {
+            set.folders = disk.folders;
+        }
+        if let Err(e) = notes::save_project(set) {
+            self.toast = Some(format!("Could not save project: {e}"));
+        }
+    }
+
+    /// `img` is marked done in `project` (cached; the open image is re-read by `panel`).
+    fn is_done(&mut self, project: &str, img: &Path) -> bool {
+        if self.done.as_ref().is_none_or(|d| d.0 != project) {
+            self.done = Some((project.to_string(), HashMap::new()));
+        }
+        let d = &mut self.done.as_mut().unwrap().1;
+        *d.entry(img.to_path_buf()).or_insert_with(|| notes::is_done(img, project))
     }
 
     /// A label now exists in this image's folder: the project remembers the folder (PLAN §10).
@@ -357,10 +381,19 @@ impl Notes {
         if accept {
             self.labelled();
         }
-        if !self.next_suggestion() && !accept {
-            self.sel = None;
-            self.edit = None;
+        if !self.next_suggestion() {
+            if !accept {
+                self.sel = None;
+                self.edit = None;
+            }
+            self.reviewed();
         }
+    }
+
+    /// No shown suggestion left in this image: fit the view and say what's next.
+    fn reviewed(&mut self) {
+        self.jump = self.frame.as_ref().map(|f| (f.fit(), Vec2::ZERO));
+        self.toast = Some("Reviewed · D = done".into());
     }
 
     /// Select the suggestion after the selected one (wrapping), open it and centre the view on it.
@@ -369,7 +402,7 @@ impl Notes {
         let Some(&id) = ids.iter().find(|&&i| Some(i) > self.sel).or(ids.first()) else { return false };
         self.sel = Some(id);
         if !self.label {
-            self.open_edit(id, false, false, self.undo.len());
+            self.open_edit(id, false, self.undo.len());
         }
         if !self.show {
             self.show = true;
@@ -378,13 +411,15 @@ impl Notes {
         true
     }
 
-    /// Labels per class over `folder` (`Note::is_label`), from the cache.
-    fn folder_counts(&mut self, folder: &[PathBuf]) -> BTreeMap<String, usize> {
-        let mut m = BTreeMap::new();
-        for f in folder {
+    /// Labels per class (`Note::is_label`) over `files`: [in done images (what training uses, as
+    /// the Studio counts), in images not done yet]. From the caches.
+    fn counts(&mut self, project: &str, files: &[PathBuf]) -> Counts {
+        let mut m = [BTreeMap::new(), BTreeMap::new()];
+        for f in files {
+            let i = if self.is_done(project, f) { 0 } else { 1 };
             let list = self.cache.entry(f.clone()).or_insert_with(|| notes::load(f));
             for c in list.iter().filter(|n| n.is_label()).filter_map(|n| n.class.clone()) {
-                *m.entry(c).or_insert(0) += 1;
+                *m[i].entry(c).or_insert(0) += 1;
             }
         }
         m
@@ -441,12 +476,10 @@ impl Notes {
             } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
                 self.undo(false);
             }
-            if k(Key::Escape) {
-                if self.edit.is_some() {
-                    self.close_edit(true);
-                } else {
-                    self.label = false;
-                }
+            // Esc closes the popover and keeps the box (⌘Z removes it); leaving Annotate is N / ✕
+            if (self.edit.is_some() || self.sel.is_some()) && k(Key::Escape) {
+                self.close_edit();
+                self.sel = None;
             }
             let sel = self.sel.and_then(|id| self.list.iter().find(|n| n.id == id)).map(|n| (n.id, n.kind, matches!(n.status, Status::Suggested { .. })));
             if let Some((id, kind, suggested)) = sel {
@@ -459,7 +492,8 @@ impl Notes {
                 } else if suggested && k(Key::Enter) {
                     self.review(id, true);
                 } else if k(Key::Enter) {
-                    self.close_edit(false);
+                    self.close_edit();
+                    self.sel = None;
                 } else if kind == Kind::Rect {
                     let class = self.class_key(&ctx);
                     if class.is_some() {
@@ -487,7 +521,7 @@ impl Notes {
                 let grip = self.grip(o);
                 let hit = if self.show { grip.map(|g| g.0).or_else(|| self.hit(o)) } else { None };
                 if self.edit.as_ref().is_some_and(|e| Some(e.id) != hit) {
-                    self.close_edit(false);
+                    self.close_edit();
                 }
                 let src = fr.to_source(o);
                 let inside = (0.0..=1.0).contains(&src.x) && (0.0..=1.0).contains(&src.y);
@@ -535,7 +569,7 @@ impl Notes {
                 Some(Press::Move { id, .. }) => {
                     // click on an annotation: its popover (suggestions use their ✓ / ✕)
                     if self.list.iter().any(|n| n.id == id && score(n).is_none()) && self.edit.as_ref().is_none_or(|e| e.id != id) {
-                        self.open_edit(id, false, false, self.undo.len());
+                        self.open_edit(id, false, self.undo.len());
                     }
                 }
                 Some(Press::Resize { id, .. }) => {
@@ -567,7 +601,7 @@ impl Notes {
                     self.save();
                     self.sel = Some(id);
                     self.show = true;
-                    self.open_edit(id, kind == Kind::Pin, true, hist);
+                    self.open_edit(id, kind == Kind::Pin, hist);
                     if class.is_some() {
                         self.labelled();
                     }
@@ -676,7 +710,7 @@ impl Notes {
         if self.label {
             self.popover(&ctx);
         } else {
-            self.close_edit(false);
+            self.close_edit();
             self.sel = None;
         }
     }
@@ -693,7 +727,7 @@ impl Notes {
 
     fn popover(&mut self, ctx: &egui::Context) {
         let Some(e) = &mut self.edit else { return };
-        let (id, focus, new) = (e.id, std::mem::take(&mut e.focus), e.new);
+        let (id, focus) = (e.id, std::mem::take(&mut e.focus));
         let Some(anchor) = self.hits.iter().find(|h| h.0 == id).map(|(_, h, _)| match h {
             Hit::Pin(tip) => *tip + vec2(16.0, 0.0),
             Hit::Poly(pts) => pts.iter().fold(pos2(f32::NEG_INFINITY, f32::INFINITY), |a, p| pos2(a.x.max(p.x), a.y.min(p.y))) + vec2(10.0, 0.0),
@@ -702,7 +736,7 @@ impl Notes {
         };
         let Some(i) = self.list.iter().position(|n| n.id == id) else { return };
         let mut n = self.list[i].clone();
-        let (mut changed, mut close, mut delete, mut cancel) = (false, false, false, false);
+        let (mut changed, mut close, mut delete) = (false, false, false);
         let (mut class, mut review) = (None, None);
         let set = self.set.clone();
         let suggested = match &n.status {
@@ -739,9 +773,8 @@ impl Notes {
                 if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, del).clicked() {
                     delete = true;
                 }
-                // Esc while typing (otherwise the canvas has it): close; a just-drawn note goes away
+                // Esc while typing (otherwise the canvas has it): close, the note stays
                 if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    cancel = new;
                     close = true;
                 }
                 if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter)) {
@@ -834,7 +867,7 @@ impl Notes {
             self.save();
         }
         if close {
-            self.close_edit(cancel);
+            self.close_edit();
         }
         if let Some(accept) = review {
             self.review(id, accept);
@@ -859,6 +892,12 @@ impl Notes {
         let y = if x < full.center().x + 160.0 { full.top() + 96.0 } else { full.top() + 46.0 };
         let max_h = (full.bottom() - 90.0 - y).max(140.0); // stays above the bottom bar
         self.panel_left = Some(x);
+        // D (app.rs) toggles the open image's done mark: re-read it
+        // ponytail: one small file read per painted frame; an app.rs hook if it ever shows in a profile
+        if let (Some((_, d)), Some(p)) = (&mut self.done, &self.path) {
+            d.remove(p);
+        }
+        let counts = self.set.clone().map(|s| self.project_counts(&s, folder));
         egui::Area::new(Id::unique("notes_panel")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(&ctx, |ui| {
             glass(14).show(ui, |ui| {
                 ui.set_width(PANEL_W);
@@ -871,10 +910,11 @@ impl Notes {
                     if self.labels {
                         self.labels_ui(ui);
                     } else {
-                        self.classes_ui(ui, folder);
+                        self.classes_ui(ui, counts.as_ref());
                     }
                     focus = self.list_ui(ui);
-                    self.suggest_ui(ui, ai);
+                    self.suggest_ui(ui, ai, folder);
+                    self.next_ui(ui, ai, folder, counts.as_ref());
                     self.export_ui(ui, folder);
                 });
             });
@@ -882,7 +922,7 @@ impl Notes {
         focus.or(jump)
     }
 
-    /// "Annotate  3" + show/hide (H), leave (Esc) (Adjustments header metrics).
+    /// "Annotate  3" + show/hide (H), leave (N) (Adjustments header metrics).
     fn header_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 44.0), Sense::hover());
@@ -891,7 +931,7 @@ impl Notes {
         p.text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::BOUNDING_BOX, FontId::proportional(15.0), BLUE);
         let t = p.text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Annotate", semibold(13.0), Color32::WHITE);
         p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| n.status != Status::Rejected).count().to_string(), FontId::proportional(11.5), DIM);
-        if adjust::icon_button(ui, b(0.0), ph::X, "Leave Annotate (Esc)").clicked() {
+        if adjust::icon_button(ui, b(0.0), ph::X, "Leave Annotate (N)").clicked() {
             self.label = false;
         }
         let (eye, tip) = if self.show { (ph::EYE, "Hide annotations (H)") } else { (ph::EYE_SLASH, "Show annotations (H)") };
@@ -923,11 +963,9 @@ impl Notes {
     /// Project: [name ⇅] + (like Presets), pencil = edit classes.
     fn project_ui(&mut self, ui: &mut Ui) {
         let bar = section(ui, "Project");
-        if self.set.is_some() {
-            let (icon, tip) = if self.labels { (ph::CHECK, "Done editing") } else { (ph::PENCIL_SIMPLE, "Edit project: name, classes, delete") };
-            if adjust::icon_button(ui, Rect::from_center_size(pos2(bar.right() - PAD - 10.0, bar.center().y), vec2(24.0, 24.0)), icon, tip).clicked() {
-                self.labels = !self.labels;
-            }
+        // edit mode ends with the Classes' Done
+        if self.set.is_some() && !self.labels && adjust::icon_button(ui, Rect::from_center_size(pos2(bar.right() - PAD - 10.0, bar.center().y), vec2(24.0, 24.0)), ph::PENCIL_SIMPLE, "Edit project: name, classes, delete").clicked() {
+            self.labels = true;
         }
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 34.0), Sense::hover());
         let field = Rect::from_min_max(pos2(r.left() + PAD, r.top() + 5.0), pos2(r.right() - 36.0, r.bottom() - 5.0));
@@ -1013,6 +1051,9 @@ impl Notes {
             ui.add_space(6.0);
             let (name, template) = &mut self.new_project;
             let te = ui.add(egui::TextEdit::singleline(name).hint_text("e.g. Power poles – Customer A").margin(vec2(8.0, 5.0)).desired_width(230.0));
+            if !te.has_focus() && name.is_empty() {
+                te.request_focus();
+            }
             ui.add_space(4.0);
             switch(ui, template, "Start from the Power pole template");
             ui.add_space(6.0);
@@ -1134,99 +1175,88 @@ impl Notes {
             self.del_confirm = resp.clicked();
         }
         if changed {
-            // folders are added outside this editor (notes::add_folder): keep them
-            if let Ok(disk) = notes::load_project(&set.name) {
-                set.folders = disk.folders;
-            }
-            if let Err(e) = notes::save_project(set) {
-                self.toast = Some(format!("Could not save project: {e}"));
-            }
+            self.save_set();
         }
         if delete {
             self.delete_project(&name);
         }
     }
 
-    /// Classes: the built-in "Note" (plain notes, never trained on), then the project's classes:
-    /// dot, name, key, count in this image, project total / 100 (thin bar).
+    /// Classes: the project's classes (dot, name, key, count in this image, ready = labels in done
+    /// images / 100, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
     /// Click = class of the next box (and of the selected box).
-    fn classes_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
+    fn classes_ui(&mut self, ui: &mut Ui, counts: Option<&Counts>) {
         let set = self.set.clone();
         let bar = section(ui, "Classes");
         if set.is_some() {
-            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("image · project / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
+            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this image · ready / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
         }
         let cur = self.cur_class();
         let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
+        match (&set, counts) {
+            (None, _) => hint(ui, "Boxes and pins are plain notes. A project adds defect classes to train AI on.", PAD),
+            (Some(s), _) if s.classes.is_empty() => hint(ui, "No classes yet. Use the pencil above to add the defect types to label.", PAD),
+            (Some(set), Some([ready, open])) => {
+                for c in &set.classes {
+                    let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
+                    let (n, more) = (ready.get(&c.id).copied().unwrap_or(0), open.get(&c.id).copied().unwrap_or(0));
+                    let done = n >= notes::MIN_PER_CLASS;
+                    let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
+                    let r = row.shrink2(vec2(PAD - 6.0, 1.0));
+                    let on = cur.as_ref() == Some(&c.id);
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if on { 26 } else { 12 }));
+                    }
+                    let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
+                    let p = ui.painter();
+                    p.circle_filled(pos2(x0 + 4.0, y), 4.5, c32(c.color));
+                    // labels of this class in the image: a tinted pill (dim dash when none)
+                    let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
+                    let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
+                    if here > 0 {
+                        p.rect_filled(cnt, 9.0, c32(c.color).gamma_multiply(0.35));
+                    }
+                    p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
+                    let kw = c.key.map_or(0.0, |k| (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0) + 6.0);
+                    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0 - kw);
+                    let g = p.layout_job(job);
+                    let nx = x0 + 14.0 + g.size().x;
+                    p.galley(pos2(x0 + 14.0, y - g.size().y / 2.0), g, Color32::WHITE);
+                    if let Some(k) = c.key {
+                        keycap(p, pos2(nx + 6.0, y), &k.to_string());
+                    }
+                    let green = Color32::from_rgb(48, 209, 88);
+                    let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { green } else { DIM });
+                    let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
+                    p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
+                    let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
+                    if f > 0.0 {
+                        p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { green } else { c32(c.color) });
+                    }
+                    let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
+                    let more = if more > 0 { format!("\n+{more} in images not done yet") } else { String::new() };
+                    if resp.on_hover_text(format!("{here} in this image · {n} ready: labels in done images ({} needed to train){key}{more}", notes::MIN_PER_CLASS)).clicked() {
+                        self.choose(Some(c.id.clone()));
+                        if let Some(id) = sel {
+                            self.assign(id, Some(c.id.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         if self.note_row(ui, cur.is_none()) {
             self.choose(None);
             if let Some(id) = sel {
                 self.assign(id, None);
             }
         }
-        let Some(set) = set else {
-            ui.add_space(6.0);
-            hint(ui, "Boxes are plain notes. A project adds defect classes for AI training.", PAD);
-            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
-            let resp = pill(ui, Rect::from_min_max(pos2(r.left() + PAD, r.top()), pos2(r.right() - PAD, r.bottom())), "New project…", Color32::from_white_alpha(28), true);
-            self.new_project_menu(&resp);
-            ui.add_space(10.0);
-            return;
-        };
-        if set.classes.is_empty() {
-            hint(ui, "No classes yet. Use the pencil above to add the defect types to label.", PAD);
-            return;
-        }
-        let total = self.project_counts(&set, folder);
-        for c in &set.classes {
-            let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
-            let n = total.get(&c.id).copied().unwrap_or(0);
-            let done = n >= notes::MIN_PER_CLASS;
-            let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
-            let r = row.shrink2(vec2(PAD - 6.0, 1.0));
-            let on = cur.as_ref() == Some(&c.id);
-            if on || resp.hovered() {
-                ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if on { 26 } else { 12 }));
-            }
-            let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
-            let p = ui.painter();
-            p.circle_filled(pos2(x0 + 4.0, y), 4.5, c32(c.color));
-            // labels of this class in the image: a tinted pill (dim dash when none)
-            let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
-            let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
-            if here > 0 {
-                p.rect_filled(cnt, 9.0, c32(c.color).gamma_multiply(0.35));
-            }
-            p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
-            let kw = c.key.map_or(0.0, |k| (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0) + 6.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
-            job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0 - kw);
-            let g = p.layout_job(job);
-            let nx = x0 + 14.0 + g.size().x;
-            p.galley(pos2(x0 + 14.0, y - g.size().y / 2.0), g, Color32::WHITE);
-            if let Some(k) = c.key {
-                keycap(p, pos2(nx + 6.0, y), &k.to_string());
-            }
-            let green = Color32::from_rgb(48, 209, 88);
-            let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { green } else { DIM });
-            let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
-            p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
-            let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
-            if f > 0.0 {
-                p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { green } else { c32(c.color) });
-            }
-            let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
-            if resp.on_hover_text(format!("{here} in this image · {n} in the project ({} needed to train){key}", notes::MIN_PER_CLASS)).clicked() {
-                self.cur = Some(c.id.clone());
-                if let Some(id) = sel {
-                    self.assign(id, Some(c.id.clone()));
-                }
-            }
-        }
         ui.add_space(6.0);
     }
 
-    /// The "Note" row: note-colour dot (click = colour), count of plain notes here. True = row clicked.
+    /// The "Note" row, dimmed (not a training class): note-colour dot (click = colour), count of
+    /// plain notes here. True = row clicked.
     fn note_row(&mut self, ui: &mut Ui, on: bool) -> bool {
         let here = self.list.iter().filter(|n| n.class.is_none() && n.status == Status::Manual).count();
         let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
@@ -1260,20 +1290,20 @@ impl Notes {
             self.persist(ui.ctx());
         }
         let p = ui.painter();
-        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, "Note", if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
+        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, "Note", if on { semibold(12.0) } else { FontId::proportional(12.0) }, if on { Color32::from_gray(235) } else { DIM });
         let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
         let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
         if here > 0 {
             p.rect_filled(cnt, 9.0, c32(self.color).gamma_multiply(0.35));
         }
         p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
-        p.text(pos2(x0 + 14.0, r.bottom() - 8.0), Align2::LEFT_CENTER, "pins and plain boxes · not used for training", FontId::proportional(10.0), DIM);
+        p.text(pos2(x0 + 14.0, r.bottom() - 8.0), Align2::LEFT_CENTER, "pins and plain boxes · not used for training", FontId::proportional(10.0), Color32::from_gray(115));
         resp.on_hover_text(format!("{here} plain notes in this image")).clicked()
     }
 
-    /// Labels per class over the project's folders and the open folder (cached note files).
+    /// Labels per class over the project's folders and the open folder (cached note files and done marks).
     // ponytail: the first count reads every image's note file on the UI thread; a background count if projects grow past a few thousand images.
-    fn project_counts(&mut self, set: &LabelSet, folder: &[PathBuf]) -> BTreeMap<String, usize> {
+    fn project_counts(&mut self, set: &LabelSet, folder: &[PathBuf]) -> Counts {
         let open = folder.first().and_then(|f| f.parent());
         let key = format!("{}\n{:?}\n{open:?}", set.name, set.folders);
         if self.proj_files.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -1282,65 +1312,98 @@ impl Notes {
             self.proj_files = Some((key, files));
         }
         let files = self.proj_files.as_ref().map(|p| p.1.clone()).unwrap_or_default();
-        self.folder_counts(&files)
+        self.counts(&set.name, &files)
     }
 
-    /// Label mode AI card: Suggest (Studio's model on this image), confidence slider, Accept all shown.
-    fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio) {
+    /// AI card: one dim line without a model; else the model, Suggest here / Find in this folder,
+    /// the confidence slider (saved in the project) and Accept shown, reject the rest.
+    fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
         let ctx = ui.ctx().clone();
         let Some(project) = self.set.as_ref().map(|s| s.name.clone()) else { return };
-        // a trained model to suggest with? (re-checked every few seconds: training happens in AI Studio)
+        // newest trained model (re-checked every few seconds: training happens in AI Studio)
         let now = ui.input(|i| i.time);
         if self.model.as_ref().is_none_or(|(p, t, _)| *p != project || now - t > 3.0) {
-            self.model = Some((project.clone(), now, !train::list_models(&project).is_empty()));
+            self.model = Some((project.clone(), now, train::list_models(&project).into_iter().next()));
         }
-        let no_model = self.model.as_ref().is_some_and(|m| !m.2);
-        let bar = section(ui, "AI suggestions");
-        let all: Vec<f32> = self.list.iter().filter_map(score).collect();
-        let shown = all.iter().filter(|s| **s >= self.min_score).count();
+        let model = self.model.as_ref().and_then(|m| m.2.clone());
+        let min = self.min_score();
+        let all: Vec<f32> = self.list.iter().filter(|n| n.status != Status::Rejected).filter_map(score).collect();
+        let shown = all.iter().filter(|s| **s >= min).count();
+        let bar = section(ui, "AI");
         if !all.is_empty() {
             ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{shown} of {} shown", all.len()), FontId::proportional(10.5), DIM);
         }
-        ui.add_space(8.0);
+        if model.is_none() && all.is_empty() {
+            hint(ui, "No model yet: see Next below.", PAD);
+            return;
+        }
+        let stem = model.as_ref().and_then(|m| m.file_stem()).map(|s| model_date(&s.to_string_lossy()));
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
+        ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, stem.map_or("No model".into(), |d| format!("Model of {d}")), FontId::proportional(11.5), Color32::from_gray(200));
+
+        // Suggest here | Find in this folder (its not-done images)
+        let todo: Vec<PathBuf> = folder.iter().filter(|f| !self.is_done(&project, f)).cloned().collect();
+        let running = ai.suggest_progress();
+        let ok = model.is_some() && running.is_none();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
         let r = r.shrink2(vec2(PAD, 0.0));
-        let running = ai.suggest_progress();
-        let label = match running {
-            Some(p) => format!("{}  Detecting… {:.0}%", ph::SPARKLE, p * 100.0),
-            None => format!("{}  Suggest boxes", ph::SPARKLE),
-        };
-        let err = if no_model { Some("No trained model for this project yet") } else { self.suggest_err };
-        let resp = pill(ui, r, &label, if err.is_none() && running.is_none() { BLUE } else { Color32::from_white_alpha(28) }, running.is_none() && !no_model);
-        if let Some(p) = running {
-            let t = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 3.0), pos2(r.right() - 14.0, r.bottom() - 1.0));
-            ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * p.clamp(0.0, 1.0), t.height())), 1.0, Color32::WHITE);
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
-        if resp.on_hover_text("Run the project's model on this image").clicked() {
+        let a = Rect::from_min_max(r.min, pos2(r.left() + 104.0, r.bottom()));
+        let b = Rect::from_min_max(pos2(a.right() + 6.0, r.top()), r.max);
+        if pill(ui, a, &format!("{}  Suggest here", ph::SPARKLE), BLUE, ok).on_hover_text("Run the model on this image").clicked() {
             if let Some(path) = self.path.clone() {
                 self.suggest_err = ai.suggest(&ctx, &path).err();
+                self.warm |= self.suggest_err.is_none();
             }
         }
-        if let Some(e) = err {
-            ui.add_space(6.0);
-            hint(ui, &if no_model { format!("{e}. Train one in AI Studio (A).") } else { format!("{e}.") }, PAD);
-        } else {
-            ui.add_space(6.0);
+        if pill(ui, b, "Find in this folder", BLUE, ok && !todo.is_empty()).on_hover_text("Run the model on this folder's images not done yet").clicked() {
+            self.find_here(&ctx, ai, folder);
         }
-        slider(ui, "Confidence", "Hide suggestions scoring below this", &mut self.min_score, 0.05, 0.95, 0.05, 0.5);
+        // one status line under the buttons: progress, why it can't run, or what Find will do
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 24.0), Sense::hover());
+        let line = match (running, self.suggest_err) {
+            (Some(p), _) => {
+                let t = Rect::from_min_max(pos2(r.left() + PAD, r.bottom() - 4.0), pos2(r.right() - PAD, r.bottom() - 2.0));
+                ui.painter().rect_filled(t, 1.0, Color32::from_white_alpha(28));
+                ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * p.clamp(0.0, 1.0), t.height())), 1.0, BLUE);
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                format!("Detecting… {:.0}%", p * 100.0)
+            }
+            (None, Some(e)) => format!("{e}."),
+            (None, None) if todo.is_empty() => "Every image in this folder is done.".into(),
+            (None, None) => {
+                let secs = FIND_SECS.0 * todo.len() as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
+                format!("{} not done here · ≈ {}", plural(todo.len(), "image"), duration(secs))
+            }
+        };
+        ui.painter().text(pos2(r.left() + PAD, r.center().y - 2.0), Align2::LEFT_CENTER, line, FontId::proportional(11.0), DIM);
+
+        let mut v = min;
+        slider(ui, "Confidence", "Hide suggestions scoring below this (saved in the project)", &mut v, 0.05, 0.95, 0.05, 0.5);
+        if v != min {
+            if let Some(s) = &mut self.set {
+                s.min_score = Some(v);
+            }
+            self.save_set();
+        }
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
         let r = r.shrink2(vec2(PAD, 0.0));
-        if pill(ui, r, &format!("Accept all shown ({shown})"), Color32::from_white_alpha(28), shown > 0).on_hover_text("Keep every shown suggestion as a label").clicked() {
-            let min = self.min_score;
-            for n in self.list.iter_mut().filter(|n| score(n).is_some_and(|s| s >= min)) {
-                n.status = Status::Manual;
-                n.modified = notes::now();
+        if pill(ui, r, "Accept shown, reject the rest", Color32::from_white_alpha(28), !all.is_empty()).on_hover_text(format!("Keep the {shown} shown as labels; the {} below the slider are not defects", all.len() - shown)).clicked() {
+            for n in self.list.iter_mut() {
+                if let Some(s) = score(n) {
+                    n.status = if s >= min { Status::Manual } else { Status::Rejected };
+                    n.modified = notes::now();
+                }
             }
             self.save();
-            self.labelled();
+            if shown > 0 {
+                self.labelled();
+            }
+            self.sel = None;
+            self.reviewed();
         }
+        // key hints (room kept when there is nothing to review: no jump)
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
         if shown > 0 {
-            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
             let p = ui.painter();
             let mut x = r.left() + PAD;
             let del = if cfg!(target_os = "macos") { ph::BACKSPACE } else { "Del" };
@@ -1349,7 +1412,80 @@ impl Notes {
                 x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 12.0;
             }
         }
+    }
+
+    /// Run the model on the open folder's images not done yet (Find in this folder / Next's Find).
+    fn find_here(&mut self, ctx: &egui::Context, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
+        let Some(project) = self.project().map(str::to_owned) else { return };
+        let files: Vec<PathBuf> = folder.iter().filter(|f| !self.is_done(&project, f)).cloned().collect();
+        self.suggest_err = ai.find(ctx, files).err();
+        self.warm |= self.suggest_err.is_none();
+    }
+
+    /// "Next": the one next action (`Studio::next_step`) with its numbers, a button when there is one,
+    /// and this folder's done progress.
+    fn next_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf], counts: Option<&Counts>) {
+        use crate::ai::NextStep as N;
+        let ctx = ui.ctx().clone();
+        let bar = section(ui, "Next");
+        let project = self.project().map(str::to_owned);
+        let mut frac = None;
+        if let Some(p) = &project {
+            let done = folder.iter().filter(|f| self.is_done(p, f)).count();
+            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{done} / {} done", folder.len()), FontId::proportional(10.5), DIM);
+            frac = Some(done as f32 / folder.len().max(1) as f32);
+        }
+        let step = if project.is_none() { N::NoProject } else { ai.next_step(&ctx) };
+        let (text, button) = match &step {
+            N::NoProject => ("Create a project with the defect classes to find.".to_string(), Some("New project…")),
+            N::Label => (self.label_hint(counts), None),
+            N::MarkDone { more } => (format!("Mark {} done to train (some are kept aside to check the model).", plural(*more, "more image")), None),
+            N::Train { classes } => (format!("Ready to train {}.", classes.join(", ")), Some("Train…")),
+            N::Retrain { new } => (format!("{} since your model.", plural(*new, "new label")), Some("Retrain")),
+            N::Find if folder.iter().all(|f| project.as_ref().is_some_and(|p| self.is_done(p, f))) => ("Every image here is done. Open the next flight to find defects.".into(), None),
+            N::Find => ("Model ready: find defects in the images not done here.".into(), Some("Find")),
+            N::Working(p) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                let what = if ai.suggest_progress().is_some() { "Detecting" } else { "Training" };
+                (format!("{what}… {:.0}%", p * 100.0), (what == "Training").then_some("Show"))
+            }
+        };
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 46.0), Sense::hover());
+        let bw = if button.is_some() { 84.0 } else { 0.0 };
+        let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(11.5), Color32::from_gray(225), r.width() - 2.0 * PAD - bw);
+        job.wrap.max_rows = 2;
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(r.left() + PAD, r.center().y - g.size().y / 2.0 - 1.0), g, Color32::WHITE);
+        if let Some(b) = button {
+            let br = Rect::from_min_max(pos2(r.right() - PAD - bw + 8.0, r.center().y - 13.0), pos2(r.right() - PAD, r.center().y + 13.0));
+            let resp = pill(ui, br, b, BLUE, true);
+            match step {
+                N::NoProject => self.new_project_menu(&resp),
+                N::Find if resp.clicked() => self.find_here(&ctx, ai, folder),
+                _ if resp.clicked() => ai.open_train(&ctx),
+                _ => {}
+            }
+        }
+        // this folder's done progress, a hairline under the line
+        if let Some(f) = frac {
+            let t = Rect::from_min_max(pos2(r.left() + PAD, r.bottom() - 3.0), pos2(r.right() - PAD, r.bottom() - 1.0));
+            ui.painter().rect_filled(t, 1.0, Color32::from_white_alpha(28));
+            ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * f, t.height())), 1.0, Color32::from_rgb(48, 209, 88));
+        }
         ui.add_space(4.0);
+    }
+
+    /// Next while labelling: the class closest to ready, with what it still needs.
+    fn label_hint(&self, counts: Option<&Counts>) -> String {
+        let (Some(set), Some([ready, open])) = (&self.set, counts) else { return String::new() };
+        let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
+        let Some(c) = set.classes.iter().max_by_key(|c| get(ready, &c.id)) else { return "Add the defect classes to label (pencil above).".into() };
+        let need = notes::MIN_PER_CLASS.saturating_sub(get(ready, &c.id));
+        match get(open, &c.id) {
+            o if o >= need => format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name),
+            o if o > 0 => format!("Label {need} more {} to train ({o} of them in images not done yet).", c.name),
+            _ => format!("Label {need} more {} to train.", c.name),
+        }
     }
 
     /// Notes of this image (click = centre and zoom on it).
@@ -1450,6 +1586,32 @@ impl Notes {
 
 fn c32([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// "3 images", "1 image".
+fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "45 s", "13 min", "2 h 5 min".
+fn duration(secs: f32) -> String {
+    let m = (secs / 60.0).ceil() as u32;
+    match secs {
+        s if s < 60.0 => format!("{:.0} s", s.ceil()),
+        _ if m < 60 => format!("{m} min"),
+        _ => format!("{} h {} min", m / 60, m % 60),
+    }
+}
+
+/// Model file stem "20261207-0910" -> "7 Dec, 09:10"; other names as they are.
+// ponytail: same format as ai/view.rs's `pretty` (private there)
+fn model_date(stem: &str) -> String {
+    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = stem.get(4..6).and_then(|m| m.parse::<usize>().ok()).and_then(|m| M.get(m.wrapping_sub(1)));
+    match (month, stem.get(6..8), stem.get(9..11), stem.get(11..13)) {
+        (Some(mo), Some(d), Some(h), Some(mi)) if stem.as_bytes()[8] == b'-' => format!("{} {mo}, {h}:{mi}", d.trim_start_matches('0')),
+        _ => stem.to_string(),
+    }
 }
 
 fn first_line(t: &str) -> Option<String> {
@@ -1726,26 +1888,33 @@ mod tests {
         r.notes.label = true;
         r.frame(vec![]);
 
-        // draw -> a box with the first class, picker open; Enter = done
+        // draw -> a box with the first class, picker open; Enter = done, and nothing stays selected
         r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0));
         assert_eq!(r.notes.list.len(), 1);
         assert_eq!((r.notes.list[0].kind, r.notes.list[0].pos, r.notes.list[0].class.as_ref()), (Kind::Rect, [0.125, 0.2, 0.375, 0.4], Some(&c1)));
-        assert!(r.notes.edit.as_ref().is_some_and(|e| e.new && !e.focus));
+        assert!(r.notes.edit.as_ref().is_some_and(|e| !e.focus));
         r.key(Key::Enter);
-        assert!(r.notes.edit.is_none());
-        // a click without a drag: a pin note, text focused; typing goes to it; Esc removes the new pin
+        assert!(r.notes.edit.is_none() && r.notes.sel.is_none());
+        // so a class key now picks the class of the next box: the box just made keeps its class
+        r.key(Key::Num2);
+        assert_eq!((r.notes.list[0].class.as_ref(), r.notes.cur_class()), (Some(&c1), Some(c2.clone())));
+        // a click without a drag: a pin note, text focused; typing goes to it; Esc closes and keeps it
         r.drag(pos2(600.0, 500.0), pos2(600.0, 500.0));
         assert_eq!((r.notes.list.len(), r.notes.list[1].kind, r.notes.list[1].class.as_ref()), (2, Kind::Pin, None));
         r.frame(vec![Event::Text("pole 12".into())]);
         assert_eq!(r.notes.list[1].text, "pole 12");
         r.key(Key::Escape);
-        assert_eq!((r.notes.list.len(), r.notes.undo.len(), r.notes.label), (1, 1, true));
+        assert_eq!((r.notes.list.len(), r.notes.edit.is_none(), r.notes.label), (2, true, true));
+        r.key_mod(Key::Z, Modifiers::COMMAND); // drawn + typed = one undo step
+        assert_eq!(r.notes.list.len(), 1);
 
-        // draw, Esc in the picker = the box is gone (and no undo step left behind)
+        // draw, Esc in the picker: the box stays, Annotate stays on; ⌘Z removes it
         r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
         assert_eq!(r.notes.list.len(), 2);
         r.key(Key::Escape);
-        assert_eq!((r.notes.list.len(), r.notes.undo.len(), r.notes.label), (1, 1, true));
+        assert_eq!((r.notes.list.len(), r.notes.edit.is_none(), r.notes.sel, r.notes.label), (2, true, None, true));
+        r.key_mod(Key::Z, Modifiers::COMMAND);
+        assert_eq!(r.notes.list.len(), 1);
 
         // draw, class key 2 in the picker, Enter: one undo step; the class is remembered
         r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
@@ -1795,9 +1964,12 @@ mod tests {
         assert_eq!((n.kind, n.class.as_ref(), n.color, n.is_label()), (Kind::Rect, None, r.notes.color, false));
         r.key(Key::Enter);
 
-        // Esc (no popover) leaves Annotate mode; outside it a drag draws nothing (the canvas pans)
+        // Esc never leaves Annotate (N / ✕ do); outside it a drag draws nothing (the canvas pans)
         r.key(Key::Escape);
-        assert!(!r.notes.label && !r.notes.owns_pointer());
+        assert!(r.notes.label);
+        r.notes.label = false;
+        r.frame(vec![]);
+        assert!(!r.notes.owns_pointer());
         let k = r.notes.list.len();
         r.drag(pos2(500.0, 100.0), pos2(600.0, 200.0));
         assert_eq!(r.notes.list.len(), k);
@@ -1864,9 +2036,41 @@ mod tests {
         assert_eq!(id, 4);
         r.drag(accept.center(), accept.center());
         assert_eq!(r.notes.list[3].status, Status::Manual);
-        assert_eq!(r.notes.sel, Some(4)); // no suggestion left: stays on the accepted note
+        assert_eq!(r.notes.sel, Some(4)); // no suggestion left: stays on the accepted note...
+        assert!(r.notes.jump.is_some_and(|(s, o)| s == 0.8 && o == egui::Vec2::ZERO)); // ...the view fits
+        assert_eq!(r.notes.take_toast().as_deref(), Some("Reviewed · D = done"));
         r.notes.list.clear();
         r.notes.save();
+    }
+
+    #[test]
+    fn slider_everywhere_and_done_counts() {
+        let mut r = rig("/nonexistent/notes-ui-slider.IIQ");
+        let mut set = notes::power_pole_template();
+        set.name = "rig-slider".into();
+        set.min_score = Some(0.7);
+        r.notes.set = Some(set);
+        r.frame(vec![]);
+        let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
+        r.notes.list = vec![sugg(1, 0.9), sugg(2, 0.6)];
+        // outside Annotate the project's slider still hides the 60 % one
+        r.frame(vec![]);
+        assert!(!r.notes.label);
+        assert_eq!(r.notes.hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1]);
+        r.notes.set.as_mut().unwrap().min_score = None; // = 50 %
+        r.frame(vec![]);
+        assert_eq!(r.notes.hits.len(), 2);
+        r.notes.list.clear();
+        r.notes.save();
+
+        // class counts = labels in done images (as the Studio counts); the rest is "+N not done yet"
+        let (a, b) = (std::path::PathBuf::from("/nonexistent/rig-count-a.IIQ"), std::path::PathBuf::from("/nonexistent/rig-count-b.IIQ"));
+        let label = |id| Note { class: Some("bird-nest".into()), ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
+        // (seeded caches: loader.rs's test removes the shared temp HOME while tests run in parallel)
+        r.notes.cache.extend([(a.clone(), vec![label(1), label(2)]), (b.clone(), vec![label(1)])]);
+        r.notes.done = Some(("rig-slider".into(), [(a.clone(), true), (b.clone(), false)].into()));
+        let [ready, open] = r.notes.counts("rig-slider", &[a, b]);
+        assert_eq!((ready.get("bird-nest"), open.get("bird-nest")), (Some(&2), Some(&1)));
     }
 
     #[test]
