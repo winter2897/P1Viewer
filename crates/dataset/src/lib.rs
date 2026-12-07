@@ -17,6 +17,11 @@ use std::sync::mpsc;
 pub const SPLITS: [&str; 3] = ["train", "valid", "test"];
 /// Share of images in the test split (valid is `Opts::val_frac`).
 pub const TEST_FRAC: f32 = 0.05;
+/// At most this share of the images goes to valid + test (whole units), so small projects train
+/// on most of their labels.
+pub const MAX_HELD_OUT: f32 = 0.3;
+/// At most this many hard-negative tiles (Rejected notes) per image.
+pub const MAX_REJECTED_TILES: usize = 5;
 /// A box clipped by a tile edge is kept if at least this share of its area survives.
 pub const KEEP: f32 = 0.5;
 /// Max jitter multiplier for an under-represented class (train split only).
@@ -115,7 +120,9 @@ pub fn split_of(paths: &[&Path], val_frac: f32) -> Vec<usize> {
 /// for validation; 0 = enough. Same rule as `split` (flights, else blocks of frames).
 pub fn done_needed(paths: &[&Path], val_frac: f32) -> usize {
     let dir = paths.last().and_then(|p| p.parent()).unwrap_or(Path::new("")).to_path_buf();
-    // ponytail: simulates up to 200 extra frames; enough for the "blocks of >= 5" rule
+    // ponytail: simulates up to 200 extra frames in the last folder; the split itself is the rule.
+    // Not monotonic for 6..=10 images in one folder (6-7 hold out a 1-2 frame remainder, 8-10 none):
+    // the answer is the first count that works.
     let extra: Vec<PathBuf> = (0..200).map(|i| dir.join(format!("\u{10FFFF}{i:04}"))).collect();
     (0..=extra.len())
         .find(|&k| {
@@ -169,7 +176,7 @@ fn du(p: &Path) -> u64 {
 struct Labels {
     /// (index into `Opts::classes`, [x0, y0, x1, y1]).
     boxes: Vec<(usize, [f32; 4])>,
-    /// Rejected notes: one hard-negative tile each.
+    /// Rejected notes: one hard-negative tile each, up to `MAX_REJECTED_TILES`.
     rejected: Vec<[f32; 4]>,
     /// Anything else marked: random negatives must not touch it.
     avoid: Vec<[f32; 4]>,
@@ -442,10 +449,15 @@ fn plan(w: u32, h: u32, l: &Labels, mult: &[u32], opts: &Opts, rng: &mut Rng) ->
             add(rng.range(x_lo, x_hi), rng.range(y_lo, y_hi), true);
         }
     }
-    // Hard negatives: a tile centred on each Rejected note.
+    // Hard negatives: a tile centred on each Rejected note, the first `MAX_REJECTED_TILES` in note
+    // order (auto-rejected hidden suggestions must not outnumber the positives).
+    let mut left = MAX_REJECTED_TILES;
     for r in &l.rejected {
+        if left == 0 {
+            break;
+        }
         let c = |a: f32, b: f32, t: u32, len: u32| (((a + b) / 2.0 - t as f32 / 2.0).max(0.0) as u32).min(len - t);
-        add(c(r[0], r[2], tw, w), c(r[1], r[3], th, h), false);
+        left -= add(c(r[0], r[2], tw, w), c(r[1], r[3], th, h), false) as usize;
     }
     // Random negatives: touch no box and nothing else marked.
     let mut left = opts.neg_per_image;
@@ -466,7 +478,8 @@ fn plan(w: u32, h: u32, l: &Labels, mult: &[u32], opts: &Opts, rng: &mut Rng) ->
 /// Split index (0 train, 1 valid, 2 test) per image, deterministic. Units are
 /// flights (parent folder) when there are at least 3, otherwise blocks of
 /// contiguous file names (neighbouring frames overlap, so they must not leak
-/// across splits). Units are shuffled with a fixed seed and filled test, valid, train.
+/// across splits). Held-out units are picked smallest first (ties: fixed-seed shuffle), valid then
+/// test, until each target is reached, never past `MAX_HELD_OUT` of the images: the rest is train.
 fn split(paths: &[&Path], val_frac: f32) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..paths.len()).collect();
     idx.sort_by_key(|&i| paths[i]);
@@ -487,25 +500,24 @@ fn split(paths: &[&Path], val_frac: f32) -> Vec<usize> {
     for i in (1..units.len()).rev() {
         units.swap(i, rng.range(0, i as u32) as usize);
     }
+    units.sort_by_key(Vec::len); // stable: equal sizes keep the shuffled order
     let n = paths.len() as f32;
-    let target = |f: f32| if units.len() >= 3 { ((n * f).round() as usize).max(1) } else { 0 };
-    let (t_test, t_valid) = (target(TEST_FRAC), target(val_frac));
+    let cap = (n * MAX_HELD_OUT).round() as usize;
     let mut out = vec![0; paths.len()];
-    let (mut n_test, mut n_valid) = (0, 0);
-    for (k, u) in units.iter().enumerate() {
-        // Always leave the last unit to train.
-        let s = if k + 1 == units.len() {
-            0
-        } else if n_test < t_test {
-            n_test += u.len();
-            2
-        } else if n_valid < t_valid {
-            n_valid += u.len();
-            1
-        } else {
-            0
-        };
-        u.iter().for_each(|&i| out[i] = s);
+    let mut taken = vec![false; units.len()];
+    let mut held = 0;
+    for (s, frac) in [(1, val_frac), (2, TEST_FRAC)] {
+        let target = ((n * frac).round() as usize).max(1);
+        let mut got = 0;
+        for (u, t) in units.iter().zip(&mut taken) {
+            if got >= target {
+                break;
+            }
+            if !*t && held + u.len() <= cap {
+                (*t, held, got) = (true, held + u.len(), got + u.len());
+                u.iter().for_each(|&i| out[i] = s);
+            }
+        }
     }
     out
 }
@@ -541,26 +553,38 @@ fn zip_err(e: zip::result::ZipError) -> io::Error {
 pub fn pack(version: &Path, out: &Path) -> io::Result<()> {
     let name = version.file_name().ok_or_else(|| io::Error::other("no folder name"))?.to_string_lossy().into_owned();
     let part = out.with_extension("part");
-    let mut z = zip::ZipWriter::new(std::fs::File::create(&part)?);
-    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
-    let mut dirs = vec![version.to_path_buf()];
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d)? {
-            let p = e?.path();
-            let rel = p.strip_prefix(version).map_err(io::Error::other)?;
-            if rel == Path::new("run") {
-                continue;
-            }
-            if p.is_dir() {
-                dirs.push(p);
-            } else {
-                z.start_file(format!("{name}/{}", rel.to_string_lossy().replace('\\', "/")), o).map_err(zip_err)?;
-                io::copy(&mut std::fs::File::open(&p)?, &mut z)?;
+    let r = (|| {
+        let mut z = zip::ZipWriter::new(std::fs::File::create(&part)?);
+        let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+        let mut dirs = vec![version.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d)? {
+                let p = e?.path();
+                let rel = p.strip_prefix(version).map_err(io::Error::other)?;
+                if rel == Path::new("run") {
+                    continue;
+                }
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    z.start_file(format!("{name}/{}", rel.to_string_lossy().replace('\\', "/")), o).map_err(zip_err)?;
+                    io::copy(&mut std::fs::File::open(&p)?, &mut z)?;
+                }
             }
         }
+        z.finish().map_err(zip_err)?;
+        std::fs::rename(&part, out)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    z.finish().map_err(zip_err)?;
-    std::fs::rename(part, out)
+    r
+}
+
+/// A project name that is safe as one path component (no separators, no `.`/`..`).
+fn safe_name(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n != "." && !n.contains("..") && !n.contains(['/', '\\'])
 }
 
 /// Unpack a `pack`ed file into `root_of(its project)/<version>`. Returns the project's label set
@@ -571,6 +595,9 @@ pub fn unpack(file: &Path, root_of: &dyn Fn(&str) -> PathBuf) -> io::Result<(Lab
     let top = z.file_names().find_map(|n| n.strip_suffix("/dataset.json")).filter(|t| !t.is_empty() && !t.starts_with('.') && !t.contains(['/', '\\'])).ok_or_else(bad)?.to_string();
     let meta: serde_json::Value = serde_json::from_reader(z.by_name(&format!("{top}/dataset.json")).map_err(zip_err)?)?;
     let set: LabelSet = serde_json::from_value(meta["label_set"].clone()).map_err(|_| bad())?;
+    if !safe_name(&set.name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad project name {:?} in the dataset", set.name)));
+    }
     let dest = root_of(&set.name).join(&top);
     if dest.exists() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("dataset {top} is already in project {}", set.name)));
@@ -580,9 +607,9 @@ pub fn unpack(file: &Path, root_of: &dyn Fn(&str) -> PathBuf) -> io::Result<(Lab
     let r = (|| {
         for i in 0..z.len() {
             let mut f = z.by_index(i).map_err(zip_err)?;
-            // enclosed_name: no absolute paths or ".." out of the folder
+            // enclosed_name: no absolute paths; plain names only below the top folder (no "..", e.g. `v/../sib/x`)
             let Some(rel) = f.enclosed_name().and_then(|p| p.strip_prefix(&top).ok().map(Path::to_path_buf)) else { continue };
-            if f.is_dir() || rel.as_os_str().is_empty() {
+            if f.is_dir() || rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
                 continue;
             }
             let p = part.join(rel);

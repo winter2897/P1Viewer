@@ -135,7 +135,7 @@ fn export_coco() {
     assert_eq!(p.get(), 1.0);
     assert_eq!(stats.images, 12);
     assert_eq!(stats.labels.values().collect::<Vec<_>>(), [&20, &4], "{:?}", stats.labels); // source boxes, not tiles
-    assert!(stats.tiles.iter().all(|&n| n > 0), "{stats:?}");
+    assert!(stats.tiles[0] > 0 && stats.tiles[1] > 0 && stats.tiles[2] == 0, "{stats:?}"); // 12 images: no room for test under the 30 % cap
     assert!(stats.negatives >= 12);
 
     let mut total = 0;
@@ -299,6 +299,15 @@ fn done_needed_matches_split() {
     // three flights split at once
     let fl: Vec<PathBuf> = ["a", "b", "c"].iter().map(|d| PathBuf::from(format!("/f/{d}/0001.IIQ"))).collect();
     assert_eq!(done_needed(&fl.iter().map(PathBuf::as_path).collect::<Vec<_>>(), 0.15), 0);
+    // 0 exactly when the split has a valid set; otherwise that many more frames give one
+    for n in 1..=40 {
+        let p: Vec<PathBuf> = (0..n).map(|i| PathBuf::from(format!("/f/a/{i:04}.IIQ"))).collect();
+        let refs: Vec<&Path> = p.iter().map(PathBuf::as_path).collect();
+        let k = done_needed(&refs, 0.15);
+        assert_eq!(k == 0, split_of(&refs, 0.15).contains(&1), "{n}");
+        let more: Vec<PathBuf> = (n..n + k).map(|i| PathBuf::from(format!("/f/a/{i:04}.IIQ"))).collect();
+        assert!(split_of(&p.iter().chain(&more).map(PathBuf::as_path).collect::<Vec<_>>(), 0.15).contains(&1), "{n} + {k}");
+    }
 }
 
 #[test]
@@ -318,5 +327,77 @@ fn pack_unpack() {
     assert!(!out.join("run").exists(), "training runs stay home");
     assert_eq!(unpack(&file, &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
     assert_eq!(unpack(&v.join("dataset.json"), &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn hard_negatives_capped() {
+    let o = Opts { neg_per_image: 0, jitter: 0, ..opts() };
+    let rejected: Vec<[f32; 4]> = (0..20).map(|i| [i as f32 * 300.0 + 10.0, 10.0, i as f32 * 300.0 + 20.0, 20.0]).collect();
+    let l = Labels { rejected, ..Default::default() };
+    let t = plan(6000, 1000, &l, &[1, 1], &o, &mut Rng(1));
+    assert_eq!(t.len(), MAX_REJECTED_TILES);
+    assert!(t.iter().all(|t| t.anns.is_empty()) && t[0].x == 0, "first notes first");
+}
+
+fn counts(paths: &[PathBuf]) -> (usize, usize, usize) {
+    let s = split_of(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>(), 0.15);
+    let n = |k| s.iter().filter(|&&x| x == k).count();
+    (n(0), n(1), n(2))
+}
+
+/// Small and uneven projects keep most images in train (review I3).
+#[test]
+fn split_small_and_uneven() {
+    let one = |n: usize| (0..n).map(|i| PathBuf::from(format!("/d/F/P{i:04}.IIQ"))).collect::<Vec<_>>();
+    let flights = |sizes: &[usize]| sizes.iter().enumerate().flat_map(|(f, &n)| (0..n).map(move |i| PathBuf::from(format!("/d/F{f}/P{i:04}.IIQ")))).collect::<Vec<_>>();
+    assert_eq!(counts(&one(14)), (10, 4, 0));
+    assert_eq!(counts(&one(15)), (10, 5, 0));
+    assert_eq!(counts(&flights(&[5, 5, 100])), (100, 10, 0));
+    assert_eq!(counts(&flights(&[100, 5, 5])), (100, 10, 0));
+    assert_eq!(counts(&flights(&[30, 30, 30, 5, 5])), (90, 10, 0)); // smallest first; a 30 would pass the 30 % cap
+    assert_eq!(counts(&flights(&[10; 10])), (70, 20, 10));
+    for n in 1..=300 {
+        let (train, ..) = counts(&one(n));
+        assert!(train as f32 >= n as f32 * (1.0 - MAX_HELD_OUT) - 0.5, "{n} images: only {train} in train");
+    }
+    for n in [3, 5, 8, 11, 14, 15] {
+        let p = one(n);
+        eprintln!("{n} images in one folder: {:?}, done_needed {}", counts(&p), done_needed(&p.iter().map(PathBuf::as_path).collect::<Vec<_>>(), 0.15));
+    }
+}
+
+fn zip_of(entries: &[(&str, &str)], file: &Path) {
+    let mut z = zip::ZipWriter::new(std::fs::File::create(file).unwrap());
+    for (name, body) in entries {
+        z.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+        io::Write::write_all(&mut z, body.as_bytes()).unwrap();
+    }
+    z.finish().unwrap();
+}
+
+/// Crafted `.p1dataset` files can't write outside their version folder (review C1, I1).
+#[test]
+fn unpack_rejects_escapes() {
+    let d = tmp("escape");
+    std::fs::create_dir_all(&d).unwrap();
+    let root = d.join("datasets");
+    let meta = |name: &str| format!(r#"{{"label_set": {{"name": {name:?}, "classes": []}}}}"#);
+    for bad in ["../x", "..", ".", "", "a/b", "a\\b", "x..y"] {
+        let f = d.join("bad.p1dataset");
+        zip_of(&[("v/dataset.json", &meta(bad))], &f);
+        assert_eq!(unpack(&f, &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::InvalidData, "{bad:?}");
+    }
+    let f = d.join("sib.p1dataset");
+    zip_of(&[("v/dataset.json", &meta("Poles")), ("v/../sib/x", "owned"), ("v/train/a.jpg", "jpg")], &f);
+    let (_, out) = unpack(&f, &|p| root.join(p)).unwrap();
+    assert_eq!(std::fs::read_to_string(out.join("train/a.jpg")).unwrap(), "jpg");
+    assert!(!root.join("Poles/sib").exists() && !out.join("sib").exists() && !d.join("sib").exists());
+    assert!(!root.parent().unwrap().join("x").exists());
+
+    // A failed pack leaves no `.part` behind.
+    let o = d.join("fail.p1dataset");
+    assert!(pack(&d.join("missing/v1"), &o).is_err());
+    assert!(!o.with_extension("part").exists() && !o.exists());
     std::fs::remove_dir_all(&d).unwrap();
 }

@@ -115,18 +115,39 @@ fn read(img: &Path) -> Option<NotesFile> {
 }
 
 fn write(img: &Path, notes: &[Note], done: BTreeMap<String, u64>) -> io::Result<()> {
-    let f = file_for(img);
-    if notes.is_empty() && done.is_empty() {
-        return match std::fs::remove_file(&f) {
+    write_file(&file_for(img), &NotesFile { path: abs(img), notes: notes.to_vec(), done })
+}
+
+/// Atomic write of `nf` to the notes file `f`; no notes and no done marks = no file.
+fn write_file(f: &Path, nf: &NotesFile) -> io::Result<()> {
+    if nf.notes.is_empty() && nf.done.is_empty() {
+        return match std::fs::remove_file(f) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     }
     std::fs::create_dir_all(dir())?;
-    let json = serde_json::to_vec_pretty(&NotesFile { path: abs(img), notes: notes.to_vec(), done })?;
     let tmp = f.with_extension("tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, &f)
+    std::fs::write(&tmp, serde_json::to_vec_pretty(nf)?)?;
+    std::fs::rename(&tmp, f)
+}
+
+/// `f(file, contents)` for every notes file that parses. Keeps going past errors and returns the
+/// first one, so one bad file doesn't leave the rest half-updated.
+// ponytail: scans every notes file once; fine for tens of thousands of images
+fn each_file(mut f: impl FnMut(&Path, NotesFile) -> io::Result<()>) -> io::Result<()> {
+    let mut first = Ok(());
+    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Some(nf) = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<NotesFile>(&b).ok()) else { continue };
+        if let Err(e) = f(&p, nf) {
+            first = first.and(Err(e));
+        }
+    }
+    first
 }
 
 /// Image marked done (every defect of `project` labelled) in `project`. Done with no labels =
@@ -210,11 +231,14 @@ impl LabelSet {
         self.classes.iter().find(|c| c.id == id)
     }
 
-    /// Slug of `name` not used by another class of this set.
+    /// Slug of `name` plus a time suffix (`bird-nest-1a2b3c4d`): notes don't record their project,
+    /// so ids must not repeat across projects that share a folder. Not used by another class here.
     pub fn new_id(&self, name: &str) -> String {
         let slug = name.trim().to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
         let slug = if slug.is_empty() { "class".to_string() } else { slug };
-        (1..).map(|i| if i == 1 { slug.clone() } else { format!("{slug}-{i}") }).find(|id| self.class(id).is_none()).unwrap()
+        // ponytail: µs clock, wraps every 71 min; two projects collide only on the same µs mod that
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u32).unwrap_or(0);
+        (0..).map(|i| format!("{slug}-{:08x}", t.wrapping_add(i))).find(|id| self.class(id).is_none()).unwrap()
     }
 }
 
@@ -241,9 +265,23 @@ pub fn projects_dir() -> PathBuf {
     iiq::user_dir(false).join("projects")
 }
 
+fn file_stem(name: &str) -> String {
+    name.trim().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")
+}
+
 fn project_file(name: &str) -> PathBuf {
-    // ponytail: names differing only in these characters share a file
-    projects_dir().join(format!("{}.json", name.trim().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
+    projects_dir().join(format!("{}.json", file_stem(name)))
+}
+
+/// Another saved project (not `except`) would share `name`'s file: same name after file-name
+/// clean-up ("A:B" = "A_B") and ignoring case (macOS / Windows disks). Check before creating one.
+pub fn project_name_taken(name: &str, except: Option<&str>) -> bool {
+    let key = file_stem(name).to_lowercase();
+    list_projects().iter().any(|n| Some(n.as_str()) != except && file_stem(n).to_lowercase() == key)
+}
+
+fn taken_err(name: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, format!("a project named {} already exists", name.trim()))
 }
 
 /// Names of the saved label sets, sorted.
@@ -263,11 +301,19 @@ pub fn load_project(name: &str) -> io::Result<LabelSet> {
     Ok(serde_json::from_slice(&std::fs::read(project_file(name))?)?)
 }
 
-/// Atomic (temp file + rename).
+/// Atomic (temp file + rename). AlreadyExists when another project has the same file
+/// (`project_name_taken`): saving never overwrites a different project.
 pub fn save_project(s: &LabelSet) -> io::Result<()> {
     if s.name.trim().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "project name is empty"));
     }
+    if project_name_taken(&s.name, Some(&s.name)) {
+        return Err(taken_err(&s.name));
+    }
+    write_project(s)
+}
+
+fn write_project(s: &LabelSet) -> io::Result<()> {
     std::fs::create_dir_all(projects_dir())?;
     let f = project_file(&s.name);
     let tmp = f.with_extension("tmp");
@@ -287,29 +333,36 @@ pub fn rename_project(old: &str, new: &str) -> io::Result<()> {
     if new.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "project name is empty"));
     }
-    if new != old && list_projects().iter().any(|n| n == new) {
-        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("a project named {new} already exists")));
+    if new == old {
+        return Ok(());
+    }
+    if project_name_taken(new, Some(old)) {
+        return Err(taken_err(new));
     }
     let mut s = load_project(old)?;
     s.name = new.to_string();
-    save_project(&s)?;
-    if project_file(old) != project_file(new) {
-        std::fs::remove_file(project_file(old))?;
+    // Move the file, then rewrite it: a case-only rename ("Pole" -> "pole") on a case-insensitive
+    // disk is the same file, so nothing is ever deleted.
+    let (of, nf) = (project_file(old), project_file(new));
+    if of != nf {
+        std::fs::rename(&of, &nf)?;
+    }
+    if let Err(e) = write_project(&s) {
+        if of != nf {
+            let _ = std::fs::rename(&nf, &of);
+        }
+        return Err(e);
     }
     if active_project().as_deref() == Some(old) {
         set_active_project(new)?;
     }
-    // ponytail: scans every notes file once; fine for tens of thousands of images
-    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-        let f = e.path();
-        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
-        let Some(t) = nf.done.remove(old) else { continue };
-        nf.done.insert(new.to_string(), t);
-        let tmp = f.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&nf)?)?;
-        std::fs::rename(&tmp, &f)?;
-    }
-    Ok(())
+    each_file(|f, mut nf| match nf.done.remove(old) {
+        Some(t) => {
+            nf.done.insert(new.to_string(), t);
+            write_file(f, &nf)
+        }
+        None => Ok(()),
+    })
 }
 
 /// Remove `project`'s boxes (classes no other project has) and its done marks from every image,
@@ -321,24 +374,23 @@ pub fn strip_project(project: &str, backup: Option<&Path>) -> io::Result<(usize,
         list_projects().iter().filter(|n| *n != project).filter_map(|n| load_project(n).ok()).flat_map(|s| s.classes).map(|c| c.id).collect();
     let ids: Vec<&str> = set.classes.iter().map(|c| c.id.as_str()).filter(|id| !others.contains(*id)).collect();
     let (mut boxes, mut images) = (0, 0);
-    // ponytail: scans every notes file once, like rename_project
-    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-        let f = e.path();
-        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
+    each_file(|f, mut nf| {
         let before = nf.notes.len();
         nf.notes.retain(|n| !n.class.as_deref().is_some_and(|c| ids.contains(&c)));
         let n = before - nf.notes.len();
-        if n == 0 && nf.done.remove(project).is_none() {
-            continue;
+        if nf.done.remove(project).is_none() && n == 0 {
+            return Ok(());
         }
-        nf.done.remove(project);
         (boxes, images) = (boxes + n, images + usize::from(n > 0));
-        if let Some(b) = backup {
-            std::fs::create_dir_all(b)?;
-            std::fs::copy(&f, b.join(e.file_name()))?;
-            write(&nf.path, &nf.notes, nf.done)?;
+        match backup {
+            Some(b) => {
+                std::fs::create_dir_all(b)?;
+                std::fs::copy(f, b.join(f.file_name().unwrap_or_default()))?;
+                write_file(f, &nf)
+            }
+            None => Ok(()),
         }
-    }
+    })?;
     Ok((boxes, images))
 }
 
@@ -346,14 +398,13 @@ pub fn strip_project(project: &str, backup: Option<&Path>) -> io::Result<(usize,
 /// name must not inherit them). Boxes stay. Returns how many images changed.
 pub fn forget_done(project: &str) -> io::Result<usize> {
     let mut n = 0;
-    for e in std::fs::read_dir(dir()).into_iter().flatten().flatten() {
-        let f = e.path();
-        let Ok(mut nf) = std::fs::read(&f).map_err(|_| ()).and_then(|b| serde_json::from_slice::<NotesFile>(&b).map_err(|_| ())) else { continue };
-        if nf.done.remove(project).is_some() {
-            write(&nf.path, &nf.notes, nf.done)?;
+    each_file(|f, mut nf| match nf.done.remove(project) {
+        Some(_) => {
             n += 1;
+            write_file(f, &nf)
         }
-    }
+        None => Ok(()),
+    })?;
     Ok(n)
 }
 
@@ -484,12 +535,19 @@ pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta, set: Option<&LabelSet>
         .collect()
 }
 
-/// All notes of `files` (in order) but rejected suggestions ("not a defect"). Reads metadata only
-/// for images that have notes.
+/// All notes of `files` (in order) but rejected suggestions ("not a defect") and suggestions below
+/// the project's threshold (`set.min_score`, None = 0.5: the ones the viewer hides). Reads metadata
+/// only for images that have notes.
 pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
+    let min = set.and_then(|s| s.min_score).unwrap_or(0.5);
+    let shown = |n: &Note| match n.status {
+        Status::Rejected => false,
+        Status::Suggested { score, .. } => score >= min,
+        Status::Manual => true,
+    };
     let mut out = Vec::new();
     for f in files {
-        let notes: Vec<Note> = load(f).into_iter().filter(|n| n.status != Status::Rejected).collect();
+        let notes: Vec<Note> = load(f).into_iter().filter(shown).collect();
         if notes.is_empty() {
             continue;
         }
@@ -506,6 +564,8 @@ pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
 
 pub fn to_csv(rows: &[Row]) -> String {
     fn q(s: &str) -> String {
+        // A leading = + - @ would run as a formula in Excel: make it text.
+        let s = &if s.starts_with(['=', '+', '-', '@']) { format!("'{s}") } else { s.to_string() };
         if s.contains([',', '"', '\n', '\r']) {
             format!("\"{}\"", s.replace('"', "\"\""))
         } else {
@@ -695,6 +755,48 @@ mod tests {
         assert!(!is_done(img, "Strip A"));
         assert!(backup.join(file_for(img).file_name().unwrap()).exists());
         assert_eq!(strip_project("Strip A", None).unwrap(), (0, 0));
+        // Writes back to the file it read, even if its stored path now hashes elsewhere.
+        let f = file_for(Path::new("/nonexistent/strip/moved.IIQ"));
+        let nf = NotesFile { path: "/elsewhere/moved.IIQ".into(), notes: vec![boxed(1, Some("nest")), boxed(2, None)], done: BTreeMap::new() };
+        std::fs::write(&f, serde_json::to_vec(&nf).unwrap()).unwrap();
+        assert_eq!(strip_project("Strip A", Some(&backup)).unwrap(), (1, 1));
+        assert_eq!(load(Path::new("/nonexistent/strip/moved.IIQ")).len(), 1);
+        assert!(!file_for(Path::new("/elsewhere/moved.IIQ")).exists());
+        save(Path::new("/nonexistent/strip/moved.IIQ"), &[]).unwrap();
+        save(img, &[]).unwrap();
+        for n in ["Strip A", "Strip B"] {
+            std::fs::remove_file(project_file(n)).unwrap();
+        }
+    }
+
+    /// Project names that share a file (case, cleaned-up characters) never overwrite each other;
+    /// a case-only rename keeps the project (review C2, I2).
+    fn identity_check() {
+        let s = |name: &str| LabelSet { name: name.into(), ..Default::default() };
+        let kind = |r: io::Result<()>| r.unwrap_err().kind();
+        save_project(&s("Pole")).unwrap();
+        save_project(&s("Pole")).unwrap(); // updating itself is fine
+        assert!(project_name_taken("pole", None) && project_name_taken(" POLE ", Some("x")) && !project_name_taken("pole", Some("Pole")));
+        assert_eq!(kind(save_project(&s("pole"))), io::ErrorKind::AlreadyExists);
+        let img = Path::new("/nonexistent/identity.IIQ");
+        set_done(img, "Pole", true).unwrap();
+        rename_project("Pole", "pole").unwrap();
+        assert!(list_projects().contains(&"pole".to_string()) && !list_projects().contains(&"Pole".to_string()));
+        assert_eq!(load_project("pole").unwrap().name, "pole");
+        assert!(is_done(img, "pole") && !is_done(img, "Pole"));
+        set_done(img, "pole", false).unwrap();
+
+        save_project(&s("A_B")).unwrap();
+        assert_eq!(kind(save_project(&s("A:B"))), io::ErrorKind::AlreadyExists);
+        assert_eq!(kind(save_project(&s("a_b"))), io::ErrorKind::AlreadyExists);
+        assert_eq!(load_project("A_B").unwrap().name, "A_B");
+        assert_eq!(kind(rename_project("pole", "a:b")), io::ErrorKind::AlreadyExists);
+        assert_eq!(load_project("pole").unwrap().name, "pole");
+        rename_project("A_B", "A:B").unwrap(); // its own file
+        assert_eq!(load_project("A_B").unwrap().name, "A:B");
+        for n in ["pole", "A:B"] {
+            std::fs::remove_file(project_file(n)).unwrap();
+        }
     }
 
     #[test]
@@ -739,6 +841,23 @@ mod tests {
     }
 
     #[test]
+    fn export_filters_and_csv_formulas() {
+        home();
+        let img = PathBuf::from("/nonexistent/export-filter.IIQ");
+        let sug = |id, score| Note { status: Status::Suggested { model: "m".into(), score }, ..Note::new(id, Kind::Rect, [0.1; 4], [0; 4]) };
+        let mut manual = Note::new(1, Kind::Pin, [0.5; 4], [0; 4]);
+        manual.text = "=HYPERLINK(\"x\")".into();
+        let rejected = Note { status: Status::Rejected, ..Note::new(4, Kind::Rect, [0.1; 4], [0; 4]) };
+        save(&img, &[manual, sug(2, 0.3), sug(3, 0.6), rejected]).unwrap();
+        let ids = |set: Option<&LabelSet>| collect(std::slice::from_ref(&img), set).iter().map(|r| r.note_id).collect::<Vec<_>>();
+        assert_eq!(ids(None), vec![1, 3], "hidden (< 50 %) and rejected suggestions stay out");
+        assert_eq!(ids(Some(&LabelSet { min_score: Some(0.2), ..Default::default() })), vec![1, 2, 3]);
+        let csv = to_csv(&collect(std::slice::from_ref(&img), None));
+        assert!(csv.lines().nth(1).unwrap().starts_with("export-filter.IIQ,1,pin,\"'=HYPERLINK(\"\"x\"\")\","), "{csv}");
+        save(&img, &[]).unwrap();
+    }
+
+    #[test]
     fn old_files_still_load() {
         let old = r#"{"path":"/x/a.IIQ","notes":[{"id":1,"kind":"rect","pos":[0.1,0.2,0.3,0.4],"color":[255,69,58,255],"text":"t","created":1,"modified":2}]}"#;
         let nf: NotesFile = serde_json::from_str(old).unwrap();
@@ -756,8 +875,14 @@ mod tests {
         assert_eq!(active_project(), None);
         let mut set = power_pole_template();
         set.name = "Pole: Customer A".into(); // ':' is not a valid Windows file name char
-        assert_eq!(set.new_id("Bird nest"), "bird-nest-2");
-        assert_eq!(set.new_id(" Sứ vỡ! "), "sứ-vỡ");
+        let id = set.new_id("Bird nest");
+        assert!(id.starts_with("bird-nest-") && id.len() == "bird-nest-".len() + 8, "{id}");
+        assert!(set.new_id(" Sứ vỡ! ").starts_with("sứ-vỡ-") && set.new_id("!").starts_with("class-"));
+        let other = LabelSet { name: "Other".into(), ..Default::default() };
+        let mut a = set.clone();
+        a.classes.push(Class { id: a.new_id("New class"), ..Default::default() });
+        let b = a.new_id("New class");
+        assert!(b != a.classes.last().unwrap().id && other.new_id("New class") != "new-class", "unique across projects");
         save_project(&set).unwrap();
         assert!(list_projects().contains(&set.name));
         assert_eq!(load_project(&set.name).unwrap(), set);
@@ -780,6 +905,7 @@ mod tests {
         set_done(img, &set.name, true).unwrap();
         rename_project(&set.name, "Pole B").unwrap();
         strip_check();
+        identity_check();
         assert!(is_done(img, "Pole B") && !is_done(img, &set.name));
         assert_eq!(active_project().as_deref(), Some("Pole B"));
         assert!(!project_file(&set.name).exists() && load_project("Pole B").unwrap().folders.len() == 1);
