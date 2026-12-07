@@ -230,14 +230,6 @@ pub fn note(ui: &mut Ui, icon: &str, s: &str, color: Color32) {
     ui.add(egui::Label::new(egui::RichText::new(format!("{icon}  {s}")).size(11.5).color(color)).wrap());
 }
 
-/// Small rounded tag (e.g. "Active", provider name).
-pub fn badge(ui: &mut Ui, s: &str, fill: Color32, fg: Color32) {
-    let g = ui.painter().layout_no_wrap(s.to_string(), semibold(10.5), fg);
-    let (r, _) = ui.allocate_exact_size(g.size() + vec2(14.0, 6.0), Sense::hover());
-    ui.painter().rect_filled(r, r.height() / 2.0, fill);
-    ui.painter().galley(r.center() - g.size() / 2.0, g, fg);
-}
-
 /// A clickable list row (hover highlight); returns the row rect + response.
 pub fn row(ui: &mut Ui, h: f32, selected: bool) -> (Rect, Response) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());

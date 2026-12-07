@@ -1729,6 +1729,9 @@ impl eframe::App for App {
         self.title_bar(ui, full);
         self.dialogs(&ctx);
         let picked = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
+        if let Some(t) = self.ai.toast.take() {
+            self.toast(t);
+        }
         let touched = std::mem::take(&mut self.ai.touched);
         for p in &touched {
             self.notes.invalidate(p);
