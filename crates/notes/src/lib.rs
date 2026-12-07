@@ -6,6 +6,7 @@
 //! crop / straighten / perspective.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -42,12 +43,43 @@ pub struct Note {
     /// Unix seconds.
     pub created: u64,
     pub modified: u64,
+    /// `Class.id` of the active project's label set (Rect notes).
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub status: Status,
+}
+
+/// Where a note came from. Accepting a suggestion makes it `Manual`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    #[default]
+    Manual,
+    Suggested { model: String, score: f32 },
+    /// "Not a defect" (hard negative): hidden in the viewer, kept on disk.
+    Rejected,
+}
+
+impl Status {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Status::Manual => "manual",
+            Status::Suggested { .. } => "suggested",
+            Status::Rejected => "rejected",
+        }
+    }
 }
 
 impl Note {
     pub fn new(id: u64, kind: Kind, pos: [f32; 4], color: [u8; 4]) -> Self {
         let t = now();
-        Note { id, kind, pos, color, text: String::new(), created: t, modified: t }
+        Note { id, kind, pos, color, text: String::new(), created: t, modified: t, class: None, status: Status::Manual }
+    }
+
+    /// Counts towards training: a `Manual` Rect with a class.
+    pub fn is_label(&self) -> bool {
+        self.kind == Kind::Rect && self.status == Status::Manual && self.class.is_some()
     }
 }
 
@@ -112,6 +144,122 @@ pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
     std::fs::rename(&tmp, &f)
 }
 
+// --- label sets (projects) ----------------------------------------------------
+
+/// Training needs at least this many labels (`Note::is_label`) per selected class.
+pub const MIN_PER_CLASS: usize = 100;
+
+/// One customer-defined defect type.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Class {
+    /// Stable slug (kept when the class is renamed).
+    pub id: String,
+    pub name: String,
+    pub color: [u8; 4],
+    /// One-key shortcut in the viewer.
+    #[serde(default)]
+    pub key: Option<char>,
+}
+
+/// A project's label set, e.g. "Power pole – Customer A".
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LabelSet {
+    pub name: String,
+    pub classes: Vec<Class>,
+}
+
+impl LabelSet {
+    pub fn class(&self, id: &str) -> Option<&Class> {
+        self.classes.iter().find(|c| c.id == id)
+    }
+
+    /// Slug of `name` not used by another class of this set.
+    pub fn new_id(&self, name: &str) -> String {
+        let slug = name.trim().to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+        let slug = if slug.is_empty() { "class".to_string() } else { slug };
+        (1..).map(|i| if i == 1 { slug.clone() } else { format!("{slug}-{i}") }).find(|id| self.class(id).is_none()).unwrap()
+    }
+}
+
+/// Example the user can copy into a new project (classes are customer-defined).
+pub fn power_pole_template() -> LabelSet {
+    let c = |id: &str, name: &str, color: [u8; 4], key| Class { id: id.into(), name: name.into(), color, key: Some(key) };
+    LabelSet {
+        name: "Power pole".into(),
+        classes: vec![
+            c("broken-insulator", "Broken insulator", PALETTE[0].1, '1'),
+            c("corrosion", "Rust / corrosion", PALETTE[1].1, '2'),
+            c("missing-bolt", "Missing bolt", PALETTE[2].1, '3'),
+            c("bird-nest", "Bird nest", PALETTE[3].1, '4'),
+            c("damaged-crossarm", "Damaged crossarm", PALETTE[6].1, '5'),
+            c("vegetation", "Vegetation", PALETTE[4].1, '6'),
+        ],
+    }
+}
+
+/// `<iiq::user_dir>/projects/` (one `<name>.json` per label set).
+pub fn projects_dir() -> PathBuf {
+    iiq::user_dir(false).join("projects")
+}
+
+fn project_file(name: &str) -> PathBuf {
+    // ponytail: names differing only in these characters share a file
+    projects_dir().join(format!("{}.json", name.trim().replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
+}
+
+/// Names of the saved label sets, sorted.
+pub fn list_projects() -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(projects_dir()) else { return Vec::new() };
+    let mut v: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice::<LabelSet>(&std::fs::read(e.path()).ok()?).ok())
+        .map(|s| s.name)
+        .collect();
+    v.sort();
+    v
+}
+
+pub fn load_project(name: &str) -> io::Result<LabelSet> {
+    Ok(serde_json::from_slice(&std::fs::read(project_file(name))?)?)
+}
+
+/// Atomic (temp file + rename).
+pub fn save_project(s: &LabelSet) -> io::Result<()> {
+    if s.name.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "project name is empty"));
+    }
+    std::fs::create_dir_all(projects_dir())?;
+    let f = project_file(&s.name);
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+    std::fs::rename(&tmp, &f)
+}
+
+fn active_file() -> PathBuf {
+    iiq::user_dir(false).join("active_project.txt")
+}
+
+pub fn active_project() -> Option<String> {
+    let s = std::fs::read_to_string(active_file()).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+pub fn set_active_project(name: &str) -> io::Result<()> {
+    std::fs::create_dir_all(iiq::user_dir(false))?;
+    std::fs::write(active_file(), name)
+}
+
+/// Labels per class id over `files` (only `Note::is_label`).
+pub fn label_counts(files: &[PathBuf]) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    for n in files.iter().flat_map(|f| load(f)).filter(Note::is_label) {
+        *m.entry(n.class.unwrap()).or_insert(0) += 1;
+    }
+    m
+}
+
 // --- export ------------------------------------------------------------------
 
 /// One exported note. Pixel coordinates are in the full RAW resolution
@@ -138,9 +286,13 @@ pub struct Row {
     pub roll_deg: Option<f64>,
     pub created_utc: String,
     pub modified_utc: String,
+    /// `Class.id`.
+    pub class: Option<String>,
+    /// `manual` | `suggested` | `rejected`.
+    pub status: String,
 }
 
-pub const CSV_HEADER: &str = "file,note_id,kind,text,color,color_name,x_px,y_px,x2_px,y2_px,image_width,image_height,latitude,longitude,altitude_m,yaw_deg,pitch_deg,roll_deg,created_utc,modified_utc";
+pub const CSV_HEADER: &str = "file,note_id,kind,text,color,color_name,x_px,y_px,x2_px,y2_px,image_width,image_height,latitude,longitude,altitude_m,yaw_deg,pitch_deg,roll_deg,created_utc,modified_utc,class,status";
 
 /// `meta` gives the RAW size (`width`/`height`) and GPS/attitude.
 pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta) -> Vec<Row> {
@@ -173,6 +325,8 @@ pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta) -> Vec<Row> {
                 roll_deg: meta.roll,
                 created_utc: iso_utc(n.created),
                 modified_utc: iso_utc(n.modified),
+                class: n.class.clone(),
+                status: n.status.name().into(),
             }
         })
         .collect()
@@ -233,6 +387,8 @@ pub fn to_csv(rows: &[Row]) -> String {
             o(r.roll_deg),
             r.created_utc.clone(),
             r.modified_utc.clone(),
+            q(r.class.as_deref().unwrap_or("")),
+            r.status.clone(),
         ];
         s.push_str(&cols.join(","));
         s.push('\n');
@@ -270,11 +426,21 @@ pub fn iso_utc(t: u64) -> String {
 mod tests {
     use super::*;
 
+    /// One temp HOME/APPDATA for every test of this binary (env vars are process-wide).
+    fn home() -> PathBuf {
+        static H: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        H.get_or_init(|| {
+            let home = std::env::temp_dir().join(format!("p1v-notes-test-{}", std::process::id()));
+            std::env::set_var("HOME", &home);
+            std::env::set_var("APPDATA", &home);
+            home
+        })
+        .clone()
+    }
+
     #[test]
     fn roundtrip_and_csv() {
-        let home = std::env::temp_dir().join(format!("p1v-notes-test-{}", std::process::id()));
-        std::env::set_var("HOME", &home); // only test touching HOME (APPDATA: same on Windows)
-        std::env::set_var("APPDATA", &home);
+        let home = home();
         let img = Path::new("/nonexistent/IMG_0001.IIQ");
         let mut pin = Note::new(1, Kind::Pin, [0.25, 0.5, 0.25, 0.5], PALETTE[0].1);
         pin.text = "Crack, \"hairline\"\nnear joint".into();
@@ -291,10 +457,49 @@ mod tests {
         assert_eq!(lines[0], CSV_HEADER);
         assert_eq!(lines[1], "IMG_0001.IIQ,1,pin,\"Crack, \"\"hairline\"\"");
         assert!(lines[2].starts_with("near joint\",#FF453A,red,2916,4375,,,11664,8750,52.5,,120.25,-3.5,,,2025-11-27T11:06:41Z,"), "{}", lines[2]);
+        assert!(lines[2].ends_with(",,manual"), "{}", lines[2]);
         assert!(lines[3].starts_with("IMG_0001.IIQ,2,rect,,#010203,custom,1166,1750,3499,3500,11664,8750,"), "{}", lines[3]);
 
         save(img, &[]).unwrap(); // no notes = no file
         assert!(!file_for(img).exists());
-        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn old_files_still_load() {
+        let old = r#"{"path":"/x/a.IIQ","notes":[{"id":1,"kind":"rect","pos":[0.1,0.2,0.3,0.4],"color":[255,69,58,255],"text":"t","created":1,"modified":2}]}"#;
+        let nf: NotesFile = serde_json::from_str(old).unwrap();
+        assert_eq!((nf.notes[0].class.as_deref(), &nf.notes[0].status), (None, &Status::Manual));
+        let mut n = nf.notes[0].clone();
+        n.class = Some("bird-nest".into());
+        n.status = Status::Suggested { model: "m1".into(), score: 0.5 };
+        let back: Note = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back, n);
+    }
+
+    #[test]
+    fn projects_and_counts() {
+        home();
+        assert_eq!(active_project(), None);
+        let mut set = power_pole_template();
+        set.name = "Pole: Customer A".into(); // ':' is not a valid Windows file name char
+        assert_eq!(set.new_id("Bird nest"), "bird-nest-2");
+        assert_eq!(set.new_id(" Sứ vỡ! "), "sứ-vỡ");
+        save_project(&set).unwrap();
+        assert!(list_projects().contains(&set.name));
+        assert_eq!(load_project(&set.name).unwrap(), set);
+        set_active_project(&set.name).unwrap();
+        assert_eq!(active_project().as_deref(), Some("Pole: Customer A"));
+
+        let (a, b) = (PathBuf::from("/nonexistent/counts-a.IIQ"), PathBuf::from("/nonexistent/counts-b.IIQ"));
+        let rect = |id, class: Option<&str>, status| Note { class: class.map(Into::into), status, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
+        let pin = Note { class: Some("bird-nest".into()), ..Note::new(9, Kind::Pin, [0.5; 4], [0; 4]) };
+        save(&a, &[rect(1, Some("bird-nest"), Status::Manual), rect(2, None, Status::Manual), pin]).unwrap();
+        save(&b, &[rect(1, Some("bird-nest"), Status::Manual), rect(2, Some("corrosion"), Status::Manual), rect(3, Some("corrosion"), Status::Rejected), rect(4, Some("corrosion"), Status::Suggested { model: "m".into(), score: 0.9 })]).unwrap();
+        let c = label_counts(&[a.clone(), b.clone()]);
+        assert_eq!(c, BTreeMap::from([("bird-nest".to_string(), 2), ("corrosion".to_string(), 1)]));
+        save(&a, &[]).unwrap();
+        save(&b, &[]).unwrap();
+        std::fs::remove_file(project_file(&set.name)).unwrap();
+        std::fs::remove_file(active_file()).unwrap();
     }
 }
