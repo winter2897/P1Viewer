@@ -79,6 +79,89 @@ fn full_cap() -> usize {
     })
 }
 
+/// Label mode status of one image in the active project (PLAN §10.2).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct St {
+    done: bool,
+    labels: usize,
+    suggested: usize,
+}
+
+fn label_state(p: &Path, project: Option<&str>) -> St {
+    // ponytail: two reads of the same small JSON (no notes API returns notes + done marks together)
+    let list = ::notes::load(p);
+    St {
+        done: project.is_some_and(|pr| ::notes::is_done(p, pr)),
+        labels: list.iter().filter(|n| n.is_label()).count(),
+        suggested: list.iter().filter(|n| matches!(n.status, ::notes::Status::Suggested { .. })).count(),
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Filter {
+    #[default]
+    All,
+    ToLabel,
+    Done,
+    Suggest,
+}
+
+impl Filter {
+    const ALL: [Filter; 4] = [Filter::All, Filter::ToLabel, Filter::Done, Filter::Suggest];
+
+    fn keep(self, s: St) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::ToLabel => !s.done,
+            Filter::Done => s.done,
+            Filter::Suggest => s.suggested > 0,
+        }
+    }
+
+    fn label(self) -> String {
+        match self {
+            Filter::All => "All".into(),
+            Filter::ToLabel => "To label".into(),
+            Filter::Done => format!("{} Done", ph::CHECK_CIRCLE),
+            Filter::Suggest => format!("{} Suggestions", ph::SPARKLE),
+        }
+    }
+}
+
+/// `d` steps from `cur` through the sorted indices `vis`, clamped at the ends. `cur` need not be in `vis`.
+fn step_in(vis: &[usize], cur: usize, d: isize) -> Option<usize> {
+    let last = vis.len().checked_sub(1)? as isize;
+    let k = vis.partition_point(|&i| i < cur) as isize;
+    let k = if vis.get(k as usize) == Some(&cur) || d < 0 { k + d } else { k + d - 1 };
+    Some(vis[k.clamp(0, last) as usize])
+}
+
+/// First index of `vis` after `cur` (wrapping) that `todo` accepts.
+fn next_todo(vis: &[usize], cur: usize, todo: impl Fn(usize) -> bool) -> Option<usize> {
+    let k = vis.partition_point(|&i| i <= cur);
+    vis[k..].iter().chain(&vis[..k]).copied().find(|&i| i != cur && todo(i))
+}
+
+type Scan = (u64, Vec<(PathBuf, St)>);
+
+/// Label mode browsing: per-image status (scanned off the UI thread), filter.
+struct Flow {
+    st: HashMap<PathBuf, St>,
+    filter: Filter,
+    /// (folder, project, file count) the statuses belong to; None outside Label mode.
+    key: Option<(Option<PathBuf>, Option<String>, usize)>,
+    /// Scan generation: results of an older folder / project are dropped.
+    gen: u64,
+    tx: std::sync::mpsc::Sender<Scan>,
+    rx: std::sync::mpsc::Receiver<Scan>,
+    /// Go to the first "To label" image once the statuses are in (AI Studio's "Start labelling").
+    jump: bool,
+}
+
+const FILTER_H: f32 = 30.0;
+const GREEN: Color32 = Color32::from_rgb(48, 209, 88);
+const CYAN: Color32 = Color32::from_rgb(100, 210, 255);
+
 struct ExportDlg {
     fmt: usize,
     quality: u8,
@@ -131,6 +214,7 @@ pub struct App {
     hist: Option<((ImageId, Adjustments), Hist)>,
     notes: crate::notes::Notes,
     ai: crate::ai::Studio,
+    flow: Flow,
 }
 
 impl App {
@@ -175,6 +259,10 @@ impl App {
             hist: None,
             notes: crate::notes::Notes::new(&cc.egui_ctx),
             ai: crate::ai::Studio::new(&cc.egui_ctx),
+            flow: {
+                let (tx, rx) = std::sync::mpsc::channel();
+                Flow { st: HashMap::new(), filter: Filter::All, key: None, gen: 0, tx, rx, jump: false }
+            },
         };
         if let Some(p) = arg {
             app.open(p);
@@ -236,10 +324,106 @@ impl App {
     }
 
     fn step(&mut self, d: isize) {
-        let n = self.files.len() as isize;
-        if n > 0 {
+        if let Some(i) = step_in(&self.visible(), self.idx, d) {
             self.step_dir = d.signum();
-            self.go_view((self.idx as isize + d).clamp(0, n - 1) as usize, self.crop.is_none());
+            self.go_view(i, self.crop.is_none());
+        }
+    }
+
+    // --- label mode: status, filter -------------------------------------------
+
+    fn state(&self, i: usize) -> St {
+        self.files.get(i).and_then(|p| self.flow.st.get(p)).copied().unwrap_or_default()
+    }
+
+    /// Indices the filmstrip, grid and arrow keys go through (the Label mode filter, else all).
+    fn visible(&self) -> Vec<usize> {
+        let f = if self.notes.label { self.flow.filter } else { Filter::All };
+        (0..self.files.len()).filter(|&i| f.keep(self.state(i))).collect()
+    }
+
+    fn set_label(&mut self, on: bool) {
+        self.notes.label = on;
+        if on {
+            self.filmstrip = true; // the filter bar sits on it
+        }
+    }
+
+    fn scan(&self, ctx: &egui::Context, files: Vec<PathBuf>) {
+        let (tx, gen, project, ctx) = (self.flow.tx.clone(), self.flow.gen, self.notes.project().map(str::to_owned), ctx.clone());
+        std::thread::spawn(move || {
+            let v = files.into_iter().map(|p| {
+                let s = label_state(&p, project.as_deref());
+                (p, s)
+            }).collect();
+            let _ = tx.send((gen, v));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Take scan results; rescan when Label mode starts or the folder / project changes.
+    fn flow_sync(&mut self, ctx: &egui::Context) {
+        while let Ok((gen, v)) = self.flow.rx.try_recv() {
+            if gen == self.flow.gen {
+                self.flow.st.extend(v);
+            }
+        }
+        if !self.notes.label {
+            self.flow.key = None; // statuses may change outside Label mode (AI Studio): rescan on return
+            return;
+        }
+        let key = (self.dir.clone(), self.notes.project().map(str::to_owned), self.files.len());
+        if self.flow.key.as_ref() != Some(&key) {
+            self.flow.key = Some(key);
+            self.flow.gen += 1;
+            self.flow.st.clear();
+            self.scan(ctx, self.files.clone());
+        }
+        if self.flow.jump && self.scanned() {
+            self.flow.jump = false;
+            if let Some(i) = (0..self.files.len()).find(|&i| !self.state(i).done) {
+                self.grid = false;
+                self.go(i);
+            }
+        }
+    }
+
+    fn scanned(&self) -> bool {
+        !self.files.is_empty() && self.files.iter().all(|f| self.flow.st.contains_key(f))
+    }
+
+    /// D: mark / unmark the current image done in the active project; marking moves on to the next
+    /// image still to label (within the filter).
+    fn toggle_done(&mut self) {
+        let Some(p) = self.current().cloned() else { return };
+        let Some(project) = self.notes.project().map(str::to_owned) else {
+            self.toast("Choose a label project first (right panel)");
+            return;
+        };
+        let done = !::notes::is_done(&p, &project);
+        let saved = ::notes::set_done(&p, &project, done).and_then(|_| match p.parent().filter(|_| done) {
+            Some(d) => ::notes::add_folder(&project, d),
+            None => Ok(()),
+        });
+        if let Err(e) = saved {
+            self.toast(format!("Could not save the done mark: {e}"));
+            return;
+        }
+        let s = label_state(&p, Some(&project));
+        self.flow.st.insert(p, s);
+        if !done {
+            self.toast("Back to To label");
+            return;
+        }
+        let msg = match s.labels {
+            0 => "Done · no defects".to_string(),
+            1 => "Done · 1 label".to_string(),
+            n => format!("Done · {n} labels"),
+        };
+        let all = (0..self.files.len()).all(|i| self.state(i).done);
+        self.toast(if all { format!("{msg} · every image is done") } else { msg });
+        if let Some(i) = next_todo(&self.visible(), self.idx, |i| !self.state(i).done) {
+            self.go(i);
         }
     }
 
@@ -566,7 +750,8 @@ impl App {
         let open_folder = k(shift_cmd, Key::O);
         let open_file = k(cmd, Key::O);
         let export = k(cmd, Key::E);
-        let trash = k(cmd, Key::Backspace) || k(cmd, Key::Delete);
+        // Label mode: Backspace / Delete belong to the box editor, never to the file
+        let trash = (k(cmd, Key::Backspace) || k(cmd, Key::Delete)) && !self.notes.label;
         let zin = k(cmd, Key::Plus) || k(cmd, Key::Equals);
         let zout = k(cmd, Key::Minus);
         let fit = k(cmd, Key::Num0);
@@ -576,12 +761,19 @@ impl App {
         let adjust = k(Modifiers::NONE, Key::E);
         let grid = k(Modifiers::NONE, Key::G);
         let rot = k(Modifiers::NONE, Key::R);
-        let esc = k(Modifiers::NONE, Key::Escape);
+        // Label mode: Esc is the editor's (cancel a box, leave Label mode) unless the grid / slideshow is up
+        let esc = (!self.notes.label || self.grid || self.slideshow.is_some()) && k(Modifiers::NONE, Key::Escape);
         let enter = self.grid && k(Modifiers::NONE, Key::Enter); // outside the grid, Enter accepts a note suggestion
         let home = k(Modifiers::NONE, Key::Home);
         let end = k(Modifiers::NONE, Key::End);
         if k(Modifiers::NONE, Key::A) {
             self.ai.toggle(ctx);
+        }
+        if k(Modifiers::NONE, Key::L) {
+            self.set_label(!self.notes.label);
+        }
+        if self.notes.label && k(Modifiers::NONE, Key::D) {
+            self.toggle_done();
         }
         ctx.input_mut(|i| {
             next = i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight) as isize;
@@ -604,11 +796,12 @@ impl App {
             self.slideshow = None;
             self.step(next - prev + grid_step);
         }
-        if home {
-            self.go(0);
+        let vis = if home || end { self.visible() } else { Vec::new() };
+        if let Some(&i) = vis.first().filter(|_| home) {
+            self.go(i);
         }
-        if end {
-            self.go(usize::MAX);
+        if let Some(&i) = vis.last().filter(|_| end) {
+            self.go(i);
         }
         if export && self.current().is_some() {
             self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
@@ -1033,6 +1226,9 @@ impl App {
                         self.show_adjust = !self.show_adjust;
                     }
                     self.notes.toolbar(ui);
+                    if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Label: draw defect boxes (L) · D: done").clicked() {
+                        self.set_label(!self.notes.label);
+                    }
                     if tool(ui, ph::BRAIN, self.ai.open, "AI Studio (A)").clicked() {
                         self.ai.toggle(&ctx);
                     }
@@ -1108,16 +1304,22 @@ impl App {
 
     fn filmstrip(&mut self, ui: &mut Ui, strip: Rect) {
         ui.painter().rect_filled(strip, 0.0, Color32::from_gray(14));
+        let vis = self.visible();
+        if vis.is_empty() {
+            ui.painter().text(strip.center(), Align2::CENTER_CENTER, "No images match this filter", FontId::proportional(12.0), Color32::from_gray(130));
+        }
         let cell = strip.height() - 4.0;
-        let x0 = strip.center().x - (self.idx as f32 + 0.5) * cell;
+        // the current image is centred; filtered out, the gap where it would sit is
+        let k = vis.partition_point(|&i| i < self.idx);
+        let x0 = strip.center().x - (k as f32 + if vis.get(k) == Some(&self.idx) { 0.5 } else { 0.0 }) * cell;
         let first = (((strip.left() - x0) / cell).floor().max(0.0)) as usize;
-        let last = (((strip.right() - x0) / cell).ceil() as usize).min(self.files.len());
-        for i in first..last {
-            let r = Rect::from_min_size(pos2(x0 + i as f32 * cell, strip.top() + 2.0), vec2(cell, cell)).shrink(1.0);
+        let last = (((strip.right() - x0) / cell).ceil() as usize).min(vis.len());
+        for (k, &i) in vis.iter().enumerate().take(last).skip(first) {
+            let r = Rect::from_min_size(pos2(x0 + k as f32 * cell, strip.top() + 2.0), vec2(cell, cell)).shrink(1.0);
             let p = self.files[i].clone();
             if let Some(t) = self.thumb(&p) {
                 ui.painter().with_clip_rect(r).image(t.id(), r, cover_uv(t.resolution_vec2()), Color32::WHITE);
-                self.notes.badge(ui, r, &p);
+                self.badge(ui, r, i);
             } else {
                 ui.painter().rect_filled(r, 2.0, Color32::from_gray(30));
             }
@@ -1135,11 +1337,17 @@ impl App {
     }
 
     fn grid_view(&mut self, ui: &mut Ui, full: Rect) {
-        let area = Rect::from_min_max(pos2(full.left(), full.top() + TITLE_H + 8.0), full.max);
+        let mut area = Rect::from_min_max(pos2(full.left(), full.top() + TITLE_H + 8.0), full.max);
+        if self.notes.label {
+            let band = Rect::from_min_size(area.min, vec2(area.width(), FILTER_H));
+            self.filter_bar(ui, band);
+            area.min.y = band.bottom() + 4.0;
+        }
         let (cw, ch) = (196.0, 172.0);
         let cols = ((area.width() - 24.0) / cw).floor().max(1.0) as usize;
         self.grid_cols = cols;
-        let rows = self.files.len().div_ceil(cols);
+        let vis = self.visible();
+        let rows = vis.len().div_ceil(cols);
         let x_pad = (area.width() - cols as f32 * cw) / 2.0;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
         let scroll_to = std::mem::take(&mut self.grid_scroll).then_some(self.idx);
@@ -1149,8 +1357,8 @@ impl App {
             for row in range {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ch), Sense::hover());
                 for col in 0..cols {
-                    let i = row * cols + col;
-                    let Some(p) = self.files.get(i).cloned() else { break };
+                    let Some(&i) = vis.get(row * cols + col) else { break };
+                    let p = self.files[i].clone();
                     let cell = Rect::from_min_size(pos2(r.left() + x_pad + col as f32 * cw, r.top()), vec2(cw, ch)).shrink(6.0);
                     let resp = ui.interact(cell, Id::unique(("grid", i)), Sense::click());
                     let sel = i == self.idx;
@@ -1161,7 +1369,7 @@ impl App {
                     if let Some(t) = self.thumb(&p) {
                         let fit = contain(t.resolution_vec2(), img_box);
                         ui.painter().image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                        self.notes.badge(ui, fit, &p);
+                        self.badge(ui, fit, i);
                         if sel {
                             ui.painter().rect_stroke(fit.expand(2.0), 3.0, Stroke::new(2.0, BLUE), egui::StrokeKind::Outside);
                         }
@@ -1187,6 +1395,82 @@ impl App {
         if let Some(i) = opened {
             self.go(i);
             self.grid = false;
+        }
+    }
+
+    /// Thumbnail badge: Label mode status + label count, else the notes count.
+    fn badge(&mut self, ui: &Ui, r: Rect, i: usize) {
+        if !self.notes.label {
+            let p = self.files[i].clone();
+            self.notes.badge(ui, r, &p);
+            return;
+        }
+        let s = self.state(i);
+        let icon = if s.done && s.labels > 0 {
+            Some((ph::CHECK_CIRCLE, GREEN))
+        } else if s.done {
+            Some((ph::PROHIBIT, Color32::from_gray(170)))
+        } else {
+            (s.suggested > 0).then_some((ph::SPARKLE, CYAN))
+        };
+        let mut job = egui::text::LayoutJob::default();
+        let f = FontId::proportional(10.5);
+        if let Some((icon, col)) = icon {
+            job.append(icon, 0.0, egui::TextFormat::simple(f.clone(), col));
+        }
+        if s.labels > 0 {
+            job.append(&s.labels.to_string(), if icon.is_some() { 3.0 } else { 0.0 }, egui::TextFormat::simple(f, Color32::WHITE));
+        }
+        if job.text.is_empty() {
+            return;
+        }
+        let g = ui.painter().layout_job(job);
+        let b = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 4.0), g.size() + vec2(10.0, 4.0));
+        ui.painter().rect_filled(b, b.height() / 2.0, GLASS);
+        ui.painter().galley(b.min + vec2(5.0, 2.0), g, Color32::WHITE);
+    }
+
+    /// All · To label · Done · Suggestions (with counts) + progress, Label mode only.
+    fn filter_bar(&mut self, ui: &mut Ui, band: Rect) {
+        ui.painter().rect_filled(band, 0.0, Color32::from_gray(14));
+        let mut counts = [0usize; 4];
+        for i in 0..self.files.len() {
+            let s = self.state(i);
+            for (c, f) in counts.iter_mut().zip(Filter::ALL) {
+                *c += f.keep(s) as usize;
+            }
+        }
+        let scanned = self.scanned();
+        let mut pick = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(band.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let ui = &mut child;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (f, n) in Filter::ALL.into_iter().zip(counts) {
+            let t = if scanned { format!("{}  {n}", f.label()) } else { f.label() };
+            if ui.add(egui::Button::selectable(self.flow.filter == f, egui::RichText::new(t).size(11.5)).corner_radius(6)).clicked() {
+                pick = Some(f);
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !scanned {
+                ui.label(egui::RichText::new(format!("{}  Counting…", ph::SPINNER_GAP)).size(11.5).color(Color32::from_gray(150)));
+                return;
+            }
+            let (n, done) = (self.files.len(), counts[2]);
+            let (r, _) = ui.allocate_exact_size(vec2(90.0, 4.0), Sense::hover());
+            ui.painter().rect_filled(r, 2.0, Color32::from_white_alpha(28));
+            ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * done as f32 / n.max(1) as f32, r.height())), 2.0, GREEN);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(format!("{done} / {n} done")).size(11.5).color(Color32::from_gray(200)));
+        });
+        if let Some(f) = pick {
+            self.flow.filter = f;
+            let vis = self.visible();
+            if !vis.contains(&self.idx) {
+                if let Some(i) = step_in(&vis, self.idx, 1) {
+                    self.go(i);
+                }
+            }
         }
     }
 
@@ -1368,10 +1652,16 @@ impl eframe::App for App {
         let frame_t0 = std::time::Instant::now();
         self.poll(&ctx);
         self.commit_hires(&ctx);
+        self.flow_sync(&ctx);
+        // Label mode: re-read the current image's status after any click / key (the editor saves on them)
+        let edited = self.notes.label && ctx.input(|i| i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, Color32::BLACK);
-        let film = self.filmstrip && !self.grid && !self.files.is_empty();
-        let img = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - if film { FILM_H } else { 0.0 }));
+        let shown = !self.grid && !self.files.is_empty();
+        let film = self.filmstrip && shown;
+        let filter = self.notes.label && shown;
+        let below = if film { FILM_H } else { 0.0 } + if filter { FILTER_H } else { 0.0 };
+        let img = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - below));
         self.keys(&ctx, img);
 
         if let Some(t0) = self.slideshow {
@@ -1399,8 +1689,11 @@ impl eframe::App for App {
                 ctx.request_repaint(); // one more frame to pick up this paint's histogram
             }
             if !self.files.is_empty() {
+                if filter {
+                    self.filter_bar(ui, Rect::from_min_size(pos2(full.left(), img.bottom()), vec2(full.width(), FILTER_H)));
+                }
                 if film {
-                    self.filmstrip(ui, Rect::from_min_max(pos2(full.left(), img.bottom()), full.max));
+                    self.filmstrip(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - FILM_H), full.max));
                 }
                 self.status_bar(ui, img);
                 if self.crop.is_some() {
@@ -1425,8 +1718,28 @@ impl eframe::App for App {
         self.title_bar(ui, full);
         self.dialogs(&ctx);
         let picked = self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
-        for p in self.ai.touched.drain(..) {
-            self.notes.invalidate(&p);
+        let touched = std::mem::take(&mut self.ai.touched);
+        for p in &touched {
+            self.notes.invalidate(p);
+        }
+        if self.notes.label && !touched.is_empty() {
+            self.scan(&ctx, touched);
+        }
+        if std::mem::take(&mut self.ai.start_labeling) {
+            self.set_label(true);
+            self.flow.jump = true;
+            if self.files.is_empty() {
+                // nothing open: the project's first folder
+                if let Some(d) = self.notes.project().and_then(|p| ::notes::load_project(p).ok()).and_then(|s| s.folders.first().cloned()) {
+                    self.open(d);
+                }
+            }
+        }
+        if edited {
+            if let Some(p) = self.current().cloned() {
+                let s = label_state(&p, self.notes.project());
+                self.flow.st.insert(p, s);
+            }
         }
         if let Some(p) = picked {
             self.grid = false;
@@ -1538,6 +1851,24 @@ fn fmt_date(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filter_navigation() {
+        use super::{next_todo, step_in};
+        let vis = [1, 3, 5, 7];
+        assert_eq!(step_in(&vis, 3, 1), Some(5));
+        assert_eq!(step_in(&vis, 3, -1), Some(1));
+        assert_eq!(step_in(&vis, 4, 1), Some(5)); // current filtered out
+        assert_eq!(step_in(&vis, 4, -1), Some(3));
+        assert_eq!(step_in(&vis, 7, 5), Some(7)); // clamped
+        assert_eq!(step_in(&vis, 0, -1), Some(1));
+        assert_eq!(step_in(&[], 0, 1), None);
+        let todo = |i: usize| i != 5;
+        assert_eq!(next_todo(&vis, 3, todo), Some(7)); // skips done 5
+        assert_eq!(next_todo(&vis, 7, todo), Some(1)); // wraps
+        assert_eq!(next_todo(&vis, 4, todo), Some(7)); // from a filtered-out image
+        assert_eq!(next_todo(&vis, 3, |i| i == 3), None); // only the current one left
+    }
+
     #[test]
     fn formats() {
         assert_eq!(super::fmt_date("2026:11:27 11:06:41").as_deref(), Some("Nov 27, 2026 at 11:06:41"));

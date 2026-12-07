@@ -138,6 +138,11 @@ impl Notes {
         self.tool || self.press.is_some()
     }
 
+    /// Active label project's name (done marks are kept per project).
+    pub fn project(&self) -> Option<&str> {
+        self.set.as_ref().map(|s| s.name.as_str())
+    }
+
     pub fn take_toast(&mut self) -> Option<String> {
         self.toast.take()
     }
