@@ -231,7 +231,8 @@ pub fn start(dataset: &Path, opts: &TrainOpts, out_dir: &Path) -> io::Result<Run
 }
 
 fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &Path) -> io::Result<Run> {
-    let ds: Value = serde_json::from_slice(&fs::read(dataset.join("dataset.json"))?)?;
+    let mut ds: Value = serde_json::from_slice(&fs::read(dataset.join("dataset.json"))?)?;
+    ds["version"] = dataset.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
     fs::create_dir_all(out)?;
     let script = env.join("train.py");
     fs::write(&script, TRAIN_PY)?;
@@ -307,7 +308,8 @@ fn parse_line(line: &str) -> Option<Line> {
     })
 }
 
-/// Write `<models>/<project>/<yyyymmdd-hhmm>.p1model` (UTC) from a finished run.
+/// Write `<models>/<project>/<yyyymmdd-hhmm>.p1model` (UTC) from a finished run. `ds` is the
+/// dataset's `dataset.json` plus `version` (its folder name), kept as `meta.dataset.version`.
 fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: u32, opts: &TrainOpts) -> io::Result<PathBuf> {
     let set = &ds["label_set"];
     let project = set["name"].as_str().unwrap_or_default();
@@ -339,7 +341,7 @@ fn package(models: &Path, ds: &Value, onnx: &Path, metrics: &Value, resolution: 
         "metrics": {"map50": metrics["map50"], "map50_95": metrics["map50_95"], "per_class": by_class(&metrics["per_class"]),
                     "best_epoch": metrics["best_epoch"], "test": test},
         "project": project, "trained_at": format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"),
-        "dataset": {"tiles": ds["stats"]["tiles"], "per_class": ds["stats"]["per_class"]}, "app_version": APP_VERSION.lock().unwrap().clone(),
+        "dataset": {"tiles": ds["stats"]["tiles"], "per_class": ds["stats"]["per_class"], "version": ds["version"]}, "app_version": APP_VERSION.lock().unwrap().clone(),
     });
     let path = unique(&models.join(dir_name(project)), &format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}"));
     write_p1model(&path, onnx, &meta)?;

@@ -1,4 +1,4 @@
-//! AI Studio (PLAN.md §9): Labels · Dataset · Training · Models · Detect & review.
+//! AI Studio (PLAN.md §10.3): Overview · Train · Models · Detect, over the active project's folders.
 //!
 //! Shown as a large glass sheet (`egui::Modal`) over the viewer rather than a second viewport:
 //! one wgpu surface, identical on macOS and Windows, no state shared across viewports, and the
@@ -22,16 +22,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const PREFS: &str = "ai.studio";
-// ponytail: estimate until crates/train exposes the real download size.
-const INSTALL_SIZE: &str = if cfg!(target_os = "macos") { "≈ 1.5 GB" } else { "≈ 3.5 GB" };
 const LOG_LINES: usize = 300;
+/// A label box with a side under this many source pixels is flagged in the health check.
+const TINY_PX: f32 = 12.0;
+/// Detect estimate: measured on an M-series Mac, CoreML (PLAN §10.3).
+const SECS_PER_IMAGE: f32 = 2.4;
+const FIRST_COMPILE_SECS: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 enum Tab {
     #[default]
-    Labels,
-    Dataset,
-    Training,
+    #[serde(alias = "Labels", alias = "Dataset")]
+    Overview,
+    #[serde(alias = "Training")]
+    Train,
     Models,
     Detect,
 }
@@ -40,17 +44,11 @@ enum Tab {
 #[serde(default)]
 struct Prefs {
     tab: Tab,
-    /// Extra folders in scope (besides the viewer's folder).
+    /// Legacy: the studio's own folder list, moved into the project once (`refresh`).
     folders: Vec<PathBuf>,
+    /// Advanced: dataset tile (source px), training epochs and resolution.
     tile: u32,
-    overlap: f32,
-    neg: u32,
-    jitter: u32,
-    val: f32,
-    /// Class ids left out of the dataset / training.
-    off: BTreeSet<String>,
     epochs: u32,
-    batch: u32,
     res: u32,
     min_score: f32,
     /// project -> .p1model
@@ -59,21 +57,8 @@ struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs {
-            tab: Tab::Labels,
-            folders: Vec::new(),
-            tile: 1120,
-            overlap: 0.2,
-            neg: 2,
-            jitter: 2,
-            val: 0.15,
-            off: BTreeSet::new(),
-            epochs: 50,
-            batch: 4,
-            res: 1120,
-            min_score: 0.5,
-            active_model: BTreeMap::new(),
-        }
+        let t = train::TrainOpts::default();
+        Prefs { tab: Tab::Overview, folders: Vec::new(), tile: dataset::Opts::default().tile, epochs: t.epochs, res: t.resolution, min_score: 0.5, active_model: BTreeMap::new() }
     }
 }
 
@@ -83,18 +68,21 @@ impl Default for Prefs {
 enum J {
     Scan,
     Env,
-    Install,
-    Export,
     Train,
     Models,
+    Versions,
     Detect,
 }
 
 struct FileInfo {
     path: PathBuf,
-    /// Manual labelled regions per class id (`notes::label_counts` of this file).
+    /// Marked done in the project (`notes::is_done`).
+    done: bool,
+    /// Labels (`Note::is_label`) per class id.
     counts: BTreeMap<String, usize>,
     pending: usize,
+    /// Label boxes under `TINY_PX` on a side.
+    tiny: usize,
 }
 
 struct ModelRow {
@@ -104,10 +92,9 @@ struct ModelRow {
 
 enum Msg {
     Progress(f32, String),
-    Scan(Vec<PathBuf>, Vec<FileInfo>),
+    Scan((String, Vec<PathBuf>), Vec<FileInfo>),
     Env(train::EnvState),
-    Installed(Result<(), String>),
-    Exported(PathBuf, Result<dataset::Stats, String>),
+    Versions(Vec<dataset::Version>),
     Train(train::Event),
     Models(Vec<ModelRow>),
     Provider(String),
@@ -133,6 +120,9 @@ impl Tx {
     fn progress(&self, p: f32, s: impl Into<String>) {
         self.send(Msg::Progress(p, s.into()));
     }
+    fn log(&self, s: impl Into<String>) {
+        self.send(Msg::Train(train::Event::Log(s.into())));
+    }
 }
 
 fn spawn(ctx: &egui::Context, f: impl FnOnce(&Tx, &AtomicBool) + Send + 'static) -> Job {
@@ -144,6 +134,18 @@ fn spawn(ctx: &egui::Context, f: impl FnOnce(&Tx, &AtomicBool) + Send + 'static)
         tx.1.request_repaint(); // disconnect is noticed on the next frame
     });
     Job { rx, cancel, progress: 0.0, status: String::new() }
+}
+
+/// Counts of the last scan, for the health check.
+#[derive(Default)]
+struct Health {
+    /// Labels per class in done images (what a dataset gets) and in images not done yet.
+    done: BTreeMap<String, usize>,
+    open: BTreeMap<String, usize>,
+    /// Classes with labels in done images, none of them in the validation split.
+    not_in_valid: Vec<String>,
+    /// Some done images, but too few to hold any out for validation.
+    no_valid: bool,
 }
 
 // --- studio -------------------------------------------------------------------
@@ -160,21 +162,20 @@ pub struct Studio {
     project: Option<String>,
     set: Option<notes::LabelSet>,
     new_project: Option<String>,
-    /// Scope the last scan covered, and its result.
-    scanned: Option<Vec<PathBuf>>,
+    /// (project, folders) the last scan covered, and its result.
+    scanned: Option<(String, Vec<PathBuf>)>,
     files: Vec<FileInfo>,
-    totals: BTreeMap<String, usize>,
-    /// class -> index of the last image jumped to
-    cursor: HashMap<String, usize>,
+    health: Health,
     env: Option<train::EnvState>,
-    install_err: Option<String>,
-    stats: Option<(PathBuf, Result<dataset::Stats, String>)>,
+    versions: Vec<dataset::Version>,
     curve: Vec<(u32, f32, Option<f32>, Option<f32>)>,
     epochs: u32,
     log: VecDeque<String>,
     train_end: Option<Result<PathBuf, String>>,
+    advanced: bool,
     models: Vec<ModelRow>,
     sel_model: Option<PathBuf>,
+    /// A model file or a dataset version folder waiting for "Delete" in the confirm dialog.
     confirm_delete: Option<PathBuf>,
     provider: Option<String>,
     detect_end: Option<Result<String, String>>,
@@ -196,15 +197,14 @@ impl Studio {
             new_project: None,
             scanned: None,
             files: Vec::new(),
-            totals: BTreeMap::new(),
-            cursor: HashMap::new(),
+            health: Health::default(),
             env: None,
-            install_err: None,
-            stats: None,
+            versions: Vec::new(),
             curve: Vec::new(),
             epochs: 0,
             log: VecDeque::new(),
             train_end: None,
+            advanced: false,
             models: Vec::new(),
             sel_model: None,
             confirm_delete: None,
@@ -212,9 +212,9 @@ impl Studio {
             detect_end: None,
             msg: None,
         };
-        // Dev / screenshot aid: `P1_AI_STUDIO=labels|dataset|training|models|detect` opens that tab at launch.
+        // Dev / screenshot aid: `P1_AI_STUDIO=overview|train|models|detect` opens that tab at launch.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
-            let tabs = [("labels", Tab::Labels), ("dataset", Tab::Dataset), ("training", Tab::Training), ("models", Tab::Models), ("detect", Tab::Detect)];
+            let tabs = [("overview", Tab::Overview), ("train", Tab::Train), ("models", Tab::Models), ("detect", Tab::Detect)];
             s.p.tab = tabs.iter().find(|(n, _)| *n == t).map_or(s.p.tab, |x| x.1);
             s.toggle(ctx);
         }
@@ -228,16 +228,23 @@ impl Studio {
         }
     }
 
-    /// Re-read projects, then rescan labels, env state and models in the background.
+    /// Re-read projects, then rescan labels, env state, versions and models in the background.
     fn refresh(&mut self, ctx: &egui::Context) {
         self.projects = notes::list_projects();
         self.project = notes::active_project().filter(|p| self.projects.contains(p)).or_else(|| self.projects.first().cloned());
+        // The studio used to keep its own folder list: hand it to the project once.
+        if let (Some(p), false) = (&self.project, self.p.folders.is_empty()) {
+            for f in std::mem::take(&mut self.p.folders) {
+                let _ = notes::add_folder(p, &f);
+            }
+        }
         self.set = self.project.as_deref().and_then(|p| notes::load_project(p).ok());
         self.scanned = None; // forces a scan this frame
-        if !self.jobs.contains_key(&J::Install) {
+        if !self.jobs.contains_key(&J::Train) {
             self.jobs.insert(J::Env, spawn(ctx, |tx, _| tx.send(Msg::Env(train::env_state()))));
         }
         self.list_models(ctx);
+        self.list_versions(ctx);
     }
 
     fn models_dir(&self) -> Option<PathBuf> {
@@ -255,6 +262,14 @@ impl Studio {
             v.reverse(); // newest first (names are yyyymmdd-hhmm)
             tx.send(Msg::Models(v.into_iter().map(|path| ModelRow { meta: detect::read_meta(&path).map_err(|e| e.to_string()), path }).collect()));
         }));
+    }
+
+    fn list_versions(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.project.clone() else {
+            self.versions.clear();
+            return;
+        };
+        self.jobs.insert(J::Versions, spawn(ctx, move |tx, _| tx.send(Msg::Versions(dataset::versions(&datasets_dir(&p))))));
     }
 
     fn active_model(&self) -> Option<&PathBuf> {
@@ -284,22 +299,13 @@ impl Studio {
         });
         for m in msgs {
             match m {
-                Msg::Scan(scope, files) => {
-                    self.totals.clear();
-                    for f in &files {
-                        for (c, n) in &f.counts {
-                            *self.totals.entry(c.clone()).or_insert(0) += n;
-                        }
-                    }
+                Msg::Scan(key, files) => {
+                    self.health = health(&files);
                     self.files = files;
-                    self.scanned = Some(scope);
+                    self.scanned = Some(key);
                 }
                 Msg::Env(s) => self.env = Some(s),
-                Msg::Installed(r) => {
-                    self.install_err = r.err();
-                    self.jobs.insert(J::Env, spawn(ctx, |tx, _| tx.send(Msg::Env(train::env_state()))));
-                }
-                Msg::Exported(dir, r) => self.stats = Some((dir, r)),
+                Msg::Versions(v) => self.versions = v,
                 Msg::Train(e) => match e {
                     train::Event::Log(l) => {
                         self.log.push_back(l);
@@ -312,13 +318,18 @@ impl Studio {
                         self.curve.push((epoch, loss, map50, map50_95));
                     }
                     train::Event::Done { model } => {
+                        // A new model replaces the active one: it was trained on more labels.
                         if let Some(p) = &self.project {
-                            self.p.active_model.entry(p.clone()).or_insert(model.clone());
+                            self.p.active_model.insert(p.clone(), model.clone());
                         }
                         self.train_end = Some(Ok(model));
                         self.list_models(ctx);
+                        self.list_versions(ctx);
                     }
-                    train::Event::Failed(e) => self.train_end = Some(Err(e)),
+                    train::Event::Failed(e) => {
+                        self.train_end = Some(Err(if e == train::CANCELLED { "Stopped. Train again to continue where it left off.".into() } else { e }));
+                        self.list_versions(ctx);
+                    }
                 },
                 Msg::Models(v) => self.models = v,
                 Msg::Progress(..) => unreachable!("handled per job"),
@@ -332,56 +343,38 @@ impl Studio {
         }
     }
 
-    /// Scope = the viewer's folder + the extra folders.
-    fn scope(&self, dir: Option<&PathBuf>) -> Vec<PathBuf> {
-        let mut v: Vec<PathBuf> = dir.into_iter().cloned().collect();
-        for f in &self.p.folders {
-            if !v.contains(f) {
-                v.push(f.clone());
-            }
-        }
-        v
+    fn folders(&self) -> Vec<PathBuf> {
+        self.set.as_ref().map(|s| s.folders.clone()).unwrap_or_default()
     }
 
     fn scope_files(&self) -> Vec<PathBuf> {
         self.files.iter().map(|f| f.path.clone()).collect()
     }
 
-    /// Checked classes of the project and how many more labels each still needs.
-    fn short(&self) -> Vec<(String, usize)> {
-        let Some(set) = &self.set else { return Vec::new() };
-        set.classes
-            .iter()
-            .filter(|c| !self.p.off.contains(&c.id))
-            .filter_map(|c| {
-                let n = self.totals.get(&c.id).copied().unwrap_or(0);
-                (n < MIN_PER_CLASS).then(|| (c.name.clone(), MIN_PER_CLASS - n))
-            })
-            .collect()
+    /// Classes with enough labels in done images to train (the rest are left out of the dataset).
+    fn ready(&self) -> Vec<String> {
+        self.set.iter().flat_map(|s| &s.classes).filter(|c| self.health.done.get(&c.id).copied().unwrap_or(0) >= MIN_PER_CLASS).map(|c| c.id.clone()).collect()
     }
 
-    fn checked(&self) -> Vec<String> {
-        self.set.iter().flat_map(|s| &s.classes).filter(|c| !self.p.off.contains(&c.id)).map(|c| c.id.clone()).collect()
+    /// Classes still short of `MIN_PER_CLASS`, and by how many.
+    fn short(&self) -> Vec<(String, usize)> {
+        let set = self.set.iter().flat_map(|s| &s.classes);
+        set.filter_map(|c| MIN_PER_CLASS.checked_sub(self.health.done.get(&c.id).copied().unwrap_or(0)).filter(|n| *n > 0).map(|n| (c.name.clone(), n))).collect()
     }
 
     // --- actions (all long work on threads) ---------------------------------------
 
-    /// (Re)scan labels when the scope changed since the last scan.
-    fn ensure_scan(&mut self, ctx: &egui::Context, scope: &[PathBuf]) {
-        if self.scanned.as_deref() == Some(scope) || self.jobs.contains_key(&J::Scan) {
+    /// (Re)scan the project's folders when they (or the project) changed since the last scan.
+    fn ensure_scan(&mut self, ctx: &egui::Context) {
+        let Some(project) = self.project.clone() else { return };
+        let key = (project, self.folders());
+        if self.scanned.as_ref() == Some(&key) || self.jobs.contains_key(&J::Scan) {
             return;
         }
-        let s = scope.to_vec();
         self.jobs.insert(J::Scan, spawn(ctx, move |tx, _| {
-            let files: Vec<PathBuf> = s.iter().flat_map(|d| loader::list_dir(d)).collect();
-            let infos = files
-                .into_iter()
-                .map(|path| {
-                    let pending = notes::load(&path).iter().filter(|n| matches!(n.status, Status::Suggested { .. })).count();
-                    FileInfo { counts: notes::label_counts(std::slice::from_ref(&path)), pending, path }
-                })
-                .collect();
-            tx.send(Msg::Scan(s, infos));
+            let files: Vec<PathBuf> = key.1.iter().flat_map(|d| loader::list_dir(d)).collect();
+            let infos = files.into_iter().map(|path| scan_file(path, &key.0)).collect();
+            tx.send(Msg::Scan(key, infos));
         }));
     }
 
@@ -399,42 +392,75 @@ impl Studio {
         }
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) {
+    fn add_folder(&mut self, d: &Path) {
+        let Some(p) = self.project.clone() else { return };
+        match notes::add_folder(&p, d) {
+            Ok(()) => self.set = notes::load_project(&p).ok(),
+            Err(e) => self.msg = Some(format!("Couldn't add the folder: {e}")),
+        }
+    }
+
+    fn remove_folder(&mut self, d: &Path) {
+        let Some(mut set) = self.project.as_deref().and_then(|p| notes::load_project(p).ok()) else { return };
+        set.folders.retain(|f| f != d);
+        match notes::save_project(&set) {
+            Ok(()) => self.set = Some(set),
+            Err(e) => self.msg = Some(format!("Couldn't remove the folder: {e}")),
+        }
+    }
+
+    /// The Train button: install the tools if missing, reuse the newest dataset version when the
+    /// done images and their labels haven't changed since (else cut a new one), then train.
+    fn start_train(&mut self, ctx: &egui::Context) {
         let Some(set) = self.set.clone() else { return };
-        let out = datasets_dir(&set.name).join(stamp(&notes::iso_utc(notes::now())));
-        let opts = dataset::Opts { tile: self.p.tile, overlap: self.p.overlap, jpeg_quality: 95, neg_per_image: self.p.neg, jitter: self.p.jitter, val_frac: self.p.val, classes: self.checked() };
+        let opts = dataset::Opts { tile: self.p.tile, classes: self.ready(), ..Default::default() };
+        let topts = train::TrainOpts { epochs: self.p.epochs, resolution: self.p.res, ..Default::default() };
+        let install = matches!(self.env, Some(train::EnvState::Missing));
         let files = self.scope_files();
-        self.stats = None;
-        self.jobs.insert(J::Export, spawn(ctx, move |tx, cancel| {
-            let t2 = tx.clone();
-            let r = dataset::export(&files, &set, &opts, &out, &move |p| t2.progress(p, "Cutting tiles from full-resolution RAW"), cancel);
-            tx.send(Msg::Exported(out, r.map_err(|e| e.to_string())));
-        }));
-    }
-
-    fn start_install(&mut self, ctx: &egui::Context) {
-        self.install_err = None;
-        self.jobs.insert(J::Install, spawn(ctx, |tx, cancel| {
-            let t2 = tx.clone();
-            let r = train::install_env(&move |s: &str, p| t2.progress(p, s), cancel);
-            tx.send(Msg::Installed(r.map_err(|e| e.to_string())));
-        }));
-    }
-
-    fn start_train(&mut self, ctx: &egui::Context, ds: PathBuf) {
-        let Some(out) = self.models_dir() else { return };
-        let opts = train::TrainOpts { arch: "rfdetr-m".into(), epochs: self.p.epochs, batch: self.p.batch, resolution: self.p.res, device: None };
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
         self.log.clear();
         self.jobs.insert(J::Train, spawn(ctx, move |tx, cancel| {
-            let run = match train::start(&ds, &opts, &out) {
+            let fail = |e: String| tx.send(Msg::Train(train::Event::Failed(if cancel.load(Ordering::Relaxed) { train::CANCELLED.into() } else { e })));
+            if install {
+                let t2 = tx.clone();
+                let r = train::install_env(&move |s: &str, p| t2.progress(p, format!("Installing training tools · {s}")), cancel);
+                tx.send(Msg::Env(train::env_state()));
+                if let Err(e) = r {
+                    return fail(format!("Installing the training tools failed: {e}"));
+                }
+            }
+            tx.progress(0.0, "Checking labels");
+            let root = datasets_dir(&set.name);
+            let fp = dataset::fingerprint(&files, &set, &opts);
+            let ds = match dataset::versions(&root).into_iter().next().filter(|v| v.fingerprint == fp) {
+                Some(v) => {
+                    tx.log(format!("Labels unchanged since dataset {}: reusing it", name_of(&v.path)));
+                    v.path
+                }
+                None => {
+                    let out = unique_dir(&root, &stamp(&notes::iso_utc(notes::now())));
+                    let t2 = tx.clone();
+                    if let Err(e) = dataset::export(&files, &set, &opts, &out, &move |p| t2.progress(p, "Creating a dataset version from the done images"), cancel) {
+                        let _ = std::fs::remove_dir_all(&out); // never leave half a version
+                        return fail(format!("Creating the dataset failed: {e}"));
+                    }
+                    tx.log(format!("Dataset {} created", name_of(&out)));
+                    tx.send(Msg::Versions(dataset::versions(&root)));
+                    out
+                }
+            };
+            tx.progress(0.0, "Starting training");
+            let run = match train::start(&ds, &topts, &ds.join("run")) {
                 Ok(r) => r,
-                Err(e) => return tx.send(Msg::Train(train::Event::Failed(e.to_string()))),
+                Err(e) => return fail(e.to_string()),
             };
             let mut stopping = false;
             loop {
                 match run.events().recv_timeout(Duration::from_millis(200)) {
                     Ok(e) => {
+                        if let train::Event::Epoch { epoch, epochs, .. } = &e {
+                            tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · epoch {epoch} of {epochs}"));
+                        }
                         let end = matches!(e, train::Event::Done { .. } | train::Event::Failed(_));
                         tx.send(Msg::Train(e));
                         if end {
@@ -446,6 +472,7 @@ impl Studio {
                 }
                 if cancel.load(Ordering::Relaxed) && !stopping {
                     stopping = true;
+                    tx.progress(0.0, "Stopping (saving a checkpoint)…");
                     run.cancel();
                 }
             }
@@ -494,11 +521,14 @@ impl Studio {
         }
     }
 
-    fn delete_model(&mut self, ctx: &egui::Context, p: &Path) {
-        if let Err(e) = std::fs::remove_file(p) {
+    /// Delete a model file or a dataset version folder (only inside the app's data folder).
+    fn delete(&mut self, ctx: &egui::Context, p: &Path) {
+        let r = if p.is_dir() && p.starts_with(iiq::user_dir(false).join("datasets")) { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        if let Err(e) = r {
             self.msg = Some(format!("Delete failed: {e}"));
         }
         self.list_models(ctx);
+        self.list_versions(ctx);
     }
 }
 
@@ -509,10 +539,65 @@ fn datasets_dir(project: &str) -> PathBuf {
     iiq::user_dir(false).join("datasets").join(project)
 }
 
-/// Newest complete export (`dataset.json` is written last) of `project`.
-fn latest_dataset(project: &str) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(datasets_dir(project)).ok()?;
-    rd.filter_map(|e| Some(e.ok()?.path())).filter(|d| d.join("dataset.json").is_file()).max()
+/// `<root>/<stamp>`, or `<stamp>-2…` if taken (two versions in one minute).
+fn unique_dir(root: &Path, stamp: &str) -> PathBuf {
+    (1..).map(|i| root.join(if i == 1 { stamp.to_string() } else { format!("{stamp}-{i}") })).find(|p| !p.exists()).unwrap()
+}
+
+fn name_of(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// One image of the scan: done mark, labels, pending suggestions, tiny boxes.
+fn scan_file(path: PathBuf, project: &str) -> FileInfo {
+    let list = notes::load(&path);
+    let labels: Vec<&Note> = list.iter().filter(|n| n.is_label()).collect();
+    let mut counts = BTreeMap::new();
+    for n in &labels {
+        *counts.entry(n.class.clone().unwrap_or_default()).or_insert(0) += 1;
+    }
+    let tiny = match labels.is_empty() {
+        true => 0,
+        false => dims(&path).map_or(0, |(w, h)| labels.iter().filter(|n| ((n.pos[2] - n.pos[0]).abs() * w as f32).min((n.pos[3] - n.pos[1]).abs() * h as f32) < TINY_PX).count()),
+    };
+    FileInfo { done: notes::is_done(&path, project), counts, pending: list.iter().filter(|n| matches!(n.status, Status::Suggested { .. })).count(), tiny, path }
+}
+
+/// Source pixel size, from the header only.
+fn dims(p: &Path) -> Option<(u32, u32)> {
+    if loader::is_iiq(p) {
+        return iiq::read_meta(p).ok().map(|m| (m.width, m.height));
+    }
+    image::image_dimensions(p).ok()
+}
+
+/// Label totals and the validation check, as an export of the done images would split them.
+fn health(files: &[FileInfo]) -> Health {
+    let mut h = Health::default();
+    let done: Vec<&FileInfo> = files.iter().filter(|f| f.done).collect();
+    for f in files {
+        for (c, n) in &f.counts {
+            let m = if f.done { &mut h.done } else { &mut h.open };
+            *m.entry(c.clone()).or_insert(0) += n;
+        }
+    }
+    let split = dataset::split_of(&done.iter().map(|f| f.path.as_path()).collect::<Vec<_>>(), dataset::Opts::default().val_frac);
+    let valid: BTreeSet<&String> = done.iter().zip(&split).filter(|(_, s)| **s == 1).flat_map(|(f, _)| f.counts.keys()).collect();
+    h.no_valid = !done.is_empty() && !split.contains(&1);
+    if !h.no_valid {
+        h.not_in_valid = h.done.keys().filter(|c| !valid.contains(c)).cloned().collect();
+    }
+    h
+}
+
+/// "≈ 40 s", "≈ 3 min", "≈ 1 h 20 min".
+fn duration(secs: f32) -> String {
+    let m = (secs / 60.0).round() as u32;
+    match secs {
+        s if s < 90.0 => format!("≈ {:.0} s", (s / 10.0).ceil() * 10.0),
+        _ if m < 60 => format!("≈ {m} min"),
+        _ => format!("≈ {} h {} min", m / 60, m % 60),
+    }
 }
 
 /// Background: run `model` over `files`, writing results as `Suggested` notes.
@@ -589,11 +674,6 @@ fn stamp(iso: &str) -> String {
     format!("{}{}{}-{}{}", &iso[0..4], &iso[5..7], &iso[8..10], &iso[11..13], &iso[14..16])
 }
 
-fn needs_text(short: &[(String, usize)]) -> String {
-    let list: Vec<String> = short.iter().map(|(c, n)| format!("{c} needs {n} more")).collect();
-    format!("Not enough labels: {}.", list.join(", "))
-}
-
 fn device_name(d: &str) -> &str {
     match d {
         "mps" => "Apple GPU (MPS)",
@@ -631,5 +711,6 @@ mod tests {
         let new = list.iter().find(|n| n.class.as_deref() == Some("crack") && n.status != Status::Manual).unwrap();
         assert_eq!((new.color, new.id), ([1, 2, 3, 255], 4));
         assert_eq!(stamp("2026-12-06T09:41:07Z"), "20261206-0941");
+        assert_eq!((duration(2.4 + 20.0), duration(480.0 * 2.4 + 20.0), duration(4000.0)), ("≈ 30 s".into(), "≈ 20 min".into(), "≈ 1 h 7 min".into()));
     }
 }
