@@ -8,12 +8,15 @@
 //! Options persist in egui memory, which eframe saves to its storage.
 
 mod kit;
+mod status;
 mod view;
 use ::{dataset, detect, notes, train};
 
 use crate::loader;
+pub use status::{duration, Action, Here, Status};
+use status::{health, Facts, Health, Since, Tools};
 use egui::Id;
-use notes::{Kind, Note, Status, MIN_PER_CLASS};
+use notes::{Kind, Note, MIN_PER_CLASS};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -161,20 +164,6 @@ fn spawn(ctx: &egui::Context, f: impl FnOnce(&Tx, &AtomicBool) + Send + 'static)
     Job { rx, cancel, progress: 0.0, status: String::new() }
 }
 
-/// Counts of the last scan, for "Ready?" and `next_step`.
-#[derive(Default)]
-struct Health {
-    /// Labels per class in done images (what a dataset gets) and in images not done yet.
-    done: BTreeMap<String, usize>,
-    open: BTreeMap<String, usize>,
-    /// Classes with labels in done images, none of them in the validation split.
-    not_in_valid: Vec<String>,
-    /// More done images the split needs before it sets any aside for validation (0 = enough).
-    more: usize,
-    /// `dataset::fingerprint` of what Train would cut now (empty without a project).
-    fp: String,
-}
-
 /// What a scan depends on besides the folder contents: the notes and projects folders' change
 /// times (every notes / done-mark / project save renames a file into them) and the active project.
 type DiskKey = (Option<SystemTime>, Option<SystemTime>, Option<String>);
@@ -241,6 +230,8 @@ pub struct Studio {
     /// A model file trained for another project whose class ids match the open one, waiting for
     /// "Add to the open project" or "Add to <its project>" (the banner's buttons): (file, its project, it exists here).
     adopt: Option<(PathBuf, String, bool)>,
+    /// The open folder, as the Annotate panel last gave it to `status`.
+    here: Option<Here>,
 }
 
 impl Studio {
@@ -282,6 +273,7 @@ impl Studio {
             provider: None,
             msg: None,
             adopt: None,
+            here: None,
         };
         // Dev / screenshot aid: `P1_AI_STUDIO=train|models` opens that page at launch.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
@@ -482,7 +474,7 @@ impl Studio {
         // "Install tools & train": the install ended; train if it worked and nothing blocks now.
         if self.train_after && self.running(J::Install).is_none() {
             self.train_after = false;
-            if matches!(self.env, Some(train::EnvState::Ready { .. })) && self.running(J::Train).is_none() && self.train_line().0 {
+            if matches!(self.env, Some(train::EnvState::Ready { .. })) && self.running(J::Train).is_none() && self.can_train() {
                 self.start_train(ctx);
             }
         }
@@ -576,29 +568,43 @@ impl Studio {
         m.is_none_or(|m| (m.arch.as_str(), m.tile, m.resolution, m.epochs, m.batch) != (self.p.arch.as_str(), self.p.tile, res, self.p.epochs, self.p.batch))
     }
 
-    /// The Train page's one sentence (same rule and words as the Annotate panel's Next line), an
-    /// image to Show for it, and whether Train could run now if the training tools were installed.
-    fn train_line(&self) -> (bool, String, Option<PathBuf>) {
-        let Some(set) = &self.set else { return (false, String::new(), None) };
-        if self.scanned.is_none() {
-            return (false, "Counting images…".into(), None);
-        }
-        if let Some(v) = self.train_on.as_ref().and_then(|p| self.versions.iter().find(|v| &v.path == p)) {
-            return (true, format!("Training set of {} (chosen in Advanced).", view::pretty(&name_of(&v.path))), None); // trained as it is
-        }
+    /// Train could run now if the training tools were installed (the Train button, "Install tools
+    /// & train"): a chosen training set, or ready classes with enough done images, a usable start
+    /// point and something new to learn.
+    fn can_train(&self) -> bool {
+        let fresh = !self.ready().is_empty() && self.health.more == 0 && self.start_point().is_ok() && !self.up_to_date();
+        self.set.is_some() && self.scanned.is_some() && (self.train_on_version().is_some() || fresh)
+    }
+
+    fn train_on_version(&self) -> Option<&dataset::Version> {
+        self.train_on.as_ref().and_then(|p| self.versions.iter().find(|v| &v.path == p))
+    }
+
+    /// `status::status` of the current scan and jobs (no sync: `status` and `ui` do that).
+    fn state(&self) -> Status {
         let not_done = |labelled: bool| self.files.iter().find(|f| !f.done && (!labelled || !f.counts.is_empty())).map(|f| f.path.clone());
-        let ready: Vec<String> = self.ready().iter().map(|c| c.name.clone()).collect();
-        match decide(true, None, ready, self.health.more, None) {
-            NextStep::Label => (false, label_hint(&set.classes, &self.health), not_done(true)),
-            NextStep::MarkDone { more } => (false, format!("Mark {} done to train (some are kept aside to test the model).", plural(more, "more image")), not_done(true).or_else(|| not_done(false))),
-            NextStep::Train { classes } => match (self.start_point(), self.since_model()) {
-                (Err(e), _) => (false, format!("Start from: {e}"), None),
-                _ if self.up_to_date() => (false, "Up to date: your model already learned from these done images with these settings.".into(), None),
-                (_, Some(s)) if s.new > 0 => (true, format!("{} since your model.", plural(s.new, "new label")), None),
-                _ => (true, format!("Ready to train {}.", classes.join(", ")), None),
+        let installing = self.running(J::Install).is_some() || matches!(self.env, Some(train::EnvState::Installing));
+        status::status(&Facts {
+            project: self.project.is_some(),
+            classes: self.set.as_ref().map_or(&[], |s| s.classes.as_slice()),
+            health: &self.health,
+            counting: self.scanned.is_none(),
+            ready: self.ready().iter().map(|c| c.name.clone()).collect(),
+            training: self.running(J::Train).map(|j| (j.progress, self.curve.last().map_or(0, |c| c.0), self.epochs)),
+            finding: self.running(J::Detect).map(|j| j.progress),
+            tools: match &self.env {
+                _ if installing => Tools::Installing { then_train: self.train_after },
+                None => Tools::Checking,
+                Some(train::EnvState::Missing) => Tools::Missing,
+                Some(_) => Tools::Ready,
             },
-            _ => (false, String::new(), None), // decide gives only the three above without a model or a job
-        }
+            train_on: self.train_on_version().map(|v| view::pretty(&name_of(&v.path))),
+            start_err: self.start_point().err(),
+            since: self.since_model(),
+            up_to_date: self.up_to_date(),
+            show: not_done(true).or_else(|| not_done(false)),
+            here: self.here,
+        })
     }
 
     // --- actions (all long work on threads) ---------------------------------------
@@ -779,14 +785,15 @@ impl Studio {
         Ok(())
     }
 
-    /// The one next action for the Annotate panel, from the same scan as "Ready?". Cheap every
-    /// frame: rescans in the background (Studio open or not) only when notes, done marks or the
-    /// project changed on disk.
-    pub fn next_step(&mut self, ctx: &egui::Context) -> NextStep {
+    /// The project's one sentence and action (`ai::status`), the same the Train card shows. Cheap
+    /// every frame: rescans in the background (Studio open or not) only when notes, done marks or
+    /// the project changed on disk. `here`: the open folder for Find's sentence; None keeps the
+    /// last one given.
+    pub fn status(&mut self, ctx: &egui::Context, here: Option<Here>) -> Status {
         self.sync(ctx);
-        let working = self.running(J::Train).or(self.running(J::Detect)).map(|j| j.progress);
-        let ready = self.ready().iter().map(|c| c.name.clone()).collect();
-        decide(self.project.is_some(), working, ready, self.health.more, self.since_model())
+        // ponytail: the Studio keeps the panel's last folder; stale only until the panel draws again
+        self.here = here.or(self.here);
+        self.state()
     }
 
     /// Open the Studio on Train (the panel's "Train…").
@@ -932,39 +939,6 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-/// Changes since the in-use model's dataset version (all 0 = that version is unknown here).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Since {
-    /// Labels the version had, and labels of ready classes added since.
-    labels: usize,
-    new: usize,
-    /// Images the version had, and done images added since (with or without defects).
-    images: usize,
-    new_images: usize,
-}
-
-/// `next_step` as a pure function of the scan: project?, running job progress, ready class names,
-/// done images still needed for validation, and what changed since the model in use.
-fn decide(project: bool, working: Option<f32>, ready: Vec<String>, more: usize, model: Option<Since>) -> NextStep {
-    if !project {
-        return NextStep::NoProject;
-    }
-    if let Some(p) = working {
-        return NextStep::Working(p);
-    }
-    let trainable = !ready.is_empty() && more == 0;
-    match model {
-        // ponytail: retrain at +20 % labels (at least 10), or at +20 % done images (at least 5):
-        // reviewed images with only rejected suggestions or no defects are negatives worth
-        // learning. Smaller changes (a moved box) only unlock the Train button.
-        Some(s) if trainable && ((s.new > 0 && s.new * 5 >= s.labels.max(50)) || (s.new_images > 0 && s.new_images * 5 >= s.images.max(25))) => NextStep::Retrain { new: s.new },
-        Some(_) => NextStep::Find,
-        None if ready.is_empty() => NextStep::Label,
-        None if more > 0 => NextStep::MarkDone { more },
-        None => NextStep::Train { classes: ready },
-    }
-}
-
 /// After an import into project `into`: where the model went if not the open project, and
 /// classes `into` lacks.
 fn import_note(meta: &detect::Meta, into: &str, open: Option<&str>, set: Option<&notes::LabelSet>) -> Option<String> {
@@ -1012,19 +986,6 @@ fn result_line(m: &detect::Meta) -> String {
     }
 }
 
-/// The Annotate panel's "Next" while labelling (`notes.rs` `label_hint`), from the Studio's scan:
-/// the class closest to trainable and what it still needs.
-fn label_hint(classes: &[notes::Class], h: &Health) -> String {
-    let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
-    let Some(c) = classes.iter().max_by_key(|c| get(&h.done, &c.id)) else { return "Add the defect classes to label.".into() };
-    let need = MIN_PER_CLASS.saturating_sub(get(&h.done, &c.id));
-    match get(&h.open, &c.id) {
-        o if o >= need => format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name),
-        o if o > 0 => format!("Label {need} more {} to train ({o} of them in images not done yet).", c.name),
-        _ => format!("Label {need} more {} to train.", c.name),
-    }
-}
-
 /// "1 label", "3 labels".
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
@@ -1033,26 +994,6 @@ fn plural(n: usize, word: &str) -> String {
 /// The resolution a size trains a tile at: the nearest it supports (no control of its own).
 fn resolution(arch: &str, tile: u32) -> u32 {
     train::resolutions(arch).into_iter().min_by_key(|r| r.abs_diff(tile)).unwrap_or_else(|| train::valid_resolution(arch, tile))
-}
-
-/// What the user should do next (Annotate panel's "Next" line). PLAN §11.
-#[derive(Clone, Debug, PartialEq)]
-pub enum NextStep {
-    /// No active project: create one.
-    NoProject,
-    /// Keep labelling (no class close to ready yet).
-    Label,
-    /// Labels are enough but the split needs `more` done images for validation.
-    MarkDone { more: usize },
-    /// Ready to train these class names.
-    Train { classes: Vec<String> },
-    /// A model exists and enough changed since its dataset: `new` labels were added (0 = the
-    /// change is reviewed images: rejected suggestions, no-defect images).
-    Retrain { new: usize },
-    /// A model is in use and nothing changed: run it on the folder.
-    Find,
-    /// Training / detection running, progress 0..1.
-    Working(f32),
 }
 
 /// Lowest score detection stores (lower still if the project's confidence slider is lower):
@@ -1103,27 +1044,6 @@ fn dims(p: &Path) -> Option<(u32, u32)> {
         return iiq::read_meta(p).ok().map(|m| (m.width, m.height));
     }
     image::image_dimensions(p).ok()
-}
-
-/// Label totals and the validation check, as an export of the done images would split them.
-fn health(files: &[FileInfo]) -> Health {
-    let mut h = Health::default();
-    let done: Vec<&FileInfo> = files.iter().filter(|f| f.done).collect();
-    for f in files {
-        for (c, n) in &f.counts {
-            let m = if f.done { &mut h.done } else { &mut h.open };
-            *m.entry(c.clone()).or_insert(0) += n;
-        }
-    }
-    let paths: Vec<&Path> = done.iter().map(|f| f.path.as_path()).collect();
-    let val = dataset::Opts::default().val_frac;
-    let split = dataset::split_of(&paths, val);
-    let valid: BTreeSet<&String> = done.iter().zip(&split).filter(|(_, s)| **s == 1).flat_map(|(f, _)| f.counts.keys()).collect();
-    h.more = if done.is_empty() || split.contains(&1) { 0 } else { dataset::done_needed(&paths, val) };
-    if h.more == 0 {
-        h.not_in_valid = h.done.keys().filter(|c| !valid.contains(c)).cloned().collect();
-    }
-    h
 }
 
 /// Background: run `model` over `files` (skipping those done in `skip_done` by their turn),
@@ -1181,7 +1101,7 @@ fn decode(p: &Path) -> Result<iiq::Image, String> {
 /// overlapping (IoU ≥ 0.5) a kept Rect of the same class is dropped: already labelled, or already
 /// rejected. Returns how many suggestions were added.
 fn merge_suggestions(list: &mut Vec<Note>, dets: &[detect::Detection], model: &str, colors: &HashMap<String, [u8; 4]>) -> usize {
-    list.retain(|n| !matches!(n.status, Status::Suggested { .. }));
+    list.retain(|n| !matches!(n.status, notes::Status::Suggested { .. }));
     let mut added = 0;
     for d in dets {
         if list.iter().any(|n| n.kind == Kind::Rect && n.class.as_deref() == Some(d.class.as_str()) && iou(n.pos, d.pos) >= 0.5) {
@@ -1189,7 +1109,7 @@ fn merge_suggestions(list: &mut Vec<Note>, dets: &[detect::Detection], model: &s
         }
         let mut n = Note::new(notes::next_id(list), Kind::Rect, d.pos, colors.get(&d.class).copied().unwrap_or([255, 214, 10, 255]));
         n.class = Some(d.class.clone());
-        n.status = Status::Suggested { model: model.to_string(), score: d.score };
+        n.status = notes::Status::Suggested { model: model.to_string(), score: d.score };
         list.push(n);
         added += 1;
     }
@@ -1231,9 +1151,9 @@ mod tests {
         manual.class = Some("crack".into());
         let mut rejected = Note::new(2, Kind::Rect, [0.5, 0.5, 0.6, 0.6], [0; 4]);
         rejected.class = Some("rust".into());
-        rejected.status = Status::Rejected;
+        rejected.status = notes::Status::Rejected;
         let mut old = Note::new(3, Kind::Rect, [0.7, 0.7, 0.8, 0.8], [0; 4]);
-        old.status = Status::Suggested { model: "old".into(), score: 0.9 };
+        old.status = notes::Status::Suggested { model: "old".into(), score: 0.9 };
         let mut list = vec![manual, rejected, old];
         let det = |class: &str, pos| detect::Detection { class: class.into(), score: 0.8, pos };
         let dets = [
@@ -1245,39 +1165,13 @@ mod tests {
         let colors = HashMap::from([("crack".to_string(), [1, 2, 3, 255])]);
         assert_eq!(merge_suggestions(&mut list, &dets, "m1", &colors), 2);
         assert_eq!(list.len(), 4); // old suggestion replaced
-        assert!(list.iter().all(|n| !matches!(&n.status, Status::Suggested { model, .. } if model == "old")));
-        let new = list.iter().find(|n| n.class.as_deref() == Some("crack") && n.status != Status::Manual).unwrap();
+        assert!(list.iter().all(|n| !matches!(&n.status, notes::Status::Suggested { model, .. } if model == "old")));
+        let new = list.iter().find(|n| n.class.as_deref() == Some("crack") && n.status != notes::Status::Manual).unwrap();
         assert_eq!((new.color, new.id), ([1, 2, 3, 255], 4));
         assert_eq!(stamp("2026-12-06T09:41:07Z"), "20261206-0941");
         assert_eq!(stamp("2026-12-06T09:4é"), "2026-12-06T09:4é"); // no byte-slice panic
         assert_eq!(notes::pending(&list, 0.8), (2, 0));
         assert_eq!(notes::pending(&list, 0.9), (0, 2));
-    }
-
-    #[test]
-    fn next_step_decisions() {
-        use NextStep::*;
-        let rust = || vec!["Rust".to_string()];
-        assert_eq!(decide(false, Some(0.5), rust(), 0, None), NoProject);
-        assert_eq!(decide(true, Some(0.5), rust(), 0, None), Working(0.5));
-        assert_eq!(decide(true, None, vec![], 11, None), Label);
-        assert_eq!(decide(true, None, rust(), 11, None), MarkDone { more: 11 });
-        assert_eq!(decide(true, None, rust(), 0, None), Train { classes: rust() });
-        let s = |labels, new| Some(Since { labels, new, images: 100, new_images: 0 });
-        // a model in use: Find until enough new labels (>= 20 %, at least 10) to be worth retraining
-        assert_eq!(decide(true, None, rust(), 0, s(400, 79)), Find);
-        assert_eq!(decide(true, None, rust(), 0, s(400, 80)), Retrain { new: 80 });
-        assert_eq!(decide(true, None, rust(), 0, s(20, 9)), Find);
-        assert_eq!(decide(true, None, rust(), 0, s(20, 10)), Retrain { new: 10 });
-        assert_eq!(decide(true, None, rust(), 0, Some(Since::default())), Find); // dataset unknown (imported)
-        assert_eq!(decide(true, None, rust(), 3, s(100, 50)), Find); // can't train right now
-        assert_eq!(decide(true, None, vec![], 0, s(100, 50)), Find);
-        // reviewed images without new labels (rejected suggestions, no defects): +20 %, at least 5
-        let neg = |images, new_images| Some(Since { labels: 400, new: 0, images, new_images });
-        assert_eq!(decide(true, None, rust(), 0, neg(100, 19)), Find);
-        assert_eq!(decide(true, None, rust(), 0, neg(100, 20)), Retrain { new: 0 });
-        assert_eq!(decide(true, None, rust(), 0, neg(14, 4)), Find);
-        assert_eq!(decide(true, None, rust(), 0, neg(14, 5)), Retrain { new: 0 });
     }
 
     #[test]
@@ -1314,16 +1208,4 @@ mod tests {
         assert_eq!(resolution("rfdetr-n", 640), 640);
     }
 
-    #[test]
-    fn label_hints() {
-        let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
-        let mut h = Health::default();
-        assert_eq!(label_hint(&[], &h), "Add the defect classes to label.");
-        h.done.insert("rust".into(), 70);
-        assert_eq!(label_hint(&[c("nest"), c("rust")], &h), "Label 30 more rust to train.");
-        h.open.insert("rust".into(), 5);
-        assert_eq!(label_hint(&[c("rust")], &h), "Label 30 more rust to train (5 of them in images not done yet).");
-        h.open.insert("rust".into(), 32);
-        assert_eq!(label_hint(&[c("rust")], &h), "Mark images done: 32 labels of rust wait in images not done yet.");
-    }
 }

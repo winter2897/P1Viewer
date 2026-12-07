@@ -414,7 +414,7 @@ impl Studio {
     /// (or installing): needs no project or labels. When only the tools block Train, the Train
     /// card's "Install tools & train" does both instead.
     fn install_card(&mut self, ui: &mut Ui) {
-        let missing = matches!(self.env, Some(train::EnvState::Missing)) && !self.train_line().0;
+        let missing = matches!(self.env, Some(train::EnvState::Missing)) && !self.can_train();
         if !missing && self.running(J::Install).is_none() {
             return;
         }
@@ -443,23 +443,21 @@ impl Studio {
         }
     }
 
-    /// The page's state card: one button (blue only when it can run), the page's one sentence
-    /// with Show or Open Annotate when that helps, and the last run's result.
+    /// The page's state card: one button (blue only when it can run), the project's one sentence
+    /// (`status`, as the Annotate panel says it) with Show or Open Annotate when that helps, and
+    /// the last run's result.
     fn train_card(&mut self, ui: &mut Ui) -> Option<PathBuf> {
-        let (can, line, file) = self.train_line();
-        let no_classes = self.set.as_ref().is_some_and(|s| s.classes.is_empty());
+        let st = self.state();
+        let can = self.can_train();
+        let no_classes = st.action == Action::AddClasses;
+        let file = match &st.action {
+            Action::ShowImage(p) => Some(p.clone()),
+            _ => None,
+        };
         let installing = self.running(J::Install).is_some() || matches!(self.env, Some(train::EnvState::Installing));
         let install_first = can && !installing && matches!(self.env, Some(train::EnvState::Missing));
-        let (blocked, line) = match &self.env {
-            _ if !can => (Some(line.clone()), line),
-            _ if installing => {
-                let s = if self.train_after { "Training starts when the training tools are installed." } else { "Installing the training tools…" };
-                (Some(s.to_string()), s.to_string())
-            }
-            None => (Some("Checking the training tools…".to_string()), "Checking the training tools…".to_string()),
-            _ if install_first => (None, format!("{line} The training tools install first ({}).", train::INSTALL_SIZE)),
-            _ => (None, line),
-        };
+        let line = st.extra.as_ref().map_or(st.sentence.clone(), |e| format!("{} {e}", st.sentence));
+        let blocked = (!can || !matches!(self.env, Some(train::EnvState::Ready { .. }))).then(|| line.clone());
         let (mut start, mut stop, mut go, mut annotate) = (false, false, None, false);
         ui.add_space(14.0);
         kit::group(ui, |ui| {

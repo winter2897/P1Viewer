@@ -5,6 +5,7 @@
 
 use crate::adjust;
 use crate::app::{glass, semibold, BLUE, GLASS};
+use crate::ai::duration;
 use crate::canvas;
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
@@ -956,7 +957,7 @@ impl Notes {
                     self.suggest_ui(ui, ai, folder);
                     self.export_ui(ui, folder);
                 });
-                self.next_ui(ui, ai, folder, counts.as_ref());
+                self.next_ui(ui, ai, folder);
             });
         });
         focus.or(jump)
@@ -1584,62 +1585,51 @@ impl Notes {
         self.warm |= self.suggest_err.is_none();
     }
 
-    /// "Next": the one next action (`Studio::next_step`) with its numbers, and a button when there
-    /// is one (the folder's done progress is the filter bar's).
-    fn next_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf], counts: Option<&Counts>) {
-        use crate::ai::NextStep as N;
+    /// "Next": the project's one sentence and action (`Studio::status`, the Train card says the
+    /// same), and a button when the panel has one (the folder's done progress is the filter bar's).
+    fn next_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
+        use crate::ai::Action as A;
         let ctx = ui.ctx().clone();
         section(ui, "Next");
         let project = self.project().map(str::to_owned);
-        let step = match ai.next_step(&ctx) {
-            _ if project.is_none() => N::NoProject,
-            N::NoProject => N::Label, // the Studio hasn't loaded the panel's project yet
-            s => s,
+        let todo = project.as_ref().map_or(0, |p| folder.iter().filter(|f| !self.is_done(p, f)).count());
+        let secs = FIND_SECS.0 * todo as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
+        let st = ai.status(&ctx, Some(crate::ai::Here { todo, secs }));
+        // the Studio hasn't loaded the panel's project (or its removal) yet: say nothing for that frame
+        let st = if (st.action == A::NewProject) == project.is_none() { st } else { crate::ai::Status::default() };
+        if st.progress.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        let button = match st.action {
+            A::NewProject => Some("New project…"),
+            A::AddClasses => Some("Add classes"),
+            A::Train | A::InstallAndTrain => Some("Train…"),
+            A::TrainAgain => Some("Train again…"),
+            A::Find => Some("Find defects"),
+            A::Stop if ai.suggest_progress().is_none() => Some("Show"), // training
+            _ => None,
         };
-        let (text, button) = match &step {
-            N::NoProject => ("Create a project with the defect classes to find.".to_string(), Some("New project…")),
-            N::Label => (self.label_hint(counts), None),
-            N::MarkDone { more } => (format!("Mark {} done to train (some are kept aside to check the model).", plural(*more, "more image")), None),
-            N::Train { classes } => (format!("Ready to train {}.", classes.join(", ")), Some("Train…")),
-            N::Retrain { new } => (format!("{} since your model.", plural(*new, "new label")), Some("Retrain")),
-            N::Find if folder.iter().all(|f| project.as_ref().is_some_and(|p| self.is_done(p, f))) => ("Every image here is done. Open the next flight to find defects.".into(), None),
-            N::Find => ("Model ready: find defects in the images not done here.".into(), Some("Find defects")),
-            N::Working(p) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                let what = if ai.suggest_progress().is_some() { "Finding defects" } else { "Training" };
-                (format!("{what}… {:.0}%", p * 100.0), (what == "Training").then_some("Show"))
-            }
-        };
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, NEXT_H - 34.0), Sense::hover());
+        let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, NEXT_H - 34.0), Sense::hover());
         let bw = button.map_or(0.0, |b| ui.painter().layout_no_wrap(b.into(), semibold(12.0), Color32::WHITE).size().x + 34.0);
-        let mut job = egui::text::LayoutJob::simple(text, FontId::proportional(11.5), Color32::from_gray(225), r.width() - 2.0 * PAD - bw);
+        let mut job = egui::text::LayoutJob::simple(st.sentence.clone(), FontId::proportional(11.5), Color32::from_gray(225), r.width() - 2.0 * PAD - bw);
         job.wrap.max_rows = 2;
         let g = ui.painter().layout_job(job);
         ui.painter().galley(pos2(r.left() + PAD, r.center().y - g.size().y / 2.0 - 1.0), g, Color32::WHITE);
+        if let Some(e) = &st.extra {
+            resp.on_hover_text(e);
+        }
         if let Some(b) = button {
             let br = Rect::from_min_max(pos2(r.right() - PAD - bw + 8.0, r.center().y - 13.0), pos2(r.right() - PAD, r.center().y + 13.0));
             let resp = pill(ui, br, b, BLUE, true);
-            match step {
-                N::NoProject => self.new_project_menu(&resp),
-                N::Find if resp.clicked() => self.find_here(&ctx, ai, folder),
+            match st.action {
+                A::NewProject => self.new_project_menu(&resp),
+                A::AddClasses if resp.clicked() => self.labels = true,
+                A::Find if resp.clicked() => self.find_here(&ctx, ai, folder),
                 _ if resp.clicked() => ai.open_train(&ctx),
                 _ => {}
             }
         }
         ui.add_space(4.0);
-    }
-
-    /// Next while labelling: the class closest to ready, with what it still needs.
-    fn label_hint(&self, counts: Option<&Counts>) -> String {
-        let (Some(set), Some([ready, open])) = (&self.set, counts) else { return String::new() };
-        let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
-        let Some(c) = set.classes.iter().max_by_key(|c| get(ready, &c.id)) else { return "Add the defect classes to label (pencil above).".into() };
-        let need = notes::MIN_PER_CLASS.saturating_sub(get(ready, &c.id));
-        match get(open, &c.id) {
-            o if o >= need => format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name),
-            o if o > 0 => format!("Label {need} more {} to train ({o} of them in images not done yet).", c.name),
-            _ => format!("Label {need} more {} to train.", c.name),
-        }
     }
 
     /// Notes of this image (click = centre and zoom on it).
@@ -1774,15 +1764,6 @@ fn plural(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-/// "45 s", "13 min", "2 h 5 min".
-fn duration(secs: f32) -> String {
-    let m = (secs / 60.0).ceil() as u32;
-    match secs {
-        s if s < 60.0 => format!("{:.0} s", s.ceil()),
-        _ if m < 60 => format!("{m} min"),
-        _ => format!("{} h {} min", m / 60, m % 60),
-    }
-}
 
 /// Model file stem "20261207-0910" -> "7 Dec, 09:10"; other names as they are.
 // ponytail: same format as ai/view.rs's `pretty` (private there)
