@@ -155,17 +155,21 @@ pub struct Notes {
     done: Option<(String, HashMap<PathBuf, bool>)>,
     /// A detection ran this session (the model load is cheaper after the first).
     warm: bool,
+    /// Notes export running on its thread: its result toast.
+    exporting: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (show, _, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[7].1)); // white: red is the first class colour
+        // old builds stored (show, unused, colour)
+        let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
+        let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: String::new(), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: String::new(), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false, exporting: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
-        ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), (self.show, false, self.color)));
+        ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), (self.show, self.color)));
     }
 
     /// The canvas must not pan with this press (it belongs to a note; in Label mode a drag draws unless Space is held).
@@ -200,17 +204,39 @@ impl Notes {
     }
 
     pub fn take_toast(&mut self) -> Option<String> {
+        if let Some(rx) = &self.exporting {
+            match rx.try_recv() {
+                Ok(t) => self.toast = Some(t),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.toast = Some("Notes export failed".into()),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return self.toast.take(),
+            }
+            self.exporting = None;
+        }
         self.toast.take()
     }
 
-    /// `p`'s notes were rewritten on disk (AI Studio detection): drop the stale copy so the
-    /// next frame reloads it and a later save can't overwrite the new suggestions.
+    /// `p`'s notes were rewritten on disk (AI Studio detection, D's auto-reject): drop the stale
+    /// copy so a later save can't overwrite the new suggestions. The open image reloads in place:
+    /// selection, popover and undo stay (edits are saved as they happen, so disk has them).
     // ponytail: an edit saved in the same frame as the detector's write can still lose one side; a per-file lock if that ever bites.
+    // ponytail: undo steps keep their pre-detection copy, so undoing past this drops the new suggestions; merge snapshots if that bites.
     pub fn invalidate(&mut self, p: &Path) {
         self.cache.remove(p);
-        if self.path.as_deref() == Some(p) {
-            self.path = None;
+        if self.path.as_deref() != Some(p) {
+            return;
         }
+        self.list = notes::load(p);
+        self.saved = self.list.clone();
+        self.cache.insert(p.to_path_buf(), self.list.clone());
+        let has = |id: u64| self.list.iter().any(|n| n.id == id);
+        let (sel, edit) = (self.sel.is_some_and(has), self.edit.as_ref().is_some_and(|e| has(e.id)));
+        if !sel {
+            self.sel = None;
+        }
+        if !edit {
+            self.edit = None;
+        }
+        self.press = None; // a drag in progress moved the old copy
     }
 
     fn sync(&mut self, path: &Path) {
@@ -311,7 +337,7 @@ impl Notes {
     }
 
     /// The project's one confidence threshold (panel slider; `LabelSet.min_score`, None = 50 %).
-    fn min_score(&self) -> f32 {
+    pub fn min_score(&self) -> f32 {
         self.set.as_ref().and_then(|s| s.min_score).unwrap_or(0.5)
     }
 
@@ -456,6 +482,7 @@ impl Notes {
 
     /// Call after the image is drawn. `size` = image size the `view` refers to
     /// (full RAW px), `adj` = live adjustments (geometry).
+    #[allow(clippy::too_many_arguments)] // ponytail: the canvas's frame (rect, size, view, adj, path) from app.rs; a struct when it grows
     pub fn canvas(&mut self, ui: &mut Ui, resp: &egui::Response, rect: Rect, size: Vec2, view: View, adj: &Adjustments, path: &Path) {
         self.sync(path);
         let fr = Frame { rect, size, view, adj: adj.clone() };
@@ -910,9 +937,9 @@ impl Notes {
                 // Next stays in view under the scrolling part
                 egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h - 44.0 - NEXT_H).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    self.project_ui(ui);
+                    self.project_ui(ui, ai.busy());
                     if self.labels {
-                        self.labels_ui(ui);
+                        self.labels_ui(ui, ai.busy());
                     } else {
                         self.classes_ui(ui, counts.as_ref());
                     }
@@ -958,14 +985,15 @@ impl Notes {
         egui::Popup::menu(&resp).show(|ui| {
             for (label, ext) in [("As Excel (.xlsx)…", "xlsx"), ("As CSV…", "csv"), ("As JSON…", "json")] {
                 if ui.button(label).clicked() {
-                    self.export(folder, ext);
+                    self.export(ui.ctx(), folder, ext);
                 }
             }
         });
     }
 
     /// Project: [name ⇅] + (like Presets), pencil = edit classes.
-    fn project_ui(&mut self, ui: &mut Ui) {
+    /// `busy`: a training / detection / pack job may be using the project's folders, so no rename.
+    fn project_ui(&mut self, ui: &mut Ui, busy: bool) {
         let bar = section(ui, "Project");
         // edit mode ends with the Classes' Done
         if self.set.is_some() && !self.labels && adjust::icon_button(ui, Rect::from_center_size(pos2(bar.right() - PAD - 10.0, bar.center().y), vec2(24.0, 24.0)), ph::PENCIL_SIMPLE, "Edit project: name, classes, delete").clicked() {
@@ -979,11 +1007,15 @@ impl Notes {
         }
         if let (true, Some(old)) = (self.labels, cur.clone()) {
             // edit mode: the name is a text field, renamed on Enter / leaving it
+            if busy {
+                self.rename = None;
+            }
             let buf = self.rename.get_or_insert_with(|| old.clone());
             ui.painter().rect_filled(field, 6.0, Color32::from_black_alpha(60));
-            let te = ui.put(field, egui::TextEdit::singleline(buf).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(10, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0))).on_hover_text("Project name");
+            let te = ui.put(field, egui::TextEdit::singleline(buf).interactive(!busy).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(10, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0)));
+            let te = te.on_hover_text(if busy { BUSY } else { "Project name" });
             let new = buf.trim().to_string();
-            if te.lost_focus() && new != old {
+            if te.lost_focus() && new != old && !busy {
                 self.rename_project(&old, &new);
             }
             return;
@@ -1016,31 +1048,52 @@ impl Notes {
         }
     }
 
-    /// Rename the active project, and the model / dataset folders named after it.
+    /// Rename the active project, and the model / dataset folders named after it. Folders move
+    /// first (and back if the project file can't follow); on any error the panel reloads the
+    /// project from disk, so a later class edit can't recreate the old name.
     fn rename_project(&mut self, old: &str, new: &str) {
-        let res = notes::rename_project(old, new).and_then(|_| {
-            let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), crate::ai::datasets_dir(n)];
-            for (a, b) in dirs(old).into_iter().zip(dirs(new)) {
-                if a.exists() && !b.exists() {
-                    std::fs::rename(a, b)?;
+        self.rename = None;
+        if taken(new, Some(old)) {
+            self.toast = Some(format!("A project named {new} already exists"));
+            return;
+        }
+        let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), crate::ai::datasets_dir(n)];
+        let mut moved = Vec::new();
+        let mut res = Ok(());
+        for (a, b) in dirs(old).into_iter().zip(dirs(new)) {
+            if a.exists() && !b.exists() {
+                if let Err(e) = std::fs::rename(&a, &b) {
+                    res = Err(e);
+                    break;
                 }
+                moved.push((a, b));
             }
-            notes::load_project(new)
-        });
-        match res {
+        }
+        match res.and_then(|_| notes::rename_project(old, new)).and_then(|_| notes::load_project(new)) {
             Ok(s) => {
                 self.set = Some(s);
                 self.toast = Some(format!("Renamed to {new}"));
             }
             Err(e) => {
-                self.rename = Some(old.to_string());
+                // the name the project file has now wins; the folders follow it
+                let now = if notes::list_projects().iter().any(|n| n == new) { new } else { old };
+                if now == old {
+                    for (a, b) in moved.iter().rev() {
+                        let _ = std::fs::rename(b, a);
+                    }
+                }
+                self.set = notes::load_project(now).ok();
+                if self.set.is_some() {
+                    let _ = notes::set_active_project(now);
+                }
                 self.toast = Some(format!("Could not rename: {e}"));
             }
         }
     }
 
-    /// Move the project, its models and dataset versions to the Trash; with `labels`, also its
-    /// boxes on the images (their notes files are copied to a "Labels of …" folder in the Trash).
+    /// Move the project, its models and dataset versions to the Trash and drop its done marks;
+    /// with `labels`, also its boxes on the images (their notes files are copied to a
+    /// "Labels of …" folder in the Trash).
     fn delete_project(&mut self, name: &str, labels: bool) {
         let backup = iiq::user_dir(false).join(format!("Labels of {}", train::dir_name(name)));
         if labels {
@@ -1049,7 +1102,12 @@ impl Notes {
                 return;
             }
             (self.cache, self.path) = (HashMap::new(), None); // reload the open image
+        } else if let Err(e) = notes::forget_done(name) {
+            // a later project of the same name must not inherit the done marks
+            self.toast = Some(format!("Could not delete the done marks: {e}"));
+            return;
         }
+        self.done = None;
         let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), crate::ai::datasets_dir(name), backup].into_iter().filter(|p| p.exists()).collect();
         match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
             Ok(()) => {
@@ -1081,7 +1139,7 @@ impl Notes {
             }
         });
         if let Some(name) = create {
-            if notes::list_projects().contains(&name) {
+            if taken(&name, None) {
                 self.toast = Some(format!("A project named {name} already exists"));
                 return;
             }
@@ -1098,7 +1156,7 @@ impl Notes {
     }
 
     /// Label-set editor: colour, name, 1-key shortcut, delete; add class.
-    fn labels_ui(&mut self, ui: &mut Ui) {
+    fn labels_ui(&mut self, ui: &mut Ui, busy: bool) {
         let Some(set) = &mut self.set else { return };
         let bar = section(ui, "Classes");
         if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Done", BLUE, true).clicked() {
@@ -1175,7 +1233,12 @@ impl Notes {
         let name = set.name.clone();
         let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::click());
         let mut delete = false;
-        if let Some((boxes, images, mut labels)) = self.del_confirm {
+        if busy {
+            self.del_confirm = None;
+            ui.painter().text(pos2(r.left() + PAD + 9.0, r.center().y), Align2::CENTER_CENTER, ph::TRASH, FontId::proportional(13.0), DIM);
+            ui.painter().text(pos2(r.left() + PAD + 26.0, r.center().y), Align2::LEFT_CENTER, "Delete project…", semibold(12.0), DIM);
+            resp.on_hover_text(BUSY);
+        } else if let Some((boxes, images, mut labels)) = self.del_confirm {
             ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Move to the Trash?", FontId::proportional(11.5), DIM);
             delete = pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 128.0, r.top() + 4.0), pos2(r.right() - PAD - 66.0, r.bottom() - 4.0)), "Delete", red, true).clicked();
             if pill(ui, Rect::from_min_max(pos2(r.right() - PAD - 60.0, r.top() + 4.0), pos2(r.right() - PAD, r.bottom() - 4.0)), "Cancel", Color32::from_white_alpha(28), true).clicked() {
@@ -1187,7 +1250,7 @@ impl Notes {
                     switch(ui, &mut labels, &format!("Also delete its {boxes} labels in {images} images"));
                 })
                 .response
-                .on_hover_text("A copy goes to the Trash too. Pins and note boxes stay.");
+                .on_hover_text("Their notes files are copied to a \"Labels of …\" folder in the Trash (put back by hand). Pins and note boxes stay.");
                 if let Some(c) = &mut self.del_confirm {
                     c.2 = labels;
                 }
@@ -1201,7 +1264,7 @@ impl Notes {
             let resp = resp.on_hover_text("Moves the project, its models and dataset versions to the Trash");
             if resp.clicked() {
                 let (boxes, images) = notes::strip_project(&name, None).unwrap_or_default();
-                self.del_confirm = Some((boxes, images, true));
+                self.del_confirm = Some((boxes, images, false));
             }
         }
         if changed {
@@ -1598,7 +1661,9 @@ impl Notes {
         Some((s, fr.rect.center() - at.to_screen(c)?))
     }
 
-    fn export(&mut self, folder: &[PathBuf], ext: &str) {
+    /// Save dialog, then the export on a thread (it reads every image's metadata): "Exporting…",
+    /// then the result toast (`take_toast`).
+    fn export(&mut self, ctx: &egui::Context, folder: &[PathBuf], ext: &str) {
         let dir = folder.first().and_then(|f| f.parent());
         let stem = dir.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "notes".into());
         let kind = if ext == "xlsx" { "Excel".to_string() } else { ext.to_uppercase() };
@@ -1606,14 +1671,29 @@ impl Notes {
         if let Some(d) = dir {
             dlg = dlg.set_directory(d);
         }
-        if let Some(out) = dlg.save_file() {
-            self.toast = Some(match notes::export(folder, &out, self.set.as_ref()) {
+        let Some(out) = dlg.save_file() else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (folder, set, ctx) = (folder.to_vec(), self.set.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(match notes::export(&folder, &out, set.as_ref()) {
                 Ok(n) => format!("Exported {n} notes to {}", out.display()),
                 Err(e) => format!("Notes export failed: {e}"),
             });
-        }
+            ctx.request_repaint();
+        });
+        self.exporting = Some(rx);
+        self.toast = Some("Exporting notes…".into());
     }
 
+}
+
+/// Hover reason on rename / delete while `Studio::busy`.
+const BUSY: &str = "Wait for training / detection to finish";
+
+/// A project other than `except` already has this name, ignoring case (the file system does).
+fn taken(name: &str, except: Option<&str>) -> bool {
+    let low = name.trim().to_lowercase();
+    notes::list_projects().iter().any(|n| Some(n.as_str()) != except && n.to_lowercase() == low)
 }
 
 // --- drawing -----------------------------------------------------------------
@@ -2032,6 +2112,26 @@ mod tests {
         assert_eq!(r.notes.sel, Some(r.notes.list[0].id));
         r.key(Key::Backspace);
         assert_eq!(r.notes.list.len(), 1);
+        r.notes.list.clear();
+        r.notes.save(); // removes the test's notes file
+    }
+
+    #[test]
+    fn invalidate_keeps_selection_and_undo() {
+        // detection rewrote the open image: reload in place, keep what the user had open
+        let img = "/nonexistent/notes-invalidate-test.IIQ";
+        let mut r = rig(img);
+        (r.notes.set, r.notes.label) = (None, true);
+        r.notes.list.clear();
+        r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0)); // pin, popover open
+        let (id, undo) = (r.notes.list[0].id, r.notes.undo.len());
+        assert!(undo > 0 && r.notes.edit.is_some());
+        let mut disk = notes::load(std::path::Path::new(img));
+        disk.push(notes::Note { status: notes::Status::Suggested { model: "m".into(), score: 0.9 }, ..notes::Note::new(id + 1, notes::Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) });
+        notes::save(std::path::Path::new(img), &disk).unwrap();
+        r.notes.invalidate(std::path::Path::new(img));
+        assert_eq!(r.notes.list.len(), 2);
+        assert_eq!((r.notes.edit.as_ref().map(|e| e.id), r.notes.undo.len(), r.notes.saved.len()), (Some(id), undo, 2));
         r.notes.list.clear();
         r.notes.save(); // removes the test's notes file
     }

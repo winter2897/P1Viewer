@@ -84,28 +84,24 @@ fn full_cap() -> usize {
 struct St {
     done: bool,
     labels: usize,
+    /// Pending suggestions the project's slider shows (`pending` at its `min_score`).
     suggested: usize,
     /// Annotations by kind (badges outside a project): not rejected, not pending.
     boxes: usize,
     pins: usize,
 }
 
-fn label_state(p: &Path, project: Option<&str>) -> St {
+fn label_state(p: &Path, project: Option<&str>, min: f32) -> St {
     // ponytail: two reads of the same small JSON (no notes API returns notes + done marks together)
     let list = ::notes::load(p);
     let live = || list.iter().filter(|n| n.status == ::notes::Status::Manual);
     St {
         done: project.is_some_and(|pr| ::notes::is_done(p, pr)),
         labels: list.iter().filter(|n| n.is_label()).count(),
-        suggested: list.iter().filter(|n| matches!(n.status, ::notes::Status::Suggested { .. })).count(),
+        suggested: pending(&list, min),
         boxes: live().filter(|n| n.kind != ::notes::Kind::Pin).count(),
         pins: live().filter(|n| n.kind == ::notes::Kind::Pin).count(),
     }
-}
-
-/// The project's confidence slider (`LabelSet.min_score`, None = 0.5).
-fn min_score(project: Option<&str>) -> f32 {
-    project.and_then(|p| ::notes::load_project(p).ok()).and_then(|s| s.min_score).unwrap_or(0.5)
 }
 
 /// Pending suggestions the slider shows (score >= `min`).
@@ -177,6 +173,8 @@ struct Flow {
     filter: Filter,
     /// (folder, project, file count) the statuses belong to.
     key: Option<(Option<PathBuf>, Option<String>, usize)>,
+    /// Confidence threshold `St::suggested` was counted at (a change rescans, keeping the old counts meanwhile).
+    min: f32,
     /// Scan generation: results of an older folder / project are dropped.
     gen: u64,
     tx: std::sync::mpsc::Sender<Scan>,
@@ -294,7 +292,7 @@ impl App {
             ai: crate::ai::Studio::new(&cc.egui_ctx),
             flow: {
                 let (tx, rx) = std::sync::mpsc::channel();
-                Flow { st: HashMap::new(), filter: Filter::All, key: None, gen: 0, tx, rx, jump: false }
+                Flow { st: HashMap::new(), filter: Filter::All, key: None, min: 0.5, gen: 0, tx, rx, jump: false }
             },
         };
         if let Some(p) = arg {
@@ -389,10 +387,10 @@ impl App {
     }
 
     fn scan(&self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        let (tx, gen, project, ctx) = (self.flow.tx.clone(), self.flow.gen, self.notes.project().map(str::to_owned), ctx.clone());
+        let (tx, gen, project, min, ctx) = (self.flow.tx.clone(), self.flow.gen, self.notes.project().map(str::to_owned), self.notes.min_score(), ctx.clone());
         std::thread::spawn(move || {
             let v = files.into_iter().map(|p| {
-                let s = label_state(&p, project.as_deref());
+                let s = label_state(&p, project.as_deref(), min);
                 (p, s)
             }).collect();
             let _ = tx.send((gen, v));
@@ -412,6 +410,12 @@ impl App {
             self.flow.key = Some(key);
             self.flow.gen += 1;
             self.flow.st.clear();
+            self.flow.min = self.notes.min_score();
+            self.scan(ctx, self.files.clone());
+        } else if self.flow.min != self.notes.min_score() {
+            // ponytail: rescans the folder per slider step (two small reads per image); cache the scores if a big folder lags
+            self.flow.gen += 1;
+            self.flow.min = self.notes.min_score();
             self.scan(ctx, self.files.clone());
         }
         if self.flow.jump && self.scanned() {
@@ -439,7 +443,7 @@ impl App {
         let done = !::notes::is_done(&p, &project);
         if done {
             let mut list = ::notes::load(&p);
-            let min = if reject_shown { f32::INFINITY } else { min_score(Some(&project)) };
+            let min = if reject_shown { f32::INFINITY } else { self.notes.min_score() };
             let n = pending(&list, min);
             if n > 0 {
                 self.confirm_done = Some((p, n));
@@ -461,7 +465,7 @@ impl App {
             self.toast(format!("Could not save the done mark: {e}"));
             return;
         }
-        let s = label_state(&p, Some(&project));
+        let s = label_state(&p, Some(&project), self.notes.min_score());
         self.flow.st.insert(p, s);
         if !done {
             self.toast("Back to To label");
@@ -853,7 +857,7 @@ impl App {
         }
         // S after this image's last shown suggestion: next image with suggestions (else notes.rs's in-image S)
         let s = self.notes.label && !self.grid && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::S));
-        if s && self.current().is_some_and(|p| pending(&::notes::load(p), min_score(self.notes.project())) == 0) {
+        if s && self.current().is_some_and(|p| pending(&::notes::load(p), self.notes.min_score()) == 0) {
             k(Modifiers::NONE, Key::S);
             match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
                 Some(i) => self.go(i),
@@ -1872,7 +1876,7 @@ impl eframe::App for App {
         }
         if edited {
             if let Some(p) = self.current().cloned() {
-                let s = label_state(&p, self.notes.project());
+                let s = label_state(&p, self.notes.project(), self.notes.min_score());
                 self.flow.st.insert(p, s);
             }
         }
