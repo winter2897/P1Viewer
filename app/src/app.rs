@@ -1234,7 +1234,7 @@ impl App {
                     if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Label: draw defect boxes (L) · D: done").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::BRAIN, self.ai.open, "AI Studio (A)").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.open, "AI Studio (A)").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });

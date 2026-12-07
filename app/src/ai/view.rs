@@ -103,7 +103,7 @@ impl Studio {
         let width = ui.available_width();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(RichText::new(ph::BRAIN).size(19.0).color(BLUE));
+            ui.label(RichText::new(ph::SPARKLE).size(19.0).color(BLUE));
             ui.label(RichText::new("AI Studio").font(semibold(14.5)).color(Color32::WHITE));
         });
         ui.add_space(14.0);
