@@ -27,8 +27,8 @@ pub(super) enum J {
 
 pub(super) enum Msg {
     Progress(f32, String),
-    /// (generation, project, files, health)
-    Scan(u64, String, Vec<FileInfo>, Health),
+    /// (generation, the index it read, tiny boxes per image, `Health::fp`)
+    Scan(u64, ProjectIndex, HashMap<PathBuf, usize>, String),
     Env(train::EnvState),
     Versions(Vec<dataset::Version>),
     Train(train::Event),
@@ -123,9 +123,11 @@ impl Studio {
         });
         for m in msgs {
             match m {
-                Msg::Scan(gen, project, files, health) => {
-                    if self.project.as_ref() == Some(&project) {
-                        (self.files, self.health, self.scanned) = (files, health, Some(gen));
+                Msg::Scan(gen, index, tiny, fp) => {
+                    if self.project == index.project {
+                        self.index.merge(index);
+                        (self.tiny, self.scanned) = (tiny, Some(gen));
+                        self.health = Health { fp, ..health(&self.index) };
                     }
                 }
                 Msg::Env(s) => self.env = Some(s),
@@ -176,7 +178,10 @@ impl Studio {
                 Msg::Models(v) => self.models = v,
                 Msg::Progress(..) => unreachable!("handled per job"),
                 Msg::Provider(p) => self.provider = Some(p),
-                Msg::Saved(p) => self.events.push(Event::Touched(p)),
+                Msg::Saved(p) => {
+                    self.update_image(&p);
+                    self.events.push(Event::Touched(p));
+                }
                 Msg::Broken(p, e) => {
                     self.broken.insert(p, e);
                 }
@@ -206,24 +211,40 @@ impl Studio {
         }
     }
 
-    /// Scan the project's folders unless a scan already covers the current generation.
+    /// Scan the project's folders and the open folder into a `ProjectIndex` unless a scan already
+    /// covers the current generation.
     pub(super) fn ensure_scan(&mut self, ctx: &egui::Context) {
-        let Some(project) = self.project.clone() else { return };
         if self.scanned == Some(self.gen) || self.jobs.contains_key(&J::Scan) {
             return;
         }
-        let (gen, folders, full, set, tile) = (self.gen, self.folders(), self.open, self.set.clone(), self.p.tile);
+        self.index.fresh.clear(); // re-reads from now on are newer than this scan
+        let (gen, folders, full, set, tile, folder) = (self.gen, self.folders(), self.open, self.set.clone(), self.p.tile, self.folder.clone());
+        let mut index = ProjectIndex::new(self.project.clone(), self.index.min);
         self.jobs.insert(J::Scan, spawn(ctx, move |tx, _| {
-            let files: Vec<PathBuf> = folders.iter().flat_map(|d| loader::list_dir(d)).collect();
-            let infos: Vec<FileInfo> = files.iter().map(|path| scan_file(path.clone(), &project, full)).collect();
-            let mut h = health(&infos);
+            index.files = folders.iter().flat_map(|d| loader::list_dir(d)).collect();
+            let mut tiny = HashMap::new();
+            for f in index.files.clone() {
+                let s = notes::image_state(&f, index.project(), index.min);
+                if full && !s.labels.is_empty() {
+                    tiny.insert(f.clone(), tiny_boxes(&f));
+                }
+                index.insert(f, s);
+            }
+            for f in folder {
+                if index.get(&f).is_none() {
+                    let s = notes::image_state(&f, index.project(), index.min);
+                    index.insert(f, s); // the open folder, when it isn't one of the project's
+                }
+            }
+            let mut fp = String::new();
             if let Some(set) = set {
                 // Same opts as `start_train`. ponytail: re-reads the done images' notes the scan just
                 // read; hand them over if scans of big projects get slow.
+                let h = health(&index);
                 let classes = set.classes.iter().filter(|c| h.done.get(&c.id).copied().unwrap_or(0) >= MIN_PER_CLASS).map(|c| c.id.clone()).collect();
-                h.fp = dataset::fingerprint(&files, &set, &dataset_opts(tile, classes));
+                fp = dataset::fingerprint(&index.files, &set, &dataset_opts(tile, classes));
             }
-            tx.send(Msg::Scan(gen, project, infos, h));
+            tx.send(Msg::Scan(gen, index, tiny, fp));
         }));
     }
 
@@ -475,19 +496,10 @@ fn unique_dir(root: &Path, stamp: &str) -> PathBuf {
     (1..).map(|i| root.join(if i == 1 { stamp.to_string() } else { format!("{stamp}-{i}") })).find(|p| !p.exists()).unwrap()
 }
 
-/// One image of the scan: done mark, labels, tiny boxes (`full` only: reads image headers).
-fn scan_file(path: PathBuf, project: &str, full: bool) -> FileInfo {
-    let list = notes::load(&path);
-    let labels: Vec<&Note> = list.iter().filter(|n| n.is_label()).collect();
-    let mut counts = BTreeMap::new();
-    for n in &labels {
-        *counts.entry(n.class.clone().unwrap_or_default()).or_insert(0) += 1;
-    }
-    let tiny = match labels.is_empty() || !full {
-        true => 0,
-        false => dims(&path).map_or(0, |(w, h)| labels.iter().filter(|n| ((n.pos[2] - n.pos[0]).abs() * w as f32).min((n.pos[3] - n.pos[1]).abs() * h as f32) < TINY_PX).count()),
-    };
-    FileInfo { done: notes::is_done(&path, project), counts, tiny, path }
+/// Label boxes of one image under `TINY_PX` on a side (reads the image header).
+fn tiny_boxes(path: &Path) -> usize {
+    let list = notes::load(path);
+    dims(path).map_or(0, |(w, h)| list.iter().filter(|n| n.is_label() && ((n.pos[2] - n.pos[0]).abs() * w as f32).min((n.pos[3] - n.pos[1]).abs() * h as f32) < TINY_PX).count())
 }
 
 /// Source pixel size, from the header only.

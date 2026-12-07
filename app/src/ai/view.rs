@@ -160,8 +160,8 @@ impl Studio {
     /// job, the last run's result, then notes that don't block training.
     fn train_section(&mut self, ui: &mut Ui) -> Option<PathBuf> {
         let st = self.state();
-        let done = self.files.iter().filter(|f| f.done).count();
-        let count = (self.set.is_some() && self.scanned.is_some()).then(|| format!("{done} of {} images done", self.files.len()));
+        let done = self.index.project_images().filter(|(_, s)| s.done).count();
+        let count = (self.set.is_some() && self.scanned.is_some()).then(|| format!("{done} of {} images done", self.index.files.len()));
         ui::heading(ui, "Train", |ui| {
             if let Some(c) = count {
                 ui.label(RichText::new(c).size(11.0).color(DIM));
@@ -296,9 +296,9 @@ impl Studio {
             let name = set.class(id).map_or(id.as_str(), |c| c.name.as_str());
             warn.push((ph::WARNING, ORANGE, format!("{name} isn't in any of the images kept aside to test the model, so its quality can't be measured. Label it in more flights."), None));
         }
-        let tiny: usize = self.files.iter().map(|f| f.tiny).sum();
+        let tiny: usize = self.tiny.values().sum();
         if tiny > 0 {
-            let first = self.files.iter().find(|f| f.tiny > 0).map(|f| f.path.clone());
+            let first = self.index.files.iter().find(|f| self.tiny.get(*f).is_some_and(|&n| n > 0)).cloned();
             warn.push((ph::WARNING, ORANGE, format!("{tiny} box{} smaller than {TINY_PX:.0} px: too small to learn. Draw a little larger, or delete.", if tiny == 1 { " is" } else { "es are" }), first));
         }
         let unknown: BTreeSet<&str> = self.health.done.keys().chain(self.health.open.keys()).filter(|k| set.class(k).is_none()).map(|s| s.as_str()).collect();

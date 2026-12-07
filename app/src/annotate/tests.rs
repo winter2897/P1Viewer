@@ -277,15 +277,95 @@ fn slider_everywhere_and_done_counts() {
     assert_eq!(r.notes.hits.len(), 2);
     r.notes.list.clear();
     r.notes.save();
+}
 
-    // class counts = labels in done images (as the Studio counts); the rest is "+N not done yet"
-    let (a, b) = (std::path::PathBuf::from("/nonexistent/rig-count-a.IIQ"), std::path::PathBuf::from("/nonexistent/rig-count-b.IIQ"));
-    let label = |id| Note { class: Some("bird-nest".into()), ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
-    // (seeded caches: loader.rs's test removes the shared temp HOME while tests run in parallel)
-    r.notes.cache.extend([(a.clone(), vec![label(1), label(2)]), (b.clone(), vec![label(1)])]);
-    r.notes.done = Some(("rig-slider".into(), [(a.clone(), true), (b.clone(), false)].into()));
-    let [ready, open] = r.notes.counts("rig-slider", &[a, b]);
-    assert_eq!((ready.get("bird-nest"), open.get("bird-nest")), (Some(&2), Some(&1)));
+/// One `ProjectIndex`: after each edit (re-read as app.rs does after a click / key, or as D does),
+/// the panel's class counts, the Studio's Train card and the filter bar agree, and a full rescan
+/// changes nothing.
+#[test]
+fn panel_studio_and_filter_counts_agree() {
+    use crate::app::flow::{state_of, tally};
+    use std::path::PathBuf;
+    // three empty "images" in a folder of their own; their notes go to the temp HOME, never next to them
+    let dir = std::env::temp_dir().join(format!("p1v-rig-index-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| dir.join(format!("{n}.IIQ"))).collect();
+    for f in &files {
+        std::fs::write(f, b"").unwrap();
+    }
+    let mut r = rig(Box::leak(files[0].to_string_lossy().into_owned().into_boxed_str()));
+    let (a, c) = (files[0].clone(), files[2].clone());
+    for f in &files {
+        notes::save(f, &[]).unwrap();
+    }
+    let set = notes::LabelSet { name: "rig-index".into(), classes: notes::power_pole_template().classes, folders: vec![dir.clone()], ..Default::default() };
+    notes::save_project(&set).unwrap();
+    r.notes.open_project("rig-index");
+    r.notes.label = true;
+    let (ctx, min) = (r.ctx.clone(), r.notes.min_score());
+    let mut ai = crate::ai::Studio::new(&ctx);
+    // background scan of the project, as app.rs drives it every frame
+    let settle = |ai: &mut crate::ai::Studio, min: f32| {
+        for _ in 0..2000 {
+            ai.follow(&ctx, Some("rig-index"), min, &files);
+            ai.ui(&ctx, None, None);
+            if !ai.train_counts().2 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the scan never finished");
+    };
+    let agree = |ai: &crate::ai::Studio| {
+        let (studio, done, _) = ai.train_counts();
+        let panel = ai.index().counts(&files);
+        assert_eq!(panel, studio);
+        let flow: Vec<_> = files.iter().map(|f| state_of(ai.index(), Some("rig-index"), f).expect("scanned")).collect();
+        assert_eq!(flow.iter().map(|s| s.labels).sum::<usize>(), panel.iter().flat_map(|m| m.values()).sum::<usize>());
+        assert_eq!(tally(flow.into_iter())[2], done);
+        (panel, done)
+    };
+    settle(&mut ai, min);
+    assert_eq!(agree(&ai), ([Default::default(), Default::default()], 0));
+
+    // draw a box (the first class) on a: a label not done yet
+    let c1 = set.classes[0].id.clone();
+    r.frame(vec![]);
+    r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0));
+    assert!(ai.update_image(&a));
+    assert_eq!(agree(&ai), ([Default::default(), [(c1.clone(), 1)].into()], 0));
+    // a suggestion arrives on a and is accepted (S, Enter): two labels
+    let sugg = Note { class: Some(c1.clone()), status: Status::Suggested { model: "m1".into(), score: 0.9 }, ..Note::new(9, Kind::Rect, [0.6, 0.6, 0.7, 0.7], [0; 4]) };
+    r.notes.list.push(sugg);
+    r.notes.save();
+    assert!(ai.update_image(&a));
+    assert_eq!(flow_suggested(&ai, &a), 1);
+    r.key(Key::S);
+    r.key(Key::Enter);
+    assert!(ai.update_image(&a));
+    assert_eq!(flow_suggested(&ai, &a), 0);
+    assert_eq!(agree(&ai), ([Default::default(), [(c1.clone(), 2)].into()], 0));
+    // D on a; labels written to c by another hand, c marked done too
+    notes::set_done(&a, "rig-index", true).unwrap();
+    assert!(ai.update_image(&a));
+    assert_eq!(agree(&ai), ([[(c1.clone(), 2)].into(), Default::default()], 1));
+    notes::save(&c, &[Note { class: Some(c1.clone()), ..Note::new(1, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) }]).unwrap();
+    notes::set_done(&c, "rig-index", true).unwrap();
+    assert!(ai.update_image(&c));
+    let now = agree(&ai);
+    assert_eq!(now, ([[(c1.clone(), 3)].into(), Default::default()], 2));
+    // a full rescan (a threshold change) finds the same
+    settle(&mut ai, min + 0.01);
+    assert_eq!(agree(&ai), now);
+    for f in &files {
+        let _ = notes::set_done(f, "rig-index", false);
+        notes::save(f, &[]).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn flow_suggested(ai: &crate::ai::Studio, p: &std::path::Path) -> usize {
+    crate::app::flow::state_of(ai.index(), ai.index().project(), p).map_or(0, |s| s.suggested)
 }
 
 #[test]

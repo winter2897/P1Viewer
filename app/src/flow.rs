@@ -1,28 +1,40 @@
-//! Folder flow in Annotate: per-image status (scanned off the UI thread), the filter bar,
+//! Folder flow in Annotate: per-image status (from the Studio's `ProjectIndex`), the filter bar,
 //! thumbnail badges, D / S and the "mark done?" modal.
 
 use super::App;
 use crate::ui::{glass, semibold, BLUE, DIM, GLASS, GREEN};
 use egui::{pos2, vec2, Color32, FontId, Id, Key, Modifiers, Rect, Sense, Ui};
 use egui_phosphor::regular as ph;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Label mode status of one image in the active project (PLAN §10.2).
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(super) struct St {
-    done: bool,
-    labels: usize,
+pub(crate) struct St {
+    pub(crate) done: bool,
+    pub(crate) labels: usize,
     /// Pending suggestions the project's slider shows (`notes::pending` at its `min_score`).
-    suggested: usize,
+    pub(crate) suggested: usize,
     /// Annotations by kind (badges outside a project): not rejected, not pending.
     boxes: usize,
     pins: usize,
 }
 
-pub(super) fn label_state(p: &Path, project: Option<&str>, min: f32) -> St {
-    let s = ::notes::image_state(p, project, min);
-    St { done: s.done, labels: s.labels.values().sum(), suggested: s.pending, boxes: s.boxes, pins: s.pins }
+/// `p`'s status in the index; None until scanned, or while the index is still on another
+/// project than the panel's (`project`).
+pub(crate) fn state_of(index: &crate::ai::ProjectIndex, project: Option<&str>, p: &Path) -> Option<St> {
+    let s = index.get(p).filter(|_| index.project() == project)?;
+    Some(St { done: s.done, labels: s.labels.values().sum(), suggested: s.pending, boxes: s.boxes, pins: s.pins })
+}
+
+/// Images per filter (`Filter::ALL` order) among `files`.
+pub(crate) fn tally(files: impl Iterator<Item = St>) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for s in files {
+        for (c, f) in counts.iter_mut().zip(Filter::ALL) {
+            *c += f.keep(s) as usize;
+        }
+    }
+    counts
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -77,20 +89,9 @@ fn next_todo(vis: &[usize], cur: usize, todo: impl Fn(usize) -> bool) -> Option<
     vis[k..].iter().chain(&vis[..k]).copied().find(|&i| i != cur && todo(i))
 }
 
-type Scan = (u64, Vec<(PathBuf, St)>);
-
-/// Label mode browsing: per-image status (scanned off the UI thread), filter.
+/// Label mode browsing: the filter (per-image status is the Studio's `ProjectIndex`).
 pub(super) struct Flow {
-    pub(super) st: HashMap<PathBuf, St>,
     pub(super) filter: Filter,
-    /// (folder, project, file count) the statuses belong to.
-    pub(super) key: Option<(Option<PathBuf>, Option<String>, usize)>,
-    /// Confidence threshold `St::suggested` was counted at (a change rescans, keeping the old counts meanwhile).
-    pub(super) min: f32,
-    /// Scan generation: results of an older folder / project are dropped.
-    pub(super) gen: u64,
-    pub(super) tx: std::sync::mpsc::Sender<Scan>,
-    pub(super) rx: std::sync::mpsc::Receiver<Scan>,
     /// Go to the first "To do" image once the statuses are in (AI Studio's "Start labelling").
     pub(super) jump: bool,
 }
@@ -102,7 +103,7 @@ impl App {
     // --- label mode: status, filter -------------------------------------------
 
     fn state(&self, i: usize) -> St {
-        self.files.get(i).and_then(|p| self.flow.st.get(p)).copied().unwrap_or_default()
+        self.files.get(i).and_then(|p| state_of(self.ai.index(), self.notes.project(), p)).unwrap_or_default()
     }
 
     /// Annotate mode with a project: filter bar, done marks and status badges (done marks are per project).
@@ -123,38 +124,10 @@ impl App {
         }
     }
 
-    pub(super) fn scan(&self, ctx: &egui::Context, files: Vec<PathBuf>) {
-        let (tx, gen, project, min, ctx) = (self.flow.tx.clone(), self.flow.gen, self.notes.project().map(str::to_owned), self.notes.min_score(), ctx.clone());
-        std::thread::spawn(move || {
-            let v = files.into_iter().map(|p| {
-                let s = label_state(&p, project.as_deref(), min);
-                (p, s)
-            }).collect();
-            let _ = tx.send((gen, v));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Take scan results; rescan when the folder / project changes (both modes: badges need the counts).
+    /// The index follows the open folder, the panel's project and its threshold (rescanning in the
+    /// background when they change; both modes: badges need the counts); then "Start labelling"'s jump.
     pub(super) fn flow_sync(&mut self, ctx: &egui::Context) {
-        while let Ok((gen, v)) = self.flow.rx.try_recv() {
-            if gen == self.flow.gen {
-                self.flow.st.extend(v);
-            }
-        }
-        let key = (self.dir.clone(), self.notes.project().map(str::to_owned), self.files.len());
-        if self.flow.key.as_ref() != Some(&key) {
-            self.flow.key = Some(key);
-            self.flow.gen += 1;
-            self.flow.st.clear();
-            self.flow.min = self.notes.min_score();
-            self.scan(ctx, self.files.clone());
-        } else if self.flow.min != self.notes.min_score() {
-            // ponytail: rescans the folder per slider step (two small reads per image); cache the scores if a big folder lags
-            self.flow.gen += 1;
-            self.flow.min = self.notes.min_score();
-            self.scan(ctx, self.files.clone());
-        }
+        self.ai.follow(ctx, self.notes.project(), self.notes.min_score(), &self.files);
         if self.flow.jump && self.scanned() {
             self.flow.jump = false;
             if let Some(i) = (0..self.files.len()).find(|&i| !self.state(i).done) {
@@ -165,7 +138,7 @@ impl App {
     }
 
     fn scanned(&self) -> bool {
-        !self.files.is_empty() && self.files.iter().all(|f| self.flow.st.contains_key(f))
+        !self.files.is_empty() && self.files.iter().all(|f| state_of(self.ai.index(), self.notes.project(), f).is_some())
     }
 
     /// D: mark / unmark the current image done in the active project; marking moves on to the next
@@ -202,8 +175,8 @@ impl App {
             self.toast(format!("Could not save the done mark: {e}"));
             return;
         }
-        let s = label_state(&p, Some(&project), self.notes.min_score());
-        self.flow.st.insert(p, s);
+        let before = self.ai.status(ctx, None);
+        self.ai.update_image(&p);
         if !done {
             self.after_done = None;
             self.toast("Marked not done");
@@ -211,8 +184,8 @@ impl App {
         }
         let n = (0..self.files.len()).filter(|&i| self.state(i).done).count();
         self.toast(format!("Done · {n} / {} here", self.files.len()));
-        // ponytail: the Studio rescans within ~1 s of the done mark; 4 s covers a slow scan of a big project
-        self.after_done = Some((self.ai.status(ctx, None), ctx.input(|i| i.time) + 4.0));
+        let now = ctx.input(|i| i.time);
+        self.after_done = Some((before, now + 1.0, now + 4.0));
         if let Some(i) = next_todo(&self.visible(), self.idx, |i| !self.state(i).done) {
             self.go(i);
         }
@@ -222,11 +195,14 @@ impl App {
     /// action: "Ready to train …", "Every image here is done. …"; or new numbers while labelling:
     /// "Mark 2 more images done to train."), say it; give up when the wait runs out.
     pub(super) fn say_after_done(&mut self, ctx: &egui::Context) {
-        let Some((old, until)) = self.after_done.take() else { return };
+        let Some((old, from, until)) = self.after_done.take() else { return };
         let new = self.ai.status(ctx, None);
-        if new.sentence == old.sentence {
-            if ctx.input(|i| i.time) < until {
-                self.after_done = Some((old, until));
+        let now = ctx.input(|i| i.time);
+        // ponytail: the D toast stays up 1 s before news replaces it (the lag the old rescan had);
+        // the fingerprint behind "up to date" still waits for the ~1 s background rescan, 4 s covers a big project
+        if new.sentence == old.sentence || now < from {
+            if now < until {
+                self.after_done = Some((old, from, until));
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
             return;
@@ -324,13 +300,7 @@ impl App {
     /// All · To do · Done · Suggestions (with counts) + the folder's done progress (its only copy), Label mode only.
     pub(super) fn filter_bar(&mut self, ui: &mut Ui, band: Rect) {
         ui.painter().rect_filled(band, 0.0, Color32::from_gray(14));
-        let mut counts = [0usize; 4];
-        for i in 0..self.files.len() {
-            let s = self.state(i);
-            for (c, f) in counts.iter_mut().zip(Filter::ALL) {
-                *c += f.keep(s) as usize;
-            }
-        }
+        let counts = tally((0..self.files.len()).map(|i| self.state(i)));
         let scanned = self.scanned();
         let mut pick = None;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(band.shrink2(vec2(10.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));

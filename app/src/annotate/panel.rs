@@ -22,12 +22,8 @@ impl Notes {
         // ponytail: stays above the filmstrip (76) + filter bar (30) that Annotate turns on (app.rs)
         let max_h = (full.bottom() - 116.0 - y).max(140.0);
         self.panel_left = Some(x);
-        // D (app.rs) toggles the open image's done mark: re-read it
-        // ponytail: one small file read per painted frame; an app.rs hook if it ever shows in a profile
-        if let (Some((_, d)), Some(p)) = (&mut self.done, &self.path) {
-            d.remove(p);
-        }
-        let counts = self.set.clone().map(|s| self.project_counts(&s, folder));
+        // the Studio's index (app.rs re-reads the open image into it after every click / key)
+        let counts = self.set.as_ref().map(|_| ai.index().counts(folder));
         let busy = ai.busy();
         egui::Area::new(Id::unique("notes_panel")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(&ctx, |ui| {
             glass(14).show(ui, |ui| {
@@ -128,20 +124,6 @@ impl Notes {
         if let Some(ext) = export {
             self.export(&ctx, folder, ext);
         }
-    }
-
-    /// Labels per class (`Note::is_label`) over `files`: [in done images (what training uses, as
-    /// the Studio counts), in images not done yet]. From the caches.
-    pub(super) fn counts(&mut self, project: &str, files: &[PathBuf]) -> Counts {
-        let mut m = [BTreeMap::new(), BTreeMap::new()];
-        for f in files {
-            let i = if self.is_done(project, f) { 0 } else { 1 };
-            let list = self.cache.entry(f.clone()).or_insert_with(|| notes::load(f));
-            for c in list.iter().filter(|n| n.is_label()).filter_map(|n| n.class.clone()) {
-                *m[i].entry(c).or_insert(0) += 1;
-            }
-        }
-        m
     }
 
     /// Classes: the project's classes (dot, name, key, count in this image, ready = labels in done
@@ -258,20 +240,6 @@ impl Notes {
         resp.on_hover_text(format!("Pins and plain boxes: in the report, not used for training\n{here} in this image")).clicked()
     }
 
-    /// Labels per class over the project's folders and the open folder (cached note files and done marks).
-    // ponytail: the first count reads every image's note file on the UI thread; a background count if projects grow past a few thousand images.
-    fn project_counts(&mut self, set: &LabelSet, folder: &[PathBuf]) -> Counts {
-        let open = folder.first().and_then(|f| f.parent());
-        let key = format!("{}\n{:?}\n{open:?}", set.name, set.folders);
-        if self.proj_files.as_ref().is_none_or(|(k, _)| *k != key) {
-            let mut files: Vec<PathBuf> = set.folders.iter().filter(|d| Some(d.as_path()) != open).flat_map(|d| crate::loader::list_dir(d)).collect();
-            files.extend(folder.iter().cloned());
-            self.proj_files = Some((key, files));
-        }
-        let files = self.proj_files.as_ref().map(|p| p.1.clone()).unwrap_or_default();
-        self.counts(&set.name, &files)
-    }
-
     /// The action bar, pinned at the bottom: the project's one sentence (`Studio::status`; the
     /// Train card says the same), `extra` on hover, a thin bar while training or finding, its one
     /// blue button (`bar_button`), and with a project the dim model line (click = AI Studio).
@@ -279,7 +247,7 @@ impl Notes {
         use crate::ai::Action as A;
         let ctx = ui.ctx().clone();
         let project = self.project().map(str::to_owned);
-        let todo = project.as_ref().map_or(0, |p| folder.iter().filter(|f| !self.is_done(p, f)).count());
+        let todo = project.as_ref().map_or(0, |_| folder.iter().filter(|f| !done(ai, f)).count());
         let secs = FIND_SECS.0 * todo as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
         let st = ai.status(&ctx, Some(crate::ai::Here { todo, secs }));
         // the Studio hasn't loaded the panel's project (or its removal) yet: say nothing for that frame
@@ -347,8 +315,10 @@ impl Notes {
 
     /// Run the model on the open folder's images not done yet (the bar's Find defects).
     fn find_here(&mut self, ctx: &egui::Context, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
-        let Some(project) = self.project().map(str::to_owned) else { return };
-        let files: Vec<PathBuf> = folder.iter().filter(|f| !self.is_done(&project, f)).cloned().collect();
+        if self.project().is_none() {
+            return;
+        }
+        let files: Vec<PathBuf> = folder.iter().filter(|f| !done(ai, f)).cloned().collect();
         self.ran(ai.find(ctx, files));
     }
 
@@ -554,4 +524,9 @@ fn split_pill(ui: &mut Ui, r: Rect, t: &str) -> (egui::Response, egui::Response)
     p.text(m.center(), Align2::CENTER_CENTER, t, semibold(12.0), Color32::WHITE);
     p.text(c.center() - vec2(1.0, 0.0), Align2::CENTER_CENTER, ph::CARET_DOWN, FontId::proportional(11.0), Color32::WHITE);
     (main, caret)
+}
+
+/// `f` is marked done in the active project (the Studio's index; not read yet = not done).
+fn done(ai: &crate::ai::Studio, f: &Path) -> bool {
+    ai.index().get(f).is_some_and(|s| s.done)
 }

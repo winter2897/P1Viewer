@@ -18,7 +18,7 @@ use egui_phosphor::regular as ph;
 use notes::{Kind, LabelSet, Note, Status};
 use pipeline::gpu::View;
 use pipeline::Adjustments;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const PANEL_W: f32 = adjust::WIDTH;
@@ -131,8 +131,6 @@ pub struct Notes {
     press: Option<Press>,
     frame: Option<Frame>,
     hits: Vec<(u64, Hit, Option<Rect>)>,
-    /// Notes per image seen (badges, folder label counts); the current image's is kept in step with `list`.
-    cache: HashMap<PathBuf, Vec<Note>>,
     toast: Option<String>,
     /// Active project's label set.
     set: Option<LabelSet>,
@@ -158,10 +156,6 @@ pub struct Notes {
     hl: Option<u64>,
     /// Space held in Label mode: Some(panned since pressed).
     space: Option<bool>,
-    /// Images of the active project (its folders + the open one), for the class totals.
-    proj_files: Option<(String, Vec<PathBuf>)>,
-    /// Done marks of the active project (project, image -> done), read lazily.
-    done: Option<(String, HashMap<PathBuf, bool>)>,
     /// A detection ran this session (the model load is cheaper after the first).
     warm: bool,
     /// Notes export running on its thread: its result toast.
@@ -178,7 +172,7 @@ impl Notes {
         let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
         let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, proj_files: None, done: None, warm: false, exporting: None, focus_class: false, first_sugg: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, warm: false, exporting: None, focus_class: false, first_sugg: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -234,13 +228,11 @@ impl Notes {
     // ponytail: an edit saved in the same frame as the detector's write can still lose one side; a per-file lock if that ever bites.
     // ponytail: undo steps keep their pre-detection copy, so undoing past this drops the new suggestions; merge snapshots if that bites.
     pub fn invalidate(&mut self, p: &Path) {
-        self.cache.remove(p);
         if self.path.as_deref() != Some(p) {
             return;
         }
         self.list = notes::load(p);
         self.saved = self.list.clone();
-        self.cache.insert(p.to_path_buf(), self.list.clone());
         let has = |id: u64| self.list.iter().any(|n| n.id == id);
         let (sel, edit) = (self.sel.is_some_and(has), self.edit.as_ref().is_some_and(|e| has(e.id)));
         if !sel {
@@ -254,11 +246,7 @@ impl Notes {
 
     fn sync(&mut self, path: &Path) {
         if self.path.as_deref() != Some(path) {
-            if let (Some((_, d)), Some(old)) = (&mut self.done, &self.path) {
-                d.remove(old);
-            }
             self.list = notes::load(path);
-            self.cache.insert(path.to_path_buf(), self.list.clone());
             self.path = Some(path.to_path_buf());
             self.sel = None;
             self.edit = None;
@@ -290,7 +278,6 @@ impl Notes {
 
     fn write(&mut self) {
         let Some(p) = self.path.clone() else { return };
-        self.cache.insert(p.clone(), self.list.clone());
         if let Err(e) = notes::save(&p, &self.list) {
             self.toast = Some(format!("Could not save notes: {e}"));
         }
@@ -372,15 +359,6 @@ impl Notes {
         if let Err(e) = notes::save_project(set) {
             self.toast = Some(format!("Could not save project: {e}"));
         }
-    }
-
-    /// `img` is marked done in `project` (cached; the open image is re-read by `panel`).
-    fn is_done(&mut self, project: &str, img: &Path) -> bool {
-        if self.done.as_ref().is_none_or(|d| d.0 != project) {
-            self.done = Some((project.to_string(), HashMap::new()));
-        }
-        let d = &mut self.done.as_mut().unwrap().1;
-        *d.entry(img.to_path_buf()).or_insert_with(|| notes::is_done(img, project))
     }
 
     /// A label now exists in this image's folder: the project remembers the folder (PLAN §10).

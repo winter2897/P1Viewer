@@ -3,7 +3,7 @@
 //! and AI Studio's Train card both render that sentence verbatim (docs/ux-simplify-ai-annotate.md
 //! §3.3, words from §3.5).
 
-use super::{plural, FileInfo, MIN_PER_CLASS};
+use super::{plural, ProjectIndex, MIN_PER_CLASS};
 use ::{dataset, notes, train};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -250,20 +250,21 @@ fn label_hint(classes: &[notes::Class], h: &Health) -> (String, bool) {
     }
 }
 
-/// Label totals and the validation check, as an export of the done images would split them.
-pub(super) fn health(files: &[FileInfo]) -> Health {
+/// Label totals and the validation check over the project's images, as an export of the done
+/// images would split them (`fp` left empty).
+pub(super) fn health(index: &ProjectIndex) -> Health {
     let mut h = Health::default();
-    let done: Vec<&FileInfo> = files.iter().filter(|f| f.done).collect();
-    for f in files {
-        for (c, n) in &f.counts {
-            let m = if f.done { &mut h.done } else { &mut h.open };
+    let done: Vec<_> = index.project_images().filter(|(_, s)| s.done).collect();
+    for (_, s) in index.project_images() {
+        for (c, n) in &s.labels {
+            let m = if s.done { &mut h.done } else { &mut h.open };
             *m.entry(c.clone()).or_insert(0) += n;
         }
     }
-    let paths: Vec<&Path> = done.iter().map(|f| f.path.as_path()).collect();
+    let paths: Vec<&Path> = done.iter().map(|(f, _)| f.as_path()).collect();
     let val = dataset::Opts::default().val_frac;
     let split = dataset::split_of(&paths, val);
-    let valid: BTreeSet<&String> = done.iter().zip(&split).filter(|(_, s)| **s == 1).flat_map(|(f, _)| f.counts.keys()).collect();
+    let valid: BTreeSet<&String> = done.iter().zip(&split).filter(|(_, s)| **s == 1).flat_map(|((_, st), _)| st.labels.keys()).collect();
     h.more = if done.is_empty() || split.contains(&1) { 0 } else { dataset::done_needed(&paths, val) };
     if h.more == 0 {
         h.not_in_valid = h.done.keys().filter(|c| !valid.contains(c)).cloned().collect();

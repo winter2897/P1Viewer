@@ -8,6 +8,7 @@
 //! reports over a channel; each message requests a repaint, so the UI idles between events.
 //! Options persist in egui memory, which eframe saves to its storage.
 
+mod index;
 mod jobs;
 mod status;
 pub mod storage;
@@ -15,6 +16,7 @@ mod view;
 use ::{dataset, detect, notes, train};
 
 use jobs::{dir_size, spawn, Job, Msg, J};
+pub use index::ProjectIndex;
 pub use status::{Action, Here, Status};
 use status::{health, Facts, Health, Since, Tools};
 use egui::Id;
@@ -70,16 +72,6 @@ impl Default for Prefs {
 
 // --- what the jobs report (jobs.rs) ---------------------------------------------
 
-struct FileInfo {
-    path: PathBuf,
-    /// Marked done in the project (`notes::is_done`).
-    done: bool,
-    /// Labels (`Note::is_label`) per class id.
-    counts: BTreeMap<String, usize>,
-    /// Label boxes under `TINY_PX` on a side (only counted while the Studio is open).
-    tiny: usize,
-}
-
 struct ModelRow {
     path: PathBuf,
     meta: Result<detect::Meta, String>,
@@ -128,7 +120,14 @@ pub struct Studio {
     /// When `disk_key` was last compared (egui time), and its value then.
     checked: f64,
     disk: Option<DiskKey>,
-    files: Vec<FileInfo>,
+    /// Every image's state in the project's folders and the open folder (`index.rs`).
+    index: ProjectIndex,
+    /// The open folder's images, as app.rs last gave them (`follow`): the index covers them too.
+    folder: Vec<PathBuf>,
+    /// The project the Annotate panel last showed (`follow`): a switch there reloads at once.
+    asked: Option<String>,
+    /// Label boxes under `TINY_PX` on a side per image (only counted while the Studio is open).
+    tiny: HashMap<PathBuf, usize>,
     health: Health,
     env: Option<train::EnvState>,
     /// Size of the training tools folder (`train::env_dir`), 0 = not installed.
@@ -179,7 +178,10 @@ impl Studio {
             scanned: None,
             checked: f64::NEG_INFINITY,
             disk: None,
-            files: Vec::new(),
+            index: ProjectIndex::new(None, notes::DEFAULT_MIN_SCORE),
+            folder: Vec::new(),
+            asked: None,
+            tiny: HashMap::new(),
             health: Health::default(),
             env: None,
             env_bytes: None,
@@ -254,7 +256,8 @@ impl Studio {
         if project != self.project {
             self.project = project;
             self.train_on = None;
-            self.files.clear();
+            self.index = ProjectIndex::new(self.project.clone(), self.index.min);
+            self.tiny.clear();
             self.health = Health::default();
             // The old project's models must not run (`active_model` falls back to the list).
             (self.models, self.versions) = (Vec::new(), Vec::new());
@@ -317,7 +320,40 @@ impl Studio {
     }
 
     fn scope_files(&self) -> Vec<PathBuf> {
-        self.files.iter().map(|f| f.path.clone()).collect()
+        self.index.files.clone()
+    }
+
+    /// Every image's state (project folders and the open folder), for the panel and the filter bar.
+    pub fn index(&self) -> &ProjectIndex {
+        &self.index
+    }
+
+    /// What the viewer shows: the Annotate panel's project and threshold, and the open folder's
+    /// images. The index covers them, rescanning in the background when they change; a project
+    /// switched in the panel is followed at once. Cheap every frame (app.rs calls it each one).
+    pub fn follow(&mut self, ctx: &egui::Context, project: Option<&str>, min: f32, folder: &[PathBuf]) {
+        if self.asked.as_deref() != project {
+            self.asked = project.map(str::to_owned);
+            if self.project.as_deref() != project {
+                self.reload(ctx);
+            }
+        }
+        if self.index.min != min || self.folder != folder {
+            (self.index.min, self.folder) = (min, folder.to_vec());
+            self.gen += 1;
+        }
+        self.sync(ctx);
+    }
+
+    /// Re-read one image into the index after an edit, a done mark, an accept / reject (one notes
+    /// file), so the panel, the filter bar and the Studio's counts never lag. True = it changed.
+    // ponytail: recounts the project (and its split) per changed image; incremental if projects reach tens of thousands of images.
+    pub fn update_image(&mut self, p: &Path) -> bool {
+        let changed = self.index.update(p);
+        if changed && self.project.is_some() {
+            self.health = Health { fp: std::mem::take(&mut self.health.fp), ..health(&self.index) };
+        }
+        changed
     }
 
     /// Classes with enough labels in done images to train (the rest are left out of the dataset).
@@ -340,7 +376,7 @@ impl Studio {
         let Some(v) = self.model_version().filter(|v| !v.stats.labels.is_empty()) else { return Some(Since::default()) };
         let had = &v.stats.labels;
         let new = self.ready().iter().map(|c| self.health.done.get(&c.id).copied().unwrap_or(0).saturating_sub(had.get(&c.id).copied().unwrap_or(0))).sum();
-        let done = self.files.iter().filter(|f| f.done).count();
+        let done = self.index.project_images().filter(|(_, s)| s.done).count();
         Some(Since { labels: had.values().sum(), new, images: v.stats.images, new_images: done.saturating_sub(v.stats.images) })
     }
 
@@ -414,7 +450,7 @@ impl Studio {
 
     /// `status::status` of the current scan and jobs (no sync: `status` and `ui` do that).
     fn state(&self) -> Status {
-        let not_done = |labelled: bool| self.files.iter().find(|f| !f.done && (!labelled || !f.counts.is_empty())).map(|f| f.path.clone());
+        let not_done = |labelled: bool| self.index.project_images().find(|(_, s)| !s.done && (!labelled || !s.labels.is_empty())).map(|(f, _)| f.clone());
         let installing = self.running(J::Install).is_some() || matches!(self.env, Some(train::EnvState::Installing));
         status::status(&Facts {
             project: self.project.is_some(),
@@ -537,6 +573,16 @@ impl Studio {
         }
         self.list_models(ctx);
         self.list_versions(ctx);
+    }
+}
+
+#[cfg(test)]
+impl Studio {
+    /// The Train card's numbers: labels per class [in done images, in images not done yet], images
+    /// done; and whether a scan is due or running.
+    pub(crate) fn train_counts(&self) -> ([BTreeMap<String, usize>; 2], usize, bool) {
+        let done = self.index.project_images().filter(|(_, s)| s.done).count();
+        ([self.health.done.clone(), self.health.open.clone()], done, self.scanned != Some(self.gen) || self.jobs.contains_key(&J::Scan))
     }
 }
 

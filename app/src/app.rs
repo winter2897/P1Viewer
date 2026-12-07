@@ -3,7 +3,7 @@
 
 // A child of `app` (its `impl App` blocks reach the private fields), kept at src/flow.rs.
 #[path = "flow.rs"]
-mod flow;
+pub(crate) mod flow;
 
 use crate::adjust::{self, AdjustUi};
 use crate::ai::Event;
@@ -17,7 +17,7 @@ use pipeline::gpu::{ImageId, View};
 use pipeline::{Adjustments, ExportFormat};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use flow::{label_state, step_in, Filter, Flow, FILTER_H};
+use flow::{step_in, Filter, Flow, FILTER_H};
 
 const BAR: Color32 = Color32::from_rgba_premultiplied(48, 48, 50, 200);
 const GOLD: Color32 = Color32::from_rgb(232, 182, 62);
@@ -125,9 +125,9 @@ pub struct App {
     confirm_trash: Option<PathBuf>,
     /// D on an image with shown suggestions: (image, how many) waiting for "reject them and mark done?".
     confirm_done: Option<(PathBuf, usize)>,
-    /// After D: the project's `Status` when the image was marked done, and until when to wait for
-    /// the Studio's rescan to change it (then the toast says the new sentence).
-    after_done: Option<(crate::ai::Status, f64)>,
+    /// After D: the project's `Status` before the image was marked done, and from / until when to
+    /// look for a new sentence (then the toast says it).
+    after_done: Option<(crate::ai::Status, f64, f64)>,
     toast: Option<(String, f64)>,
     crop: Option<Crop>,
     /// What the canvas painted this frame (image, adjustments), for the histogram.
@@ -183,10 +183,7 @@ impl App {
             hist: None,
             notes: crate::annotate::Notes::new(&cc.egui_ctx),
             ai: crate::ai::Studio::new(&cc.egui_ctx),
-            flow: {
-                let (tx, rx) = std::sync::mpsc::channel();
-                Flow { st: HashMap::new(), filter: Filter::All, key: None, min: ::notes::DEFAULT_MIN_SCORE, gen: 0, tx, rx, jump: false }
-            },
+            flow: Flow { filter: Filter::All, jump: false },
         };
         if let Some(p) = arg {
             app.open(p);
@@ -1483,20 +1480,14 @@ impl eframe::App for App {
         self.title_bar(ui, full);
         self.dialogs(&ctx);
         self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
-        if edited {
-            if let Some(p) = self.current().cloned() {
-                let s = label_state(&p, self.notes.project(), self.notes.min_score());
-                self.flow.st.insert(p, s);
-            }
+        // any click / key may have changed the open image's notes (an edit, accept / reject, D): re-read it
+        if edited && self.current().cloned().is_some_and(|p| self.ai.update_image(&p)) {
+            ctx.request_repaint(); // the panel and the filter bar drew the old counts this frame
         }
-        let mut touched = Vec::new();
         for e in self.ai.drain() {
             match e {
                 Event::Toast(t) => self.toast(t),
-                Event::Touched(p) => {
-                    self.notes.invalidate(&p);
-                    touched.push(p);
-                }
+                Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
                 Event::Found => {
                     self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
@@ -1523,9 +1514,6 @@ impl eframe::App for App {
                     }
                 }
             }
-        }
-        if !touched.is_empty() {
-            self.scan(&ctx, touched);
         }
         self.say_after_done(&ctx);
         if let Some(t) = self.notes.take_toast() {

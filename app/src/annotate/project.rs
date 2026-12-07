@@ -130,11 +130,8 @@ impl Notes {
     fn delete_project(&mut self, name: &str, labels: bool) {
         use crate::ai::storage::DeleteError;
         let res = crate::ai::storage::delete(name, labels);
-        if !matches!(res, Err(DeleteError::Labels(_) | DeleteError::DoneMarks(_))) {
-            if labels {
-                (self.cache, self.path) = (HashMap::new(), None); // reload the open image
-            }
-            self.done = None;
+        if labels && !matches!(res, Err(DeleteError::Labels(_) | DeleteError::DoneMarks(_))) {
+            self.path = None; // reload the open image
         }
         match res {
             Ok(()) => {
