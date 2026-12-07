@@ -575,7 +575,7 @@ impl App {
         let grid = k(Modifiers::NONE, Key::G);
         let rot = k(Modifiers::NONE, Key::R);
         let esc = k(Modifiers::NONE, Key::Escape);
-        let enter = k(Modifiers::NONE, Key::Enter);
+        let enter = self.grid && k(Modifiers::NONE, Key::Enter); // outside the grid, Enter accepts a note suggestion
         let home = k(Modifiers::NONE, Key::Home);
         let end = k(Modifiers::NONE, Key::End);
         ctx.input_mut(|i| {
