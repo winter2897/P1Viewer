@@ -74,7 +74,8 @@ impl Studio {
         let (w, h) = ((screen.width() - 32.0).min(1060.0), (screen.height() - 2.0 * margin).min(720.0));
         let shadow = egui::Shadow { offset: [0, 10], blur: 36, spread: 0, color: Color32::from_black_alpha(120) };
         let mut go = None;
-        let resp = egui::Modal::new(Id::unique("ai_studio")).frame(glass(14).shadow(shadow)).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+        // ponytail: opaque, a large window over the photo reads as noise through 85 % glass
+        let resp = egui::Modal::new(Id::unique("ai_studio")).frame(glass(14).fill(Color32::from_rgb(30, 30, 30)).shadow(shadow)).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             let (full, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let sw = if w < 820.0 { 178.0 } else { 204.0 };
             let side = Rect::from_min_size(full.min, vec2(sw, h));
