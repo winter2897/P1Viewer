@@ -1,0 +1,173 @@
+use super::*;
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("p1-train-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn json_lines() {
+    assert_eq!(parse_line(r#"{"event": "log", "msg": "hi"}"#), Some(Line::Event(Event::Log("hi".into()))));
+    assert_eq!(
+        parse_line(r#"{"event": "epoch", "epoch": 2, "epochs": 5, "loss": 1.5, "map50": 0.25, "map50_95": null}"#),
+        Some(Line::Event(Event::Epoch { epoch: 2, epochs: 5, loss: 1.5, map50: Some(0.25), map50_95: None }))
+    );
+    assert_eq!(parse_line(r#"{"event": "failed", "error": "cancelled"}"#), Some(Line::Event(Event::Failed(CANCELLED.into()))));
+    let Some(Line::Done { onnx, metrics, resolution }) = parse_line(r#"{"event": "done", "onnx": "/x/model.onnx", "metrics": {"map50": 0.5}, "resolution": 1120}"#) else { panic!() };
+    assert_eq!((onnx, metrics["map50"].as_f64(), resolution), (PathBuf::from("/x/model.onnx"), Some(0.5), 1120));
+    for junk in ["", "Epoch 1/2 ━━━", "{\"no\": 1}", r#"{"event": "epoch"}"#, r#"{"event": "nope"}"#] {
+        assert_eq!(parse_line(junk), None, "{junk}");
+    }
+}
+
+#[test]
+fn helpers() {
+    assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+    assert_eq!(civil(951_782_400 + 3_661), (2000, 2, 29, 1, 1, 1));
+    assert_eq!(civil(1_796_515_200), (2026, 12, 6, 0, 0, 0));
+    assert_eq!(cuda_version("| NVIDIA-SMI 590.1   Driver Version: 590.1   CUDA Version: 13.2     |"), Some((13, 2)));
+    assert_eq!(cuda_version("no gpu"), None);
+    assert!(cuda_version("CUDA Version: 12.8").unwrap() < CUDA_MIN);
+    assert_eq!(dir_name("Cột điện – Khách A"), "Cột điện – Khách A");
+    assert_eq!(dir_name(r#"a/b:c*?. "#), "a_b_c__");
+    assert_eq!(dir_name(""), "default");
+}
+
+fn dataset_json() -> Value {
+    json!({"format": 1,
+           "opts": {"tile": 1120, "overlap": 0.2, "classes": ["broken-insulator", "rust"]},
+           "stats": {"images": 3, "tiles": [10, 2, 1], "per_class": {"broken-insulator": 7, "rust": 4}, "negatives": 2},
+           "label_set": {"name": "Cột điện – Khách A", "classes": [
+               {"id": "rust", "name": "Gỉ", "color": [1, 2, 3, 255], "key": null},
+               {"id": "broken-insulator", "name": "Sứ vỡ", "color": [255, 69, 58, 255], "key": "1"}]}})
+}
+
+#[test]
+fn p1model_round_trip() {
+    let d = tmp("pkg");
+    let onnx = d.join("model.onnx");
+    fs::write(&onnx, b"not really onnx").unwrap();
+    let metrics = json!({"map50": 0.8, "map50_95": 0.5, "per_class": {"1": 0.6, "2": 0.4}, "best_epoch": 3,
+                         "test": {"map50": 0.7, "map50_95": 0.45, "per_class": {"2": 0.3}}});
+    set_app_version("0.1.1");
+    let opts = TrainOpts::default();
+    let models = d.join("models");
+    let p = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
+    assert_eq!(p.parent().unwrap(), models.join("Cột điện – Khách A"));
+    let m = read_meta(&p).unwrap();
+    assert_eq!(m["format"], 1);
+    assert_eq!(m["arch"], "rfdetr-m");
+    assert_eq!(m["resolution"], 1120);
+    assert_eq!(m["tile"], 1120);
+    assert_eq!(m["project"], "Cột điện – Khách A");
+    assert_eq!(m["app_version"], "0.1.1");
+    assert_eq!(m["classes"][0], json!({"id": "broken-insulator", "name": "Sứ vỡ", "color": [255, 69, 58, 255], "logit": 1}));
+    assert_eq!(m["classes"][1]["logit"], 2);
+    assert_eq!(m["metrics"]["per_class"], json!({"broken-insulator": 0.6, "rust": 0.4}));
+    assert_eq!(m["metrics"]["test"]["per_class"], json!({"rust": 0.3}));
+    assert_eq!(m["dataset"]["tiles"], json!([10, 2, 1]));
+    assert_eq!(m["trained_at"].as_str().unwrap().len(), 20);
+    let mut onnx_back = Vec::new();
+    zip::ZipArchive::new(fs::File::open(&p).unwrap()).unwrap().by_name("model.onnx").unwrap().read_to_end(&mut onnx_back).unwrap();
+    assert_eq!(onnx_back, b"not really onnx");
+
+    // same minute: second model gets a suffix; import copies into its project folder
+    let p2 = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
+    assert_ne!(p, p2);
+    let other = d.join("other-models");
+    let imported = import_into(&other, &p).unwrap();
+    assert_eq!(read_meta(&imported).unwrap(), m);
+    assert_eq!(list_in(&models, "Cột điện – Khách A").len(), 2);
+    assert_eq!(list_in(&other, "Cột điện – Khách A"), vec![imported]);
+    assert!(list_in(&models, "nope").is_empty());
+    assert!(read_meta(&onnx).is_err());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+/// Tiny synthetic COCO dataset in the `dataset::export` layout: red/blue boxes on grey.
+fn synthetic_dataset(dir: &Path, size: u32) {
+    let mut seed = 1u64;
+    let mut rnd = |n: u32| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) % u64::from(n)) as u32
+    };
+    for (split, n) in [("train", 16), ("valid", 4), ("test", 4)] {
+        fs::create_dir_all(dir.join(split)).unwrap();
+        let (mut images, mut anns) = (vec![], vec![]);
+        for i in 0..n {
+            let mut img = image::RgbImage::from_pixel(size, size, image::Rgb([110, 110, 100]));
+            for _ in 0..1 + rnd(3) {
+                let c = 1 + rnd(2);
+                let (w, h) = (20 + rnd(size / 5), 20 + rnd(size / 5));
+                let (x, y) = (rnd(size - w), rnd(size - h));
+                for py in y..y + h {
+                    for px in x..x + w {
+                        img.put_pixel(px, py, if c == 1 { image::Rgb([230, 30, 30]) } else { image::Rgb([30, 30, 230]) });
+                    }
+                }
+                anns.push(json!({"id": anns.len(), "image_id": i, "category_id": c, "bbox": [x, y, w, h], "area": w * h, "iscrowd": 0}));
+            }
+            let name = format!("{i:04}.jpg");
+            img.save(dir.join(split).join(&name)).unwrap();
+            images.push(json!({"id": i, "file_name": name, "width": size, "height": size}));
+        }
+        let cats = json!([{"id": 0, "name": "Cột điện – Khách A", "supercategory": "none"},
+                          {"id": 1, "name": "Sứ vỡ", "supercategory": "Cột điện – Khách A"},
+                          {"id": 2, "name": "Gỉ", "supercategory": "Cột điện – Khách A"}]);
+        let coco = json!({"images": images, "annotations": anns, "categories": cats});
+        fs::write(dir.join(split).join("_annotations.coco.json"), coco.to_string()).unwrap();
+    }
+    fs::write(dir.join("dataset.json"), dataset_json().to_string()).unwrap();
+}
+
+/// Real install + 1-epoch training through the public API. Downloads ~2 GB.
+/// `P1_TEST_HOME=<dir>` reuses an env installed by a previous run; never the real user dir.
+/// cargo test -p train --release -- --ignored --nocapture end_to_end
+#[test]
+#[ignore]
+fn end_to_end() {
+    let home = std::env::var_os("P1_TEST_HOME").map(PathBuf::from).unwrap_or_else(|| tmp("home"));
+    fs::create_dir_all(&home).unwrap();
+    std::env::set_var(if cfg!(windows) { "APPDATA" } else { "HOME" }, &home);
+    assert!(env_dir().starts_with(&home));
+
+    if !matches!(env_state(), EnvState::Ready { .. }) {
+        let t = std::time::Instant::now();
+        install_env(&|msg, f| eprintln!("[install {:3.0}%] {msg}", f * 100.0), &AtomicBool::new(false)).unwrap();
+        eprintln!("install took {:?}", t.elapsed());
+    }
+    let EnvState::Ready { torch, device } = env_state() else { panic!("not ready after install") };
+    eprintln!("env ready: torch {torch} on {device}");
+
+    let work = tmp("e2e");
+    synthetic_dataset(&work.join("ds"), 576);
+    let opts = TrainOpts { arch: "rfdetr-m".into(), epochs: 1, batch: 2, resolution: 576, device: None }; // the contract's literal
+    fn send<T: Send>(_: &T) {}
+    let run = start(&work.join("ds"), &opts, &work.join("run")).unwrap();
+    send(&run);
+    let mut epochs = 0;
+    let model = loop {
+        match run.events().recv_timeout(Duration::from_secs(1800)).expect("no event for 30 min") {
+            Event::Log(m) => eprintln!("log: {m}"),
+            e @ Event::Epoch { .. } => {
+                eprintln!("{e:?}");
+                epochs += 1;
+            }
+            Event::Done { model } => break model,
+            Event::Failed(e) => panic!("training failed: {e}"),
+        }
+    };
+    assert_eq!(epochs, 1);
+    assert!(model.starts_with(models_dir().join("Cột điện – Khách A")));
+    let meta = read_meta(&model).unwrap();
+    eprintln!("{model:?}: {meta:#}");
+    assert_eq!(meta["resolution"], 576);
+    assert_eq!(meta["classes"].as_array().unwrap().len(), 2);
+    assert!(meta["metrics"]["map50"].is_number());
+    assert_eq!(list_models("Cột điện – Khách A").first(), Some(&model)); // newest first
+    assert!(!work.join("run/last.ckpt").exists() && !work.join("run/checkpoint_best_total.pth").exists());
+    assert!(work.join("run/train.log").exists());
+    fs::remove_dir_all(&work).unwrap();
+}
