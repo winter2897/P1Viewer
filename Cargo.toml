@@ -1,11 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/iiq", "crates/pipeline", "crates/notes", "app"]
+members = ["crates/iiq", "crates/pipeline", "crates/notes", "crates/dataset", "crates/detect", "crates/train", "app"]
 
 # Shared versions: members use `x.workspace = true` so egui/wgpu never diverge.
 [workspace.dependencies]
 iiq = { path = "crates/iiq" }
 pipeline = { path = "crates/pipeline" }
+notes = { path = "crates/notes" }
+dataset = { path = "crates/dataset" }
+detect = { path = "crates/detect" }
+train = { path = "crates/train" }
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
 egui = "0.38"
 egui-wgpu = "0.38"          # use egui_wgpu::wgpu (v30), never add wgpu directly

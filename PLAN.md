@@ -117,3 +117,81 @@ Quy ước chung:
 - **Panel Adjustments bên phải** (ẩn/hiện): header `Adjustments` + `Cancel` + `Apply`; `Presets: [None ⇅] +`; nhóm: Exposure (Exposure EV, Shadows %, Highlights %), Temperature (Color Temperature, Tint), Hue/Saturation/Brightness (Hue °, Saturation, Brightness, Contrast), Straighten Horizon (Angle), Perspective Correction (Horizontal, Vertical), LUT Filters (Select LUT ⇅ +, Strength), Color curve (chọn kênh All/R/G/B, kéo điểm, nút thùng rác reset). Slider mảnh, giá trị căn phải, icon nhỏ hai đầu. Double-click slider → về mặc định.
 - **Apply** = lưu adjustments vào sidecar JSON (không sửa file IIQ gốc); **Cancel** = bỏ thay đổi chưa Apply. Ảnh có sidecar sẽ tự áp dụng khi mở lại.
 - Phím tắt: ← → (ảnh), Space (fit/100%), Cmd +/− (zoom), F (fullscreen), I (info), E (adjustments), G (grid), Cmd+Delete (trash, có xác nhận), Cmd+E (export).
+
+## 9. AI: gán nhãn → dataset → huấn luyện → phát hiện → vòng lặp (chốt 2026-12-06)
+
+Quyết định đã chốt với anh:
+- Model: **RF-DETR-M** (Apache-2.0 cho code + trọng số; tránh XL/2XL = PML). Giữ NOTICE/giấy phép trong app. Không dùng Ultralytics (AGPL).
+- Huấn luyện chỉ bật khi **mỗi loại lỗi được chọn có ≥ 100 vùng (Rect có class)**; thiếu thì báo "cần thêm N". Pin không tính.
+- Loại lỗi do khách hàng định nghĩa → **bộ nhãn theo dự án** (ví dụ "Cột điện – Khách A").
+- Chạy chéo Mac (Apple Silicon) ↔ Windows (NVIDIA). Gói model `.p1model` dùng chung.
+- Phát hiện (inference) nằm trong app Rust (ONNX Runtime, không cần Python). Huấn luyện là một phần app: tab Huấn luyện có nút "Cài bộ huấn luyện" (Python + PyTorch tải về khi cần, app tự điều khiển, người dùng không thấy Python).
+- Giao diện riêng **AI Studio**: Nhãn · Dataset · Huấn luyện · Mô hình · Phát hiện & duyệt.
+- Phần AI **chưa push** lên repo public cho tới khi anh quyết giấy phép bán (GPL hiện tại vs thương mại).
+
+### 9.1 Ownership (phiên song song)
+
+| Thư mục | Phiên | Trách nhiệm |
+|---|---|---|
+| `crates/notes`, `app/src/notes.rs` | ai-labels | bộ nhãn dự án, class trên Rect, trạng thái gợi ý/bỏ, đếm & ngưỡng, UI gán nhãn + duyệt gợi ý trong trình xem |
+| `crates/dataset` | ai-dataset | cắt ô từ RAW gốc, JPEG 95, COCO, tách theo chuyến bay, làm giàu offline, thống kê |
+| `crates/train`, `ai/` (Python) | ai-train | cài môi trường (uv), script huấn luyện RF-DETR, tiến độ JSON-lines, xuất ONNX, đóng gói `.p1model`; spike MPS |
+| `crates/detect` | ai-detect | đọc `.p1model`, ONNX Runtime (CoreML/CUDA/CPU), suy luận theo ô trên ảnh RAW, gộp khung |
+| `app/src/ai/` (+ móc nhỏ trong `app/src/app.rs`) | ai-studio | cửa sổ AI Studio 5 tab, nối các crate trên, chạy nền, tiến độ |
+| `Cargo.toml` gốc, `PLAN.md` | CTO | — |
+
+Mỗi phiên chỉ sửa thư mục của mình; muốn đổi contract dưới đây → thêm (không đổi/xoá) và ghi trong báo cáo. Thư mục dữ liệu: `iiq::user_dir(false)` (`~/Library/Application Support/P1Viewer` · `%APPDATA%\P1Viewer`). Test dùng HOME/APPDATA tạm, không đụng dữ liệu thật của anh.
+
+### 9.2 Contracts
+
+**notes** (thêm field, `#[serde(default)]` để file cũ vẫn đọc được):
+```rust
+pub struct Note { /* có sẵn */ pub class: Option<String> /* Class.id */, pub status: Status }
+pub enum Status { #[default] Manual, Suggested { model: String, score: f32 }, Rejected } // Rejected = mẫu "không phải lỗi", ẩn khỏi trình xem
+pub struct Class { pub id: String /* slug ổn định */, pub name: String, pub color: [u8; 4], pub key: Option<char> }
+pub struct LabelSet { pub name: String, pub classes: Vec<Class> }
+pub const MIN_PER_CLASS: usize = 100;
+pub fn projects_dir() -> PathBuf;                       // <user_dir>/projects/<name>.json
+pub fn list_projects() -> Vec<String>; pub fn load_project(name:&str) -> io::Result<LabelSet>; pub fn save_project(s:&LabelSet) -> io::Result<()>;
+pub fn active_project() -> Option<String>; pub fn set_active_project(name:&str) -> io::Result<()>;
+pub fn label_counts(files: &[PathBuf]) -> BTreeMap<String, usize>; // chỉ Rect, status Manual, có class
+```
+Gợi ý được Đồng ý → `status = Manual` (giữ class, có thể sửa khung). Bị Bỏ → `Rejected`.
+
+**dataset**:
+```rust
+pub struct Opts { pub tile: u32 /* px gốc, mặc định 1120 */, pub overlap: f32 /* 0.2 */, pub jpeg_quality: u8 /* 95 */,
+                  pub neg_per_image: u32 /* ô không lỗi lấy mỗi ảnh, mặc định 2 */, pub jitter: u32 /* số ô lệch quanh mỗi vật thể, mặc định 2 */,
+                  pub val_frac: f32 /* 0.15, tách theo chuyến bay = thư mục cha */, pub classes: Vec<String> /* class id được chọn */ }
+pub struct Stats { pub images: usize, pub tiles: [usize; 3] /* train/valid/test */, pub per_class: BTreeMap<String, usize>, pub negatives: usize }
+pub fn export(files:&[PathBuf], set:&notes::LabelSet, opts:&Opts, out:&Path, progress:&dyn Fn(f32), cancel:&AtomicBool) -> io::Result<Stats>;
+```
+Đầu ra đúng định dạng RF-DETR/COCO: `out/{train,valid,test}/_annotations.coco.json` + ảnh; `out/dataset.json` (opts, stats, bộ nhãn). Ảnh lấy từ `iiq::decode_raw` (full-res), không dùng preview. Rejected → ô âm (hard negative). Khung bị cắt bởi biên ô: giữ nếu còn ≥ 50 % diện tích.
+
+**train** (Rust điều khiển Python):
+```rust
+pub enum EnvState { Missing, Installing, Ready { torch: String, device: String /* "mps" | "cuda" | "cpu" */ } }
+pub fn env_state() -> EnvState; pub fn install_env(progress:&dyn Fn(&str, f32), cancel:&AtomicBool) -> io::Result<()>; // <user_dir>/ai-env
+pub struct TrainOpts { pub arch: String /* "rfdetr-m" */, pub epochs: u32, pub batch: u32, pub resolution: u32, pub device: Option<String> }
+pub enum Event { Log(String), Epoch { epoch: u32, epochs: u32, loss: f32, map50: Option<f32>, map50_95: Option<f32> }, Done { model: PathBuf /* .p1model */ }, Failed(String) }
+pub fn start(dataset: &Path, opts: &TrainOpts, out_dir: &Path) -> io::Result<Run>; // Run: events() -> Receiver<Event>, cancel()
+```
+Python giao tiếp qua stdout JSON-lines; script nhúng trong binary (`include_str!`), ghi ra `<user_dir>/ai-env` khi chạy.
+
+**`.p1model`** (zip): `model.onnx` + `meta.json`:
+```json
+{"format":1,"arch":"rfdetr-m","resolution":1120,"tile":1120,"overlap":0.2,
+ "classes":[{"id":"broken-insulator","name":"Sứ vỡ","color":[255,69,58,255]}],
+ "metrics":{"map50":0.0,"map50_95":0.0,"per_class":{}},"project":"Cột điện – Khách A",
+ "trained_at":"2026-12-06T00:00:00Z","dataset":{"tiles":[0,0,0],"per_class":{}},"app_version":"0.1.1"}
+```
+Model lưu ở `<user_dir>/models/<project>/<yyyymmdd-hhmm>.p1model`.
+
+**detect**:
+```rust
+pub struct Model { pub meta: Meta /* = meta.json */, pub provider: String /* "CoreML" | "CUDA" | "CPU" */ }
+pub struct Detection { pub class: String, pub score: f32, pub pos: [f32; 4] /* chuẩn hoá theo ảnh gốc, như Note.pos */ }
+impl Model { pub fn load(p1model: &Path) -> io::Result<Model>;
+             pub fn detect(&self, img: &iiq::Image, min_score: f32, progress:&dyn Fn(f32), cancel:&AtomicBool) -> io::Result<Vec<Detection>>; }
+```
+Cắt ô như dataset (cùng `tile`/`overlap` trong meta), gộp khung giữa các ô (NMS theo class). Gọi từ app → tạo `Note { kind: Rect, status: Suggested{..}, class }`.
