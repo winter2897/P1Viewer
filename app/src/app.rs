@@ -205,6 +205,8 @@ pub struct App {
     grid_cols: usize,
     grid_scroll: bool,
     slideshow: Option<f64>,
+    /// Filmstrip scrolled by trackpad/wheel (px), reset when the image changes.
+    film_scroll: f32,
     export: Option<ExportDlg>,
     confirm_trash: Option<PathBuf>,
     toast: Option<(String, f64)>,
@@ -251,6 +253,7 @@ impl App {
             grid_cols: 1,
             grid_scroll: false,
             slideshow: None,
+            film_scroll: 0.0,
             export: None,
             confirm_trash: None,
             toast: None,
@@ -303,6 +306,7 @@ impl App {
         }
         let old = self.full_size();
         if i != self.idx {
+            self.film_scroll = 0.0;
             self.arrived = None;
         }
         self.idx = i;
@@ -1313,6 +1317,13 @@ impl App {
         // the current image is centred; filtered out, the gap where it would sit is
         let k = vis.partition_point(|&i| i < self.idx);
         let x0 = strip.center().x - (k as f32 + if vis.get(k) == Some(&self.idx) { 0.5 } else { 0.0 }) * cell;
+        // trackpad swipe (x) or mouse wheel (y) scrolls; the ends stop at the centre
+        if ui.rect_contains_pointer(strip) {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            self.film_scroll += if d.x.abs() > d.y.abs() { d.x } else { d.y };
+        }
+        self.film_scroll = self.film_scroll.clamp(strip.center().x - vis.len() as f32 * cell - x0, strip.center().x - x0);
+        let x0 = x0 + self.film_scroll;
         let first = (((strip.left() - x0) / cell).floor().max(0.0)) as usize;
         let last = (((strip.right() - x0) / cell).ceil() as usize).min(vis.len());
         for (k, &i) in vis.iter().enumerate().take(last).skip(first) {
