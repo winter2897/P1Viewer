@@ -518,7 +518,7 @@ impl Studio {
         self.versions_list(ui, busy);
     }
 
-    /// One collapsed row: epochs, resolution, tile.
+    /// One collapsed row: epochs, batch size, resolution, tile.
     fn advanced_row(&mut self, ui: &mut Ui, busy: bool) {
         ui.add_space(2.0);
         kit::hairline(ui);
@@ -526,7 +526,7 @@ impl Studio {
         let p = ui.painter();
         p.text(pos2(r.left() + 8.0, r.center().y), Align2::CENTER_CENTER, if self.advanced { ph::CARET_DOWN } else { ph::CARET_RIGHT }, FontId::proportional(11.0), DIM);
         p.text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, "Advanced", semibold(11.5), TEXT);
-        let summary = format!("{} epochs  ·  {} px  ·  tile {} px", self.p.epochs, self.p.res, self.p.tile);
+        let summary = format!("{} epochs  ·  batch {}  ·  {} px  ·  tile {} px", self.p.epochs, self.p.batch, self.p.res, self.p.tile);
         kit::text(p, pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, &summary, FontId::proportional(11.0), DIM, r.width() - 110.0);
         if resp.clicked() {
             self.advanced = !self.advanced;
@@ -538,6 +538,9 @@ impl Studio {
             let mut e = self.p.epochs as f32;
             kit::slider(ui, "Epochs", "Passes over the training set", &mut e, 5.0, 300.0, 5.0, 50.0, !busy, |v| format!("{v:.0}"));
             self.p.epochs = e as u32;
+            let mut b = self.p.batch as f32;
+            kit::slider(ui, "Batch size", "Lower it if training runs out of GPU memory", &mut b, 1.0, 32.0, 1.0, train::TrainOpts::default().batch as f32, !busy, |v| format!("{v:.0}"));
+            self.p.batch = b as u32;
             let resp = kit::field_dropdown(ui, "Resolution", &format!("{} px", self.p.res), !busy);
             egui::Popup::menu(&resp).show(|ui| {
                 for v in [576, 728, 896, 1120] {

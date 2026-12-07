@@ -46,9 +46,10 @@ struct Prefs {
     tab: Tab,
     /// Legacy: the studio's own folder list, moved into the project once (`refresh`).
     folders: Vec<PathBuf>,
-    /// Advanced: dataset tile (source px), training epochs and resolution.
+    /// Advanced: dataset tile (source px), training epochs, batch size and resolution.
     tile: u32,
     epochs: u32,
+    batch: u32,
     res: u32,
     min_score: f32,
     /// project -> .p1model
@@ -58,7 +59,7 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { tab: Tab::Overview, folders: Vec::new(), tile: dataset::Opts::default().tile, epochs: t.epochs, res: t.resolution, min_score: 0.5, active_model: BTreeMap::new() }
+        Prefs { tab: Tab::Overview, folders: Vec::new(), tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, min_score: 0.5, active_model: BTreeMap::new() }
     }
 }
 
@@ -414,7 +415,7 @@ impl Studio {
     fn start_train(&mut self, ctx: &egui::Context) {
         let Some(set) = self.set.clone() else { return };
         let opts = dataset::Opts { tile: self.p.tile, classes: self.ready(), ..Default::default() };
-        let topts = train::TrainOpts { epochs: self.p.epochs, resolution: self.p.res, ..Default::default() };
+        let topts = train::TrainOpts { epochs: self.p.epochs, batch: self.p.batch, resolution: self.p.res, ..Default::default() };
         let install = matches!(self.env, Some(train::EnvState::Missing));
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
