@@ -84,7 +84,7 @@ fn full_cap() -> usize {
 struct St {
     done: bool,
     labels: usize,
-    /// Pending suggestions the project's slider shows (`pending` at its `min_score`).
+    /// Pending suggestions the project's slider shows (`notes::pending` at its `min_score`).
     suggested: usize,
     /// Annotations by kind (badges outside a project): not rejected, not pending.
     boxes: usize,
@@ -92,32 +92,8 @@ struct St {
 }
 
 fn label_state(p: &Path, project: Option<&str>, min: f32) -> St {
-    // ponytail: two reads of the same small JSON (no notes API returns notes + done marks together)
-    let list = ::notes::load(p);
-    let live = || list.iter().filter(|n| n.status == ::notes::Status::Manual);
-    St {
-        done: project.is_some_and(|pr| ::notes::is_done(p, pr)),
-        labels: list.iter().filter(|n| n.is_label()).count(),
-        suggested: pending(&list, min),
-        boxes: live().filter(|n| n.kind != ::notes::Kind::Pin).count(),
-        pins: live().filter(|n| n.kind == ::notes::Kind::Pin).count(),
-    }
-}
-
-/// Pending suggestions the slider shows (score >= `min`).
-fn pending(list: &[::notes::Note], min: f32) -> usize {
-    list.iter().filter(|n| matches!(n.status, ::notes::Status::Suggested { score, .. } if score >= min)).count()
-}
-
-/// D's leftover rule: pending suggestions under `min` are rejected. True if any was.
-fn reject_below(list: &mut [::notes::Note], min: f32) -> bool {
-    let mut any = false;
-    for n in list.iter_mut().filter(|n| matches!(n.status, ::notes::Status::Suggested { score, .. } if score < min)) {
-        n.status = ::notes::Status::Rejected;
-        n.modified = ::notes::now();
-        any = true;
-    }
-    any
+    let s = ::notes::image_state(p, project, min);
+    St { done: s.done, labels: s.labels.values().sum(), suggested: s.pending, boxes: s.boxes, pins: s.pins }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -292,7 +268,7 @@ impl App {
             ai: crate::ai::Studio::new(&cc.egui_ctx),
             flow: {
                 let (tx, rx) = std::sync::mpsc::channel();
-                Flow { st: HashMap::new(), filter: Filter::All, key: None, min: 0.5, gen: 0, tx, rx, jump: false }
+                Flow { st: HashMap::new(), filter: Filter::All, key: None, min: ::notes::DEFAULT_MIN_SCORE, gen: 0, tx, rx, jump: false }
             },
         };
         if let Some(p) = arg {
@@ -444,12 +420,12 @@ impl App {
         if done {
             let mut list = ::notes::load(&p);
             let min = if reject_shown { f32::INFINITY } else { self.notes.min_score() };
-            let n = pending(&list, min);
+            let n = ::notes::pending(&list, min).0;
             if n > 0 {
                 self.confirm_done = Some((p, n));
                 return;
             }
-            if reject_below(&mut list, min) {
+            if ::notes::reject_below(&mut list, min) {
                 if let Err(e) = ::notes::save(&p, &list) {
                     self.toast(format!("Could not save the suggestions: {e}"));
                     return;
@@ -857,7 +833,7 @@ impl App {
         }
         // S after this image's last shown suggestion: next image with suggestions (else notes.rs's in-image S)
         let s = self.notes.label && !self.grid && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::S));
-        if s && self.current().is_some_and(|p| pending(&::notes::load(p), self.notes.min_score()) == 0) {
+        if s && self.current().is_some_and(|p| ::notes::pending(&::notes::load(p), self.notes.min_score()).0 == 0) {
             k(Modifiers::NONE, Key::S);
             match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
                 Some(i) => self.go(i),
@@ -2024,13 +2000,13 @@ mod tests {
         use ::notes::{Kind, Note, Status};
         let sug = |id, score| Note { status: Status::Suggested { model: "m".into(), score }, ..Note::new(id, Kind::Rect, [0.0; 4], [0; 4]) };
         let mut list = vec![sug(1, 0.3), sug(2, 0.6), sug(3, 0.9), Note::new(4, Kind::Pin, [0.0; 4], [0; 4])];
-        assert_eq!(super::pending(&list, 0.5), 2); // shown: ask once
-        assert!(super::reject_below(&mut list, 0.5)); // hidden: rejected silently
+        assert_eq!(::notes::pending(&list, 0.5).0, 2); // shown: ask once
+        assert!(::notes::reject_below(&mut list, 0.5)); // hidden: rejected silently
         assert_eq!(list[0].status, Status::Rejected);
         assert!(matches!(list[1].status, Status::Suggested { .. }));
-        assert!(!super::reject_below(&mut list, 0.5));
-        assert!(super::reject_below(&mut list, f32::INFINITY)); // "yes": the rest too
-        assert_eq!(super::pending(&list, 0.0), 0);
+        assert!(!::notes::reject_below(&mut list, 0.5));
+        assert!(::notes::reject_below(&mut list, f32::INFINITY)); // "yes": the rest too
+        assert_eq!(::notes::pending(&list, 0.0).0, 0);
         assert_eq!(list[3].status, Status::Manual);
     }
 

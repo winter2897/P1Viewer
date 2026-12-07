@@ -351,12 +351,12 @@ impl Notes {
 
     /// Drawn and listed: not rejected, and no suggestion under the confidence slider.
     fn shown(&self, n: &Note) -> bool {
-        n.status != Status::Rejected && score(n).is_none_or(|s| s >= self.min_score())
+        n.shown(self.min_score())
     }
 
-    /// The project's one confidence threshold (panel slider; `LabelSet.min_score`, None = 50 %).
+    /// The project's one confidence threshold (panel slider; `LabelSet::show_min`).
     pub fn min_score(&self) -> f32 {
-        self.set.as_ref().and_then(|s| s.min_score).unwrap_or(0.5)
+        self.set.as_ref().map_or(notes::DEFAULT_MIN_SCORE, notes::LabelSet::show_min)
     }
 
     /// Save the active project, keeping the folders added outside the panel (`notes::add_folder`).
@@ -1540,7 +1540,7 @@ impl Notes {
 
         // this image's suggestions: confidence, then one row of key hints + Accept all
         let mut v = min;
-        slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05, 0.95, 0.05, 0.5);
+        slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05, 0.95, 0.05, notes::DEFAULT_MIN_SCORE);
         if v != min {
             if let Some(s) = &mut self.set {
                 s.min_score = Some(v);

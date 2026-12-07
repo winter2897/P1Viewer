@@ -81,6 +81,67 @@ impl Note {
     pub fn is_label(&self) -> bool {
         self.kind == Kind::Rect && self.status == Status::Manual && self.class.is_some()
     }
+
+    /// Drawn, listed and exported: not rejected, and not a suggestion under the threshold `min`.
+    pub fn shown(&self, min: f32) -> bool {
+        match self.status {
+            Status::Rejected => false,
+            Status::Suggested { score, .. } => score >= min,
+            Status::Manual => true,
+        }
+    }
+}
+
+/// Suggestions in `list` awaiting review: (shown: score >= `min`, hidden: below it).
+pub fn pending(list: &[Note], min: f32) -> (usize, usize) {
+    list.iter().fold((0, 0), |(a, b), n| match n.status {
+        Status::Suggested { score, .. } if score >= min => (a + 1, b),
+        Status::Suggested { .. } => (a, b + 1),
+        _ => (a, b),
+    })
+}
+
+/// D's leftover rule: suggestions under `min` become rejected. True if any did.
+pub fn reject_below(list: &mut [Note], min: f32) -> bool {
+    let mut any = false;
+    for n in list.iter_mut().filter(|n| matches!(n.status, Status::Suggested { score, .. } if score < min)) {
+        n.status = Status::Rejected;
+        n.modified = now();
+        any = true;
+    }
+    any
+}
+
+/// One image in a project, from one read of its notes file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImageState {
+    /// Marked done in the project (`is_done`).
+    pub done: bool,
+    /// Labels (`Note::is_label`) per class id.
+    pub labels: BTreeMap<String, usize>,
+    /// Suggestions awaiting review, shown (score >= min) and hidden (below), as `pending`.
+    pub pending: usize,
+    pub hidden: usize,
+    /// Manual notes by kind (badges): boxes (with or without a class) and pins.
+    pub boxes: usize,
+    pub pins: usize,
+}
+
+/// `img`'s state in `project` (None: `done` is false) at the confidence threshold `min`.
+pub fn image_state(img: &Path, project: Option<&str>, min: f32) -> ImageState {
+    let Some(nf) = read(img) else { return ImageState::default() };
+    let (pending, hidden) = pending(&nf.notes, min);
+    let mut s = ImageState { done: project.is_some_and(|p| nf.done.contains_key(p)), pending, hidden, ..Default::default() };
+    for n in nf.notes.iter().filter(|n| n.status == Status::Manual) {
+        match n.kind {
+            Kind::Pin => s.pins += 1,
+            Kind::Rect => s.boxes += 1,
+        }
+        if let (true, Some(c)) = (n.is_label(), &n.class) {
+            *s.labels.entry(c.clone()).or_insert(0) += 1;
+        }
+    }
+    s
 }
 
 pub fn now() -> u64 {
@@ -199,6 +260,9 @@ pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
 /// Training needs at least this many labels (`Note::is_label`) per selected class.
 pub const MIN_PER_CLASS: usize = 100;
 
+/// Confidence threshold of a project that never moved its slider (`LabelSet::show_min`).
+pub const DEFAULT_MIN_SCORE: f32 = 0.5;
+
 /// One customer-defined defect type.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Class {
@@ -221,12 +285,17 @@ pub struct LabelSet {
     #[serde(default)]
     pub folders: Vec<PathBuf>,
     /// The one confidence threshold for this project's suggestions (Annotate panel slider);
-    /// None = 0.5. Detection keeps everything >= `SUGGEST_MIN`, this only filters what is shown.
+    /// None = `DEFAULT_MIN_SCORE`. Detection keeps everything >= `SUGGEST_MIN`, this only filters what is shown.
     #[serde(default)]
     pub min_score: Option<f32>,
 }
 
 impl LabelSet {
+    /// The confidence threshold: suggestions under it are hidden (`min_score`, else the default).
+    pub fn show_min(&self) -> f32 {
+        self.min_score.unwrap_or(DEFAULT_MIN_SCORE)
+    }
+
     pub fn class(&self, id: &str) -> Option<&Class> {
         self.classes.iter().find(|c| c.id == id)
     }
@@ -536,18 +605,13 @@ pub fn rows(file: &str, notes: &[Note], meta: &iiq::Meta, set: Option<&LabelSet>
 }
 
 /// All notes of `files` (in order) but rejected suggestions ("not a defect") and suggestions below
-/// the project's threshold (`set.min_score`, None = 0.5: the ones the viewer hides). Reads metadata
+/// the project's threshold (`LabelSet::show_min`: the ones the viewer hides). Reads metadata
 /// only for images that have notes.
 pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
-    let min = set.and_then(|s| s.min_score).unwrap_or(0.5);
-    let shown = |n: &Note| match n.status {
-        Status::Rejected => false,
-        Status::Suggested { score, .. } => score >= min,
-        Status::Manual => true,
-    };
+    let min = set.map_or(DEFAULT_MIN_SCORE, LabelSet::show_min);
     let mut out = Vec::new();
     for f in files {
-        let notes: Vec<Note> = load(f).into_iter().filter(shown).collect();
+        let notes: Vec<Note> = load(f).into_iter().filter(|n| n.shown(min)).collect();
         if notes.is_empty() {
             continue;
         }
@@ -854,6 +918,29 @@ mod tests {
         assert_eq!(ids(Some(&LabelSet { min_score: Some(0.2), ..Default::default() })), vec![1, 2, 3]);
         let csv = to_csv(&collect(std::slice::from_ref(&img), None));
         assert!(csv.lines().nth(1).unwrap().starts_with("export-filter.IIQ,1,pin,\"'=HYPERLINK(\"\"x\"\")\","), "{csv}");
+        save(&img, &[]).unwrap();
+    }
+
+    #[test]
+    fn image_state_one_read() {
+        home();
+        let img = PathBuf::from("/nonexistent/state.IIQ");
+        assert_eq!(image_state(&img, Some("P"), 0.5), ImageState::default());
+        let rect = |id, class: Option<&str>, status| Note { class: class.map(Into::into), status, ..Note::new(id, Kind::Rect, [0.1; 4], [0; 4]) };
+        let sug = |id, score| rect(id, Some("rust"), Status::Suggested { model: "m".into(), score });
+        let list = [rect(1, Some("rust"), Status::Manual), rect(2, Some("rust"), Status::Manual), rect(3, None, Status::Manual), rect(4, Some("nest"), Status::Rejected), Note::new(5, Kind::Pin, [0.5; 4], [0; 4]), sug(6, 0.5), sug(7, 0.49), sug(8, 0.9)];
+        save(&img, &list).unwrap();
+        set_done(&img, "P", true).unwrap();
+        let s = image_state(&img, Some("P"), DEFAULT_MIN_SCORE);
+        assert_eq!(s, ImageState { done: true, labels: BTreeMap::from([("rust".into(), 2)]), pending: 2, hidden: 1, boxes: 3, pins: 1 });
+        assert!(!image_state(&img, Some("Q"), 0.5).done && !image_state(&img, None, 0.5).done);
+        assert_eq!((image_state(&img, None, 0.95).pending, image_state(&img, None, 0.95).hidden), (0, 3));
+        assert_eq!(list.iter().filter(|n| n.shown(0.5)).map(|n| n.id).collect::<Vec<_>>(), vec![1, 2, 3, 5, 6, 8]);
+        let mut l = list.to_vec();
+        assert!(reject_below(&mut l, 0.6) && pending(&l, 0.0) == (1, 0) && !reject_below(&mut l, 0.6));
+        assert_eq!(LabelSet::default().show_min(), DEFAULT_MIN_SCORE);
+        assert_eq!(LabelSet { min_score: Some(0.7), ..Default::default() }.show_min(), 0.7);
+        set_done(&img, "P", false).unwrap();
         save(&img, &[]).unwrap();
     }
 

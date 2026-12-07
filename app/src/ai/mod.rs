@@ -805,7 +805,7 @@ impl Studio {
     fn start_detect(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         let Some(model) = self.active_model().cloned() else { return };
         let colors: HashMap<String, [u8; 4]> = self.set.iter().flat_map(|s| &s.classes).map(|c| (c.id.clone(), c.color)).collect();
-        let show = self.set.as_ref().and_then(|s| s.min_score).unwrap_or(0.5);
+        let show = self.set.as_ref().map_or(notes::DEFAULT_MIN_SCORE, notes::LabelSet::show_min);
         // Find (many files) skips images marked done since it started; Suggest runs on what it's asked.
         let skip_done = (files.len() > 1).then(|| self.project.clone()).flatten();
         self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| {
@@ -1157,7 +1157,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
                 merge_suggestions(&mut list, &dets, &tag, colors);
                 notes::save(f, &list).map_err(|e| format!("Couldn't save notes for {name}: {e}"))?;
                 tx.send(Msg::Saved(f.clone()));
-                let (s, h) = shown(&list, show);
+                let (s, h) = notes::pending(&list, show);
                 (total, hidden) = (total + s, hidden + h);
             }
             Err(_) if cancel.load(Ordering::Relaxed) => return Err(format!("Cancelled after {i} images ({total} suggestions)")),
@@ -1167,15 +1167,6 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
     let skipped = if failed > 0 { format!(", {failed} images couldn't be read") } else { String::new() };
     let below = if hidden > 0 { format!(" (+{hidden} below {:.0} % confidence)", show * 100.0) } else { String::new() };
     Ok(format!("Found {total} possible defect{} in {} image{}{below}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
-}
-
-/// Suggestions in `list` scoring >= `show` (what the panel shows), and below it.
-fn shown(list: &[Note], show: f32) -> (usize, usize) {
-    let scores = list.iter().filter_map(|n| match n.status {
-        Status::Suggested { score, .. } => Some(score),
-        _ => None,
-    });
-    scores.fold((0, 0), |(a, b), s| if s >= show { (a + 1, b) } else { (a, b + 1) })
 }
 
 fn decode(p: &Path) -> Result<iiq::Image, String> {
@@ -1259,8 +1250,8 @@ mod tests {
         assert_eq!((new.color, new.id), ([1, 2, 3, 255], 4));
         assert_eq!(stamp("2026-12-06T09:41:07Z"), "20261206-0941");
         assert_eq!(stamp("2026-12-06T09:4é"), "2026-12-06T09:4é"); // no byte-slice panic
-        assert_eq!(shown(&list, 0.8), (2, 0));
-        assert_eq!(shown(&list, 0.9), (0, 2));
+        assert_eq!(notes::pending(&list, 0.8), (2, 0));
+        assert_eq!(notes::pending(&list, 0.9), (0, 2));
     }
 
     #[test]
