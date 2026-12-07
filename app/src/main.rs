@@ -9,7 +9,7 @@ mod bigalloc;
 mod canvas;
 mod crop;
 mod loader;
-mod notes;
+mod annotate;
 mod ui;
 #[cfg(target_os = "macos")]
 mod macos;
