@@ -1015,8 +1015,8 @@ impl Notes {
     /// Rename the active project, and the model / dataset folders named after it.
     fn rename_project(&mut self, old: &str, new: &str) {
         let res = notes::rename_project(old, new).and_then(|_| {
-            for sub in ["models", "datasets"] {
-                let (a, b) = (iiq::user_dir(false).join(sub).join(old), iiq::user_dir(false).join(sub).join(new));
+            let dirs = |n: &str| [train::models_dir().join(train::dir_name(n)), iiq::user_dir(false).join("datasets").join(n)];
+            for (a, b) in dirs(old).into_iter().zip(dirs(new)) {
                 if a.exists() && !b.exists() {
                     std::fs::rename(a, b)?;
                 }
@@ -1037,7 +1037,7 @@ impl Notes {
 
     /// Move the project, its models and dataset versions to the Trash. Annotations stay on the images.
     fn delete_project(&mut self, name: &str) {
-        let paths: Vec<PathBuf> = [notes::project_path(name), iiq::user_dir(false).join("models").join(name), iiq::user_dir(false).join("datasets").join(name)].into_iter().filter(|p| p.exists()).collect();
+        let paths: Vec<PathBuf> = [notes::project_path(name), train::models_dir().join(train::dir_name(name)), iiq::user_dir(false).join("datasets").join(name)].into_iter().filter(|p| p.exists()).collect();
         match trash::delete_all(&paths).map_err(|e| e.to_string()).and_then(|_| notes::clear_active_project(name).map_err(|e| e.to_string())) {
             Ok(()) => {
                 (self.set, self.labels) = (None, false);
@@ -1578,17 +1578,6 @@ impl Notes {
         }
     }
 
-    /// Note-count badge in the top-right corner of a thumbnail.
-    pub fn badge(&mut self, ui: &Ui, r: Rect, p: &Path) {
-        let n = self.cache.entry(p.to_path_buf()).or_insert_with(|| notes::load(p)).iter().filter(|n| n.status != Status::Rejected).count();
-        if n == 0 {
-            return;
-        }
-        let g = ui.painter().layout_no_wrap(format!("{} {n}", ph::MAP_PIN), FontId::proportional(10.0), Color32::WHITE);
-        let b = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 4.0), g.size() + vec2(10.0, 4.0));
-        ui.painter().rect_filled(b, b.height() / 2.0, GLASS);
-        ui.painter().galley(b.min + vec2(5.0, 2.0), g, Color32::WHITE);
-    }
 }
 
 // --- drawing -----------------------------------------------------------------

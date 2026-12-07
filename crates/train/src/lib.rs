@@ -418,7 +418,7 @@ fn list_in(models: &Path, project: &str) -> Vec<PathBuf> {
 }
 
 /// Project name as a folder name on macOS and Windows.
-fn dir_name(project: &str) -> String {
+pub fn dir_name(project: &str) -> String {
     let s: String = project.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let s = s.trim_end_matches(['.', ' ']).trim();
     if s.is_empty() { "default".into() } else { s.into() }
