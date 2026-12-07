@@ -75,8 +75,19 @@ impl Frame {
 enum Press {
     Move { id: u64, start: Pos2, orig: [f32; 4], moved: bool },
     Create { start: Pos2 },
-    /// Corner `i` of a Rect (order of `corners`).
-    Resize { id: u64, corner: usize },
+    /// Corner or edge of a Rect: the `pos` indices that follow the pointer.
+    Resize { id: u64, x: Option<usize>, y: Option<usize> },
+}
+
+/// Label mode's class picker next to a box.
+struct Pick {
+    id: u64,
+    filter: String,
+    /// Just drawn: Esc removes it.
+    new: bool,
+    /// `undo.len()` when it opened: its class changes collapse into one step.
+    hist: usize,
+    focus: bool,
 }
 
 struct Edit {
@@ -120,22 +131,62 @@ pub struct Notes {
     panel_left: Option<f32>,
     /// On-image accept / reject buttons of suggestions (last frame).
     actions: Vec<(u64, Rect, Rect)>,
+    /// Label mode: class of the next box (last used; first class at start).
+    cur: Option<String>,
+    pick: Option<Pick>,
+    /// Snapshots of `list` for undo / redo on this image; `saved` = `list` as last saved.
+    undo: Vec<Vec<Note>>,
+    redo: Vec<Vec<Note>>,
+    saved: Vec<Note>,
+    /// Label mode hides suggestions scoring below this (confidence slider).
+    min_score: f32,
+    /// Labels-list row under the pointer: its box is highlighted.
+    hl: Option<u64>,
+    /// Space held in Label mode: Some(panned since pressed).
+    space: Option<bool>,
+    /// Why the last Suggest click could not run.
+    suggest_err: Option<&'static str>,
+    /// Active project has a trained model: (project, checked at, yes).
+    model: Option<(String, f64, bool)>,
+    /// Images of the active project (its folders + the open one), for the class totals.
+    proj_files: Option<(String, Vec<PathBuf>)>,
 }
 
 impl Notes {
     pub fn new(ctx: &egui::Context) -> Self {
         let (show, panel, color) = ctx.data_mut(|d| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS))).unwrap_or((true, false, notes::PALETTE[0].1));
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new() }
+        Notes { tool: false, label: false, show, panel, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, new_project: (String::new(), true), jump: None, panel_left: None, actions: Vec::new(), cur: None, pick: None, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), min_score: 0.5, hl: None, space: None, suggest_err: None, model: None, proj_files: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), (self.show, self.panel, self.color)));
     }
 
-    /// The canvas must not pan with this press (it belongs to a note).
+    /// The canvas must not pan with this press (it belongs to a note; in Label mode a drag draws unless Space is held).
     pub fn owns_pointer(&self) -> bool {
-        self.tool || self.press.is_some()
+        self.tool || self.press.is_some() || self.label && self.space.is_none()
+    }
+
+    /// Label mode's Space, before app.rs's own keys: held = pan (see `owns_pointer`).
+    /// True = Space tapped (fit / 100 %). Esc is handled in `canvas` (app.rs leaves it alone in Label mode).
+    pub fn keys(&mut self, ctx: &egui::Context) -> bool {
+        if !self.label {
+            self.space = None;
+            return false;
+        }
+        ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        let (down, drag) = ctx.input(|i| (i.key_down(Key::Space), i.pointer.primary_down()));
+        match (self.space, down) {
+            (None, true) => self.space = Some(false),
+            (Some(p), true) => self.space = Some(p || drag),
+            (Some(panned), false) => {
+                self.space = None;
+                return !panned;
+            }
+            (None, false) => {}
+        }
+        false
     }
 
     /// Active label project's name (done marks are kept per project).
@@ -165,11 +216,24 @@ impl Notes {
             self.sel = None;
             self.edit = None;
             self.press = None;
+            self.pick = None;
             self.hits.clear();
+            self.saved = self.list.clone();
+            self.undo.clear();
+            self.redo.clear();
         }
     }
 
+    /// Write `list`; a change since the last save becomes an undo step.
     fn save(&mut self) {
+        if self.list != self.saved {
+            self.undo.push(std::mem::replace(&mut self.saved, self.list.clone()));
+            self.redo.clear();
+        }
+        self.write();
+    }
+
+    fn write(&mut self) {
         let Some(p) = self.path.clone() else { return };
         self.cache.insert(p.clone(), self.list.clone());
         if let Err(e) = notes::save(&p, &self.list) {
@@ -194,6 +258,59 @@ impl Notes {
 
     fn close_edit(&mut self) {
         self.edit = None;
+    }
+
+    /// Undo (or redo) one saved change of this image.
+    fn undo(&mut self, redo: bool) {
+        self.close_pick(false);
+        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let Some(prev) = from.pop() else { return };
+        to.push(std::mem::replace(&mut self.list, prev));
+        self.saved = self.list.clone();
+        self.press = None;
+        if !self.list.iter().any(|n| Some(n.id) == self.sel) {
+            self.sel = None;
+        }
+        self.write();
+    }
+
+    /// Close the class picker: `cancel` removes a just-drawn box (and its undo steps).
+    fn close_pick(&mut self, cancel: bool) {
+        let Some(pk) = self.pick.take() else { return };
+        if cancel && pk.new {
+            if let Some(before) = self.undo.get(pk.hist).cloned() {
+                self.list = before;
+                self.undo.truncate(pk.hist);
+                self.saved = self.list.clone();
+                self.sel = None;
+                self.write();
+            }
+        } else {
+            self.undo.truncate(pk.hist + 1);
+        }
+    }
+
+    /// Class for the next box: the last used if it still exists, else the first.
+    fn cur_class(&self) -> Option<String> {
+        let set = self.set.as_ref()?;
+        set.classes.iter().find(|c| Some(&c.id) == self.cur.as_ref()).or(set.classes.first()).map(|c| c.id.clone())
+    }
+
+    /// Drawn and listed: not rejected; in Label mode no pins and no suggestions under the slider.
+    fn shown(&self, n: &Note) -> bool {
+        n.status != Status::Rejected && !(self.label && (n.kind == Kind::Pin || score(n).is_some_and(|s| s < self.min_score)))
+    }
+
+    /// A label now exists in this image's folder: the project remembers the folder (PLAN §10).
+    fn labelled(&mut self) {
+        let (Some(set), Some(dir)) = (&mut self.set, self.path.as_ref().and_then(|p| p.parent())) else { return };
+        if set.folders.iter().any(|f| f == dir) {
+            return;
+        }
+        match notes::add_folder(&set.name, dir) {
+            Ok(()) => set.folders.push(dir.to_path_buf()),
+            Err(e) => self.toast = Some(format!("Could not update project folders: {e}")),
+        }
     }
 
     fn has_classes(&self) -> bool {
@@ -232,6 +349,9 @@ impl Notes {
             n.modified = notes::now();
         }
         self.save();
+        if accept {
+            self.labelled();
+        }
         if !self.next_suggestion() && !accept {
             self.sel = None;
             self.edit = None;
@@ -240,7 +360,7 @@ impl Notes {
 
     /// Select the suggestion after the selected one (wrapping), open it and centre the view on it.
     fn next_suggestion(&mut self) -> bool {
-        let ids: Vec<u64> = self.list.iter().filter(|n| matches!(n.status, Status::Suggested { .. })).map(|n| n.id).collect();
+        let ids: Vec<u64> = self.list.iter().filter(|n| score(n).is_some() && self.shown(n)).map(|n| n.id).collect();
         let Some(&id) = ids.iter().find(|&&i| Some(i) > self.sel).or(ids.first()) else { return false };
         self.sel = Some(id);
         self.edit = Some(Edit { id, focus: false });
@@ -267,10 +387,25 @@ impl Notes {
         self.hits.iter().rev().find_map(|(id, h, label)| {
             let on = match h {
                 Hit::Pin(tip) => p.distance(*tip - vec2(0.0, 15.0)) < 10.0 || p.distance(*tip) < HIT,
-                Hit::Poly(pts) => (0..pts.len()).any(|i| seg_dist(p, pts[i], pts[(i + 1) % pts.len()]) < HIT),
+                Hit::Poly(pts) => (0..pts.len()).any(|i| seg_dist(p, pts[i], pts[(i + 1) % pts.len()]) < HIT) || self.label && self.sel == Some(*id) && inside(p, pts),
             };
             (on || label.is_some_and(|l| l.contains(p))).then_some(*id)
         })
+    }
+
+    /// Resize grip of the selected Rect under `p`: corners, and edges in Label mode.
+    /// Returns its id, the `pos` indices it moves and the cursor.
+    fn grip(&self, p: Pos2) -> Option<(u64, Option<usize>, Option<usize>, egui::CursorIcon)> {
+        use egui::CursorIcon as C;
+        let id = self.sel.filter(|_| self.show)?;
+        let Hit::Poly(pts) = &self.hits.iter().find(|h| h.0 == id)?.1 else { return None };
+        if let Some(i) = pts.iter().position(|c| c.distance(p) < HIT + 2.0) {
+            let d = pts[i] - pts[(i + 2) % 4];
+            return Some((id, Some([0, 2, 2, 0][i]), Some([1, 1, 3, 3][i]), if d.x * d.y > 0.0 { C::ResizeNwSe } else { C::ResizeNeSw }));
+        }
+        let e = (0..4).find(|&e| self.label && seg_dist(p, pts[e], pts[(e + 1) % 4]) < HIT)?;
+        let d = pts[(e + 1) % 4] - pts[e];
+        Some((id, [None, Some(2), None, Some(0)][e], [Some(1), None, Some(3), None][e], if d.x.abs() > d.y.abs() { C::ResizeVertical } else { C::ResizeHorizontal }))
     }
 
     // --- canvas ----------------------------------------------------------------
@@ -281,11 +416,33 @@ impl Notes {
         self.sync(path);
         let fr = Frame { rect, size, view, adj: adj.clone() };
         let ctx = ui.ctx().clone();
+        if !self.label {
+            self.pick = None;
+            self.hl = None;
+        }
         let typing = ctx.egui_wants_keyboard_input();
         if !typing {
             let k = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
             if k(Key::N) {
                 self.set_tool(!self.tool, &ctx);
+            }
+            if self.label {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+                    self.undo(true);
+                } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
+                    self.undo(false);
+                }
+                if k(Key::H) {
+                    self.show = !self.show;
+                    self.persist(&ctx);
+                }
+                if k(Key::Escape) {
+                    if self.pick.is_some() {
+                        self.close_pick(true);
+                    } else {
+                        self.label = false;
+                    }
+                }
             }
             let sel = self.sel.and_then(|id| self.list.iter().find(|n| n.id == id)).map(|n| (n.id, n.kind, matches!(n.status, Status::Suggested { .. })));
             if let Some((id, kind, suggested)) = sel {
@@ -298,10 +455,16 @@ impl Notes {
                 } else if suggested && k(Key::Enter) {
                     self.review(id, true);
                 } else if kind == Kind::Rect {
-                    let class = self.set.as_ref().and_then(|s| s.classes.iter().find(|c| c.key.and_then(|ch| Key::from_name(&ch.to_string())).is_some_and(k)).map(|c| c.id.clone()));
+                    let class = self.class_key(&ctx);
                     if class.is_some() {
+                        self.cur = class.clone().or(self.cur.take());
                         self.assign(id, class);
                     }
+                }
+            } else if self.label {
+                // nothing selected: a class key picks the class of the next box
+                if let Some(c) = self.class_key(&ctx) {
+                    self.cur = Some(c);
                 }
             }
             if k(Key::S) {
@@ -315,22 +478,25 @@ impl Notes {
         if let Some((id, accept)) = action {
             self.review(id, accept);
         } else if pressed && resp.is_pointer_button_down_on() {
-            if let Some(o) = origin {
-                // corner handles of the selected Rect resize it
-                let handle = self.sel.filter(|_| self.show).and_then(|id| self.hits.iter().find(|h| h.0 == id)).and_then(|(id, h, _)| match h {
-                    Hit::Poly(pts) => pts.iter().position(|c| c.distance(o) < HIT + 2.0).map(|i| (*id, i)),
-                    Hit::Pin(_) => None,
-                });
-                let hit = if self.show { handle.map(|h| h.0).or_else(|| self.hit(o)) } else { None };
+            if let Some(o) = origin.filter(|_| self.space.is_none()) {
+                self.close_pick(false);
+                // grips of the selected Rect resize it
+                let grip = self.grip(o);
+                let hit = if self.show { grip.map(|g| g.0).or_else(|| self.hit(o)) } else { None };
                 if self.edit.as_ref().is_some_and(|e| Some(e.id) != hit) {
                     self.close_edit();
                 }
                 let src = fr.to_source(o);
-                self.press = match hit.and_then(|id| self.list.iter().find(|n| n.id == id)) {
-                    Some(n) if handle.is_some() => Some(Press::Resize { id: n.id, corner: handle.unwrap().1 }),
-                    Some(n) => Some(Press::Move { id: n.id, start: src, orig: n.pos, moved: false }),
-                    None if self.tool && (0.0..=1.0).contains(&src.x) && (0.0..=1.0).contains(&src.y) => Some(Press::Create { start: src }),
-                    None => None,
+                let inside = (0.0..=1.0).contains(&src.x) && (0.0..=1.0).contains(&src.y);
+                self.press = match (hit.and_then(|id| self.list.iter().find(|n| n.id == id)), grip) {
+                    (Some(n), Some((_, x, y, _))) => Some(Press::Resize { id: n.id, x, y }),
+                    (Some(n), None) => Some(Press::Move { id: n.id, start: src, orig: n.pos, moved: false }),
+                    (None, _) if self.label && inside && self.cur_class().is_none() => {
+                        self.toast = Some("Add a class first: pencil next to the project in the Label panel".into());
+                        None
+                    }
+                    (None, _) if (self.tool || self.label) && inside => Some(Press::Create { start: src }),
+                    (None, _) => None,
                 };
                 self.sel = hit;
             }
@@ -348,11 +514,15 @@ impl Notes {
                 }
             }
         }
-        if let (Some(&Press::Resize { id, corner }), Some(c)) = (self.press.as_ref(), cur) {
+        if let (Some(&Press::Resize { id, x, y }), Some(c)) = (self.press.as_ref(), cur) {
             let c = c.clamp(Pos2::ZERO, pos2(1.0, 1.0));
             if let Some(n) = self.note_mut(id) {
-                n.pos[if corner == 0 || corner == 3 { 0 } else { 2 }] = c.x;
-                n.pos[if corner < 2 { 1 } else { 3 }] = c.y;
+                if let Some(x) = x {
+                    n.pos[x] = c.x;
+                }
+                if let Some(y) = y {
+                    n.pos[y] = c.y;
+                }
             }
         }
         if released || (self.press.is_some() && !ui.input(|i| i.pointer.primary_down())) {
@@ -362,6 +532,12 @@ impl Notes {
                         n.modified = notes::now();
                     }
                     self.save();
+                }
+                Some(Press::Move { id, .. }) if self.label => {
+                    // click on a label: class picker (suggestions use their ✓ / ✕)
+                    if self.list.iter().any(|n| n.id == id && n.kind == Kind::Rect && score(n).is_none()) {
+                        self.pick = Some(Pick { id, filter: String::new(), new: false, hist: self.undo.len(), focus: true });
+                    }
                 }
                 Some(Press::Move { id, .. }) => self.edit = Some(Edit { id, focus: false }),
                 Some(Press::Resize { id, .. }) => {
@@ -385,28 +561,50 @@ impl Notes {
                         (Kind::Pin, [start.x, start.y, start.x, start.y])
                     };
                     let id = notes::next_id(&self.list);
-                    self.list.push(Note::new(id, kind, pos, self.color));
-                    self.save();
-                    self.sel = Some(id);
-                    // with classes, keys pick the class: the text is one click away
-                    self.edit = Some(Edit { id, focus: kind == Kind::Pin || !self.has_classes() });
+                    if self.label {
+                        // Label mode: boxes only, always with a class (no pins)
+                        if kind == Kind::Rect {
+                            let hist = self.undo.len();
+                            self.list.push(Note { class: self.cur_class(), ..Note::new(id, kind, pos, self.cur_color()) });
+                            self.save();
+                            self.sel = Some(id);
+                            self.show = true;
+                            self.pick = Some(Pick { id, filter: String::new(), new: true, hist, focus: true });
+                            self.labelled();
+                        }
+                    } else {
+                        self.list.push(Note::new(id, kind, pos, self.color));
+                        self.save();
+                        self.sel = Some(id);
+                        // with classes, keys pick the class: the text is one click away
+                        self.edit = Some(Edit { id, focus: kind == Kind::Pin || !self.has_classes() });
+                    }
                 }
                 None => {}
             }
         }
 
-        if !self.show {
-            self.hits.clear();
-            return;
-        }
-
         // draw
         let painter = ui.painter_at(rect);
-        let hover = if self.press.is_none() { ptr.filter(|p| rect.contains(*p)).and_then(|p| self.hit(p)) } else { None };
+        let over = ptr.filter(|p| rect.contains(*p) && resp.hovered());
+        let grip = over.filter(|_| self.press.is_none()).and_then(|p| self.grip(p));
+        let hover = if self.press.is_none() && self.show { over.and_then(|p| self.hit(p)) } else { None };
+        if self.label {
+            // guide lines through the pointer, over the image only
+            let out = fr.out();
+            let img = Rect::from_points(&[pos2(0.0, 0.0), pos2(out.x, 0.0), pos2(0.0, out.y), out.to_pos2()].map(|c| canvas::to_screen(rect, out, view, c))).intersect(rect);
+            if let Some(p) = over.filter(|p| img.contains(*p) && hover.is_none() && grip.is_none() || matches!(self.press, Some(Press::Create { .. }))) {
+                let (halo, line) = (Stroke::new(3.0, Color32::from_black_alpha(45)), Stroke::new(1.0, Color32::from_white_alpha(120)));
+                for s in [halo, line] {
+                    painter.hline(img.x_range(), p.y, s);
+                    painter.vline(p.x, img.y_range(), s);
+                }
+            }
+        }
         let (mut hits, mut actions) = (Vec::new(), Vec::new());
-        for n in self.list.iter().filter(|n| n.status != Status::Rejected) {
+        for n in self.list.iter().filter(|n| self.show && self.shown(n)) {
             let col = c32(n.color);
-            let emph = self.sel == Some(n.id) || hover == Some(n.id);
+            let emph = self.sel == Some(n.id) || hover == Some(n.id) || self.hl == Some(n.id);
             let label_text = self.label(n).map(|t| trunc(&t, 32));
             match n.kind {
                 Kind::Pin => {
@@ -418,6 +616,13 @@ impl Notes {
                 Kind::Rect => {
                     let Some(pts) = corners(n.pos).into_iter().map(|c| fr.to_screen(c)).collect::<Option<Vec<_>>>() else { continue };
                     draw_rect(&painter, &pts, col, emph, score(n).is_some());
+                    if self.label && self.sel == Some(n.id) {
+                        // edge grips (corners are drawn by draw_rect)
+                        for i in 0..4 {
+                            let m = pts[i].lerp(pts[(i + 1) % 4], 0.5);
+                            painter.rect(Rect::from_center_size(m, vec2(5.0, 5.0)), 1.0, Color32::WHITE, Stroke::new(1.0, col), egui::StrokeKind::Middle);
+                        }
+                    }
                     let tl = pts.iter().fold(pos2(f32::INFINITY, f32::INFINITY), |a, p| a.min(*p));
                     let mut label = label_text.map(|t| draw_tag(&painter, tl - vec2(0.0, 5.0), Align2::LEFT_BOTTOM, &t, score(n), col));
                     // compact accept / reject next to the label of the selected or hovered suggestion
@@ -435,18 +640,25 @@ impl Notes {
         if let (Some(Press::Create { start }), Some(p)) = (&self.press, ptr) {
             if let Some(a) = fr.to_screen(*start) {
                 if a.distance(p) > DRAG_MIN {
-                    let c = c32(self.color);
+                    let c = c32(if self.label { self.cur_color() } else { self.color });
                     let r = Rect::from_two_pos(a, p);
                     painter.rect_filled(r, 0.0, c.gamma_multiply(0.12));
                     draw_rect(&painter, &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], c, false, false);
                 }
             }
         }
-        if self.tool && resp.hovered() {
+        if (self.tool || self.label) && resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if let Some(id) = hover {
-            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        if let Some(g) = grip {
+            ctx.set_cursor_icon(g.3);
+        } else if self.label && hover.is_some() && hover == self.sel {
+            ctx.set_cursor_icon(egui::CursorIcon::Move);
+        }
+        if let Some(id) = hover.filter(|_| grip.is_none()) {
+            if !(self.label && hover == self.sel) {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             let del = if cfg!(target_os = "macos") { "⌫" } else { "Del" };
             let action = ptr.and_then(|p| self.actions.iter().find(|a| a.1.contains(p) || a.2.contains(p)).map(|a| a.1.contains(p)));
             let text = match action {
@@ -465,8 +677,131 @@ impl Notes {
                 }
             }
         }
+        if self.label && self.space.is_some() && resp.hovered() {
+            ctx.set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+        }
         self.frame = Some(fr);
-        self.popover(&ctx);
+        if self.label {
+            self.pick_ui(&ctx);
+        } else {
+            self.popover(&ctx);
+        }
+    }
+
+    /// Class whose shortcut key was pressed (consumed), if any.
+    fn class_key(&self, ctx: &egui::Context) -> Option<String> {
+        let set = self.set.as_ref()?;
+        set.classes.iter().find(|c| c.key.and_then(|ch| Key::from_name(&ch.to_string())).is_some_and(|key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)))).map(|c| c.id.clone())
+    }
+
+    fn cur_color(&self) -> [u8; 4] {
+        self.cur_class().and_then(|c| self.set.as_ref()?.class(&c).map(|c| c.color)).unwrap_or(self.color)
+    }
+
+    /// Label mode's small class picker next to a box: type to filter, ↑↓ / class keys change,
+    /// Enter or a click elsewhere = done, Esc = remove a just-drawn box.
+    fn pick_ui(&mut self, ctx: &egui::Context) {
+        let Some(pk) = &mut self.pick else { return };
+        let (id, focus) = (pk.id, std::mem::take(&mut pk.focus));
+        let Some(set) = self.set.clone() else { return };
+        let Some(anchor) = self.hits.iter().find(|h| h.0 == id).and_then(|(_, h, _)| match h {
+            Hit::Poly(pts) => Some(pts.iter().fold(pos2(f32::NEG_INFINITY, f32::INFINITY), |a, p| pos2(a.x.max(p.x), a.y.min(p.y))) + vec2(10.0, 0.0)),
+            Hit::Pin(_) => None,
+        }) else {
+            return;
+        };
+        let cur = self.list.iter().find(|n| n.id == id).and_then(|n| n.class.clone());
+        let f = pk.filter.to_lowercase();
+        let shown: Vec<&notes::Class> = set.classes.iter().filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f)).collect();
+        let at = shown.iter().position(|c| Some(&c.id) == cur.as_ref());
+        let (mut choose, mut done, mut cancel) = (None, false, false);
+        // keys before the filter field sees them: ↑↓, Enter, Esc, digits (class keys, never filter text)
+        ctx.input_mut(|i| {
+            let step = i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as isize - i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
+            if step != 0 && !shown.is_empty() {
+                let j = at.map_or(0, |a| (a as isize + step).rem_euclid(shown.len() as isize) as usize);
+                choose = Some(shown[j].id.clone());
+            }
+            done = i.consume_key(Modifiers::NONE, Key::Enter);
+            cancel = i.key_pressed(Key::Escape);
+            i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.chars().all(|c| c.is_ascii_digit())));
+        });
+        if let Some(c) = set.classes.iter().find(|c| c.key.is_some_and(|k| k.is_ascii_digit()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::from_name(&c.key.unwrap().to_string()).unwrap()))) {
+            choose = Some(c.id.clone());
+        }
+        let mut room = ctx.content_rect();
+        room.max.x = self.panel_left.map_or(room.max.x, |x| x - 8.0);
+        room.min.y += 92.0;
+        room.max.y -= 28.0;
+        let pk = self.pick.as_mut().unwrap();
+        let before = pk.filter.clone();
+        let w = 196.0;
+        let area = egui::Area::new(Id::unique(("label_pick", id))).fixed_pos(anchor).order(egui::Order::Foreground).constrain_to(room).show(ctx, |ui| {
+            glass(10).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                let te = egui::Frame::new()
+                    .fill(Color32::from_black_alpha(60))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(7, 4))
+                    .show(ui, |ui| ui.add(egui::TextEdit::singleline(&mut pk.filter).frame(egui::Frame::NONE).hint_text(format!("{}  Class…", ph::MAGNIFYING_GLASS)).desired_width(f32::INFINITY).font(FontId::proportional(12.0))))
+                    .inner;
+                if focus {
+                    te.request_focus();
+                }
+                ui.add_space(2.0);
+                if shown.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("No class matches").size(11.5).color(DIM));
+                }
+                for c in &shown {
+                    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                    let on = Some(&c.id) == cur.as_ref();
+                    if on || resp.hovered() {
+                        ui.painter().rect_filled(r, 6.0, if on { c32(c.color).gamma_multiply(0.32) } else { Color32::from_white_alpha(16) });
+                    }
+                    let p = ui.painter();
+                    p.circle_filled(pos2(r.left() + 11.0, r.center().y), 4.0, c32(c.color));
+                    let right = c.key.map_or(r.right() - 6.0, |k| {
+                        let g = p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE);
+                        keycap(p, pos2(r.right() - 6.0 - (g.size().x + 8.0).max(16.0), r.center().y), &k.to_string()) - (g.size().x + 8.0).max(16.0) - 6.0
+                    });
+                    let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::WHITE);
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 24.0);
+                    let g = p.layout_job(job);
+                    p.galley(pos2(r.left() + 22.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                    if resp.clicked() {
+                        choose = Some(c.id.clone());
+                        done = true;
+                    }
+                }
+                // key hints
+                ui.add_space(2.0);
+                let (r, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+                let p = ui.painter();
+                let mut x = r.left() + 4.0;
+                for (key, what) in [(ph::KEY_RETURN, "done"), ("esc", if pk.new { "remove" } else { "close" })] {
+                    x = keycap(p, pos2(x, r.center().y), key) + 4.0;
+                    x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 10.0;
+                }
+            });
+        });
+        let pk = self.pick.as_mut().unwrap();
+        if pk.filter != before {
+            // typing: the box takes the best match
+            let f = pk.filter.to_lowercase();
+            choose = choose.or_else(|| set.classes.iter().find(|c| c.name.to_lowercase().contains(&f)).map(|c| c.id.clone()));
+        }
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|o| !area.response.rect.contains(o)));
+        if let Some(c) = choose.filter(|c| Some(c) != cur.as_ref()) {
+            self.cur = Some(c.clone());
+            self.assign(id, Some(c));
+        }
+        if cancel {
+            self.close_pick(true);
+        } else if done || outside {
+            self.close_pick(false);
+        }
     }
 
     fn popover(&mut self, ctx: &egui::Context) {
@@ -635,12 +970,13 @@ impl Notes {
         }
     }
 
-    /// Notes list panel (if open), `right_inset` = space taken on the right by
-    /// other panels. Returns a view (zoom, offset) to centre on a clicked note.
-    pub fn panel(&mut self, ui: &mut Ui, full: Rect, right_inset: f32, folder: &[PathBuf]) -> Option<(f32, Vec2)> {
+    /// Notes list panel (if open; in Label mode the label panel instead), `right_inset` = space
+    /// taken on the right by other panels. Returns a view (zoom, offset) to centre on a clicked note.
+    pub fn panel(&mut self, ui: &mut Ui, full: Rect, right_inset: f32, folder: &[PathBuf], ai: &mut crate::ai::Studio) -> Option<(f32, Vec2)> {
         let jump = self.jump.take();
         self.panel_left = None;
-        if !self.panel {
+        self.hl = None;
+        if !self.panel && !self.label {
             return jump;
         }
         let ctx = ui.ctx().clone();
@@ -661,11 +997,18 @@ impl Notes {
                     self.project_ui(ui);
                     if self.labels {
                         self.labels_ui(ui);
+                    } else if self.label {
+                        self.classes_ui(ui, folder);
                     } else {
                         self.progress_ui(ui, folder);
                     }
-                    self.review_ui(ui);
-                    focus = self.list_ui(ui);
+                    if self.label {
+                        focus = self.list_ui(ui);
+                        self.suggest_ui(ui, ai);
+                    } else {
+                        self.review_ui(ui);
+                        focus = self.list_ui(ui);
+                    }
                     ui.add_space(6.0);
                 });
             });
@@ -677,10 +1020,25 @@ impl Notes {
     fn header_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
         let ctx = ui.ctx().clone();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 44.0), Sense::hover());
+        let b = |k: f32| Rect::from_center_size(pos2(r.right() - PAD - 10.0 - k * 28.0, r.center().y), vec2(24.0, 24.0));
+        if self.label {
+            let p = ui.painter();
+            p.text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::BOUNDING_BOX, FontId::proportional(15.0), BLUE);
+            let t = p.text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Label", semibold(13.0), Color32::WHITE);
+            p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| n.is_label()).count().to_string(), FontId::proportional(11.5), DIM);
+            if adjust::icon_button(ui, b(0.0), ph::X, "Leave Label mode (Esc)").clicked() {
+                self.label = false;
+            }
+            let (eye, tip) = if self.show { (ph::EYE, "Hide labels (H)") } else { (ph::EYE_SLASH, "Show labels (H)") };
+            if adjust::icon_button(ui, b(1.0), eye, tip).clicked() {
+                self.show = !self.show;
+                self.persist(&ctx);
+            }
+            return;
+        }
         let t = ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, "Notes", semibold(13.0), Color32::WHITE);
         let shown = self.list.iter().filter(|n| n.status != Status::Rejected).count();
         ui.painter().text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown.to_string(), FontId::proportional(11.5), DIM);
-        let b = |k: f32| Rect::from_center_size(pos2(r.right() - PAD - 10.0 - k * 28.0, r.center().y), vec2(24.0, 24.0));
         if adjust::icon_button(ui, b(0.0), ph::X, "Close").clicked() {
             self.panel = false;
             self.persist(&ctx);
@@ -849,6 +1207,10 @@ impl Notes {
             changed = true;
         }
         if changed {
+            // folders are added outside this editor (notes::add_folder): keep them
+            if let Ok(disk) = notes::load_project(&set.name) {
+                set.folders = disk.folders;
+            }
             if let Err(e) = notes::save_project(set) {
                 self.toast = Some(format!("Could not save project: {e}"));
             }
@@ -887,6 +1249,148 @@ impl Notes {
         ui.add_space(6.0);
     }
 
+    /// Label mode classes: dot, name, key, count in this image, project total / 100 (thin bar).
+    /// Click = class of the next box (and of the selected label).
+    fn classes_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
+        let Some(set) = self.set.clone() else { return };
+        let bar = section(ui, "Classes");
+        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("image · project / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
+        if set.classes.is_empty() {
+            hint(ui, "No classes yet. Use the pencil above to add the defect types to label.", PAD);
+            return;
+        }
+        let total = self.project_counts(&set, folder);
+        let cur = self.cur_class();
+        let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
+        for c in &set.classes {
+            let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
+            let n = total.get(&c.id).copied().unwrap_or(0);
+            let done = n >= notes::MIN_PER_CLASS;
+            let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
+            let r = row.shrink2(vec2(PAD - 6.0, 1.0));
+            let on = cur.as_ref() == Some(&c.id);
+            if on || resp.hovered() {
+                ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if on { 26 } else { 12 }));
+            }
+            let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
+            let p = ui.painter();
+            p.circle_filled(pos2(x0 + 4.0, y), 4.5, c32(c.color));
+            // labels of this class in the image: a tinted pill (dim dash when none)
+            let cg = p.layout_no_wrap(if here > 0 { here.to_string() } else { "–".into() }, semibold(11.0), Color32::WHITE);
+            let cnt = Rect::from_min_size(pos2(x1 - cg.size().x - 12.0, y - 9.0), vec2(cg.size().x + 12.0, 18.0));
+            if here > 0 {
+                p.rect_filled(cnt, 9.0, c32(c.color).gamma_multiply(0.35));
+            }
+            p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
+            let kw = c.key.map_or(0.0, |k| (p.layout_no_wrap(k.to_string(), FontId::proportional(10.0), Color32::WHITE).size().x + 8.0).max(16.0) + 6.0);
+            let mut job = egui::text::LayoutJob::simple_singleline(c.name.clone(), if on { semibold(12.0) } else { FontId::proportional(12.0) }, Color32::from_gray(235));
+            job.wrap = egui::text::TextWrapping::truncate_at_width(cnt.left() - x0 - 22.0 - kw);
+            let g = p.layout_job(job);
+            let nx = x0 + 14.0 + g.size().x;
+            p.galley(pos2(x0 + 14.0, y - g.size().y / 2.0), g, Color32::WHITE);
+            if let Some(k) = c.key {
+                keycap(p, pos2(nx + 6.0, y), &k.to_string());
+            }
+            let green = Color32::from_rgb(48, 209, 88);
+            let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { green } else { DIM });
+            let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
+            p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
+            let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
+            if f > 0.0 {
+                p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * f, track.bottom())), 1.0, if done { green } else { c32(c.color) });
+            }
+            let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
+            if resp.on_hover_text(format!("{here} in this image · {n} in the project ({} needed to train){key}", notes::MIN_PER_CLASS)).clicked() {
+                self.cur = Some(c.id.clone());
+                if let Some(id) = sel {
+                    self.assign(id, Some(c.id.clone()));
+                }
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    /// Labels per class over the project's folders and the open folder (cached note files).
+    // ponytail: the first count reads every image's note file on the UI thread; a background count if projects grow past a few thousand images.
+    fn project_counts(&mut self, set: &LabelSet, folder: &[PathBuf]) -> BTreeMap<String, usize> {
+        let open = folder.first().and_then(|f| f.parent());
+        let key = format!("{}\n{:?}\n{open:?}", set.name, set.folders);
+        if self.proj_files.as_ref().is_none_or(|(k, _)| *k != key) {
+            let mut files: Vec<PathBuf> = set.folders.iter().filter(|d| Some(d.as_path()) != open).flat_map(|d| crate::loader::list_dir(d)).collect();
+            files.extend(folder.iter().cloned());
+            self.proj_files = Some((key, files));
+        }
+        let files = self.proj_files.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+        self.folder_counts(&files)
+    }
+
+    /// Label mode AI card: Suggest (Studio's model on this image), confidence slider, Accept all shown.
+    fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio) {
+        let ctx = ui.ctx().clone();
+        let Some(project) = self.set.as_ref().map(|s| s.name.clone()) else { return };
+        // a trained model to suggest with? (re-checked every few seconds: training happens in AI Studio)
+        let now = ui.input(|i| i.time);
+        if self.model.as_ref().is_none_or(|(p, t, _)| *p != project || now - t > 3.0) {
+            self.model = Some((project.clone(), now, !train::list_models(&project).is_empty()));
+        }
+        let no_model = self.model.as_ref().is_some_and(|m| !m.2);
+        let bar = section(ui, "AI suggestions");
+        let all: Vec<f32> = self.list.iter().filter_map(score).collect();
+        let shown = all.iter().filter(|s| **s >= self.min_score).count();
+        if !all.is_empty() {
+            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{shown} of {} shown", all.len()), FontId::proportional(10.5), DIM);
+        }
+        ui.add_space(8.0);
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
+        let r = r.shrink2(vec2(PAD, 0.0));
+        let running = ai.suggest_progress();
+        let label = match running {
+            Some(p) => format!("{}  Detecting… {:.0}%", ph::SPARKLE, p * 100.0),
+            None => format!("{}  Suggest boxes", ph::SPARKLE),
+        };
+        let err = if no_model { Some("No trained model for this project yet") } else { self.suggest_err };
+        let resp = pill(ui, r, &label, if err.is_none() && running.is_none() { BLUE } else { Color32::from_white_alpha(28) }, running.is_none() && !no_model);
+        if let Some(p) = running {
+            let t = Rect::from_min_max(pos2(r.left() + 14.0, r.bottom() - 3.0), pos2(r.right() - 14.0, r.bottom() - 1.0));
+            ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * p.clamp(0.0, 1.0), t.height())), 1.0, Color32::WHITE);
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        if resp.on_hover_text("Run the project's model on this image").clicked() {
+            if let Some(path) = self.path.clone() {
+                self.suggest_err = ai.suggest(&ctx, &path).err();
+            }
+        }
+        if let Some(e) = err {
+            ui.add_space(6.0);
+            hint(ui, &if no_model { format!("{e}. Train one in AI Studio (A).") } else { format!("{e}.") }, PAD);
+        } else {
+            ui.add_space(6.0);
+        }
+        slider(ui, "Confidence", "Hide suggestions scoring below this", &mut self.min_score, 0.05, 0.95, 0.05, 0.5);
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
+        let r = r.shrink2(vec2(PAD, 0.0));
+        if pill(ui, r, &format!("Accept all shown ({shown})"), Color32::from_white_alpha(28), shown > 0).on_hover_text("Keep every shown suggestion as a label").clicked() {
+            let min = self.min_score;
+            for n in self.list.iter_mut().filter(|n| score(n).is_some_and(|s| s >= min)) {
+                n.status = Status::Manual;
+                n.modified = notes::now();
+            }
+            self.save();
+            self.labelled();
+        }
+        if shown > 0 {
+            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
+            let p = ui.painter();
+            let mut x = r.left() + PAD;
+            let del = if cfg!(target_os = "macos") { ph::BACKSPACE } else { "Del" };
+            for (key, what) in [("S", "next"), (ph::KEY_RETURN, "accept"), (del, "reject")] {
+                x = keycap(p, pos2(x, r.center().y), key) + 5.0;
+                x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 12.0;
+            }
+        }
+        ui.add_space(4.0);
+    }
+
     /// Suggestions waiting on this image: count, Review, key hints.
     fn review_ui(&mut self, ui: &mut Ui) {
         let k = self.list.iter().filter(|n| score(n).is_some()).count();
@@ -915,14 +1419,16 @@ impl Notes {
 
     /// Notes of this image (click = centre and zoom on it).
     fn list_ui(&mut self, ui: &mut Ui) -> Option<(f32, Vec2)> {
-        section(ui, "On this image");
-        if !self.list.iter().any(|n| n.status != Status::Rejected) {
-            hint(ui, "No notes yet. Press N, then click to pin a point or drag a region.", PAD);
+        section(ui, if self.label { "Labels in this image" } else { "On this image" });
+        if !self.list.iter().any(|n| self.shown(n)) {
+            let t = if self.label { "No labels yet. Drag on the image to draw a box." } else { "No notes yet. Press N, then click to pin a point or drag a region." };
+            hint(ui, t, PAD);
             return None;
         }
         let ctx = ui.ctx().clone();
         let mut focus = None;
-        for n in self.list.clone().into_iter().filter(|n| n.status != Status::Rejected) {
+        let rows: Vec<Note> = self.list.iter().filter(|n| self.shown(n)).cloned().collect();
+        for n in rows {
             let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::click());
             let r = row.shrink2(vec2(PAD - 6.0, 1.0));
             let sel = self.sel == Some(n.id);
@@ -945,6 +1451,9 @@ impl Notes {
             job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 38.0);
             let g = p.layout_job(job);
             p.galley(pos2(r.left() + 38.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+            if resp.hovered() {
+                self.hl = Some(n.id);
+            }
             let resp = if n.text.trim().is_empty() { resp } else { resp.on_hover_text(n.text.trim()) };
             if resp.clicked() {
                 self.sel = Some(n.id);
@@ -1125,6 +1634,30 @@ fn pill(ui: &mut Ui, r: Rect, t: &str, fill: Color32, enabled: bool) -> egui::Re
     resp
 }
 
+/// Thin slider as in Adjustments / AI Studio: label + percentage over a 2 px track; double-click = `default`.
+#[allow(clippy::too_many_arguments)]
+fn slider(ui: &mut Ui, label: &str, tip: &str, v: &mut f32, lo: f32, hi: f32, step: f32, default: f32) {
+    let (r, row) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    row.on_hover_text(tip);
+    let (x0, x1, ty) = (r.left() + PAD, r.right() - PAD, r.top() + 26.0);
+    let p = ui.painter();
+    p.text(pos2(x0, r.top() + 10.0), Align2::LEFT_CENTER, label, semibold(11.5), Color32::from_gray(235));
+    p.text(pos2(x1, r.top() + 10.0), Align2::RIGHT_CENTER, format!("≥ {:.0}%", *v * 100.0), FontId::proportional(10.5), DIM);
+    let hit = Rect::from_min_max(pos2(x0 - 6.0, ty - 9.0), pos2(x1 + 6.0, ty + 9.0));
+    let resp = ui.interact(hit, Id::unique(("note_slider", label)), Sense::click_and_drag());
+    if resp.double_clicked() {
+        *v = default;
+    } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
+        let t = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        *v = ((lo + t * (hi - lo)) / step).round() * step;
+    }
+    let kx = x0 + ((*v - lo) / (hi - lo)).clamp(0.0, 1.0) * (x1 - x0);
+    let p = ui.painter();
+    p.hline(x0..=x1, ty, Stroke::new(2.0, Color32::from_white_alpha(45)));
+    p.circle_filled(pos2(kx, ty + 0.5), 6.5, Color32::from_black_alpha(60));
+    p.circle_filled(pos2(kx, ty), if resp.hovered() || resp.dragged() { 6.5 } else { 5.5 }, Color32::WHITE);
+}
+
 /// Switch as Adjustments' "Compare with original".
 fn switch(ui: &mut Ui, on: &mut bool, t: &str) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
@@ -1175,6 +1708,15 @@ fn keycap(p: &egui::Painter, at: Pos2, t: &str) -> f32 {
     r.right()
 }
 
+/// `p` inside the convex polygon `pts` (either winding).
+fn inside(p: Pos2, pts: &[Pos2]) -> bool {
+    let side = |i: usize| {
+        let (e, q) = (pts[(i + 1) % pts.len()] - pts[i], p - pts[i]);
+        e.x * q.y - e.y * q.x
+    };
+    (0..pts.len()).all(|i| side(i) >= 0.0) || (0..pts.len()).all(|i| side(i) <= 0.0)
+}
+
 fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
@@ -1192,7 +1734,7 @@ mod tests {
         std::env::set_var("HOME", &home);
         std::env::set_var("APPDATA", &home);
         let ctx = egui::Context::default();
-        Rig { notes: super::Notes::new(&ctx), ctx, t: 0.0, img }
+        Rig { notes: super::Notes::new(&ctx), ctx, t: 0.0, img, tap: false }
     }
 
     /// Drives `Notes::canvas` headlessly: 1000x750 image shown at 0.8 = exactly the 800x600 screen.
@@ -1201,13 +1743,17 @@ mod tests {
         notes: super::Notes,
         t: f64,
         img: &'static str,
+        /// `Notes::keys` said Space was tapped (last frame).
+        tap: bool,
     }
     impl Rig {
         fn frame(&mut self, events: Vec<Event>) {
             self.t += 0.1;
             let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.t), events, ..Default::default() };
-            let (notes, img) = (&mut self.notes, self.img);
+            let (notes, img, tap) = (&mut self.notes, self.img, &mut self.tap);
             let mut out = self.ctx.run_ui(input, |ui| {
+                // as app.rs: its keys (Label mode's first) only when no text field has focus
+                *tap = !ui.ctx().egui_wants_keyboard_input() && notes.keys(ui.ctx());
                 let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
                 let resp = ui.interact(rect, egui::Id::unique("canvas"), egui::Sense::click_and_drag());
                 let view = pipeline::gpu::View { scale: 0.8, offset: egui::Vec2::ZERO, quarter_turns: 0 };
@@ -1228,8 +1774,86 @@ mod tests {
             self.frame(vec![]);
         }
         fn key(&mut self, key: Key) {
-            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+            self.key_mod(key, Modifiers::NONE);
         }
+        fn key_mod(&mut self, key: Key, modifiers: Modifiers) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }]);
+        }
+    }
+
+    #[test]
+    fn label_mode() {
+        let mut r = rig("/nonexistent/notes-ui-label.IIQ");
+        let set = notes::power_pole_template();
+        let (c1, c2) = (set.classes[0].id.clone(), set.classes[1].id.clone());
+        assert_eq!(set.classes[1].key, Some('2'));
+        r.notes.set = Some(set);
+        r.notes.label = true;
+        r.frame(vec![]);
+
+        // draw -> a box with the first class, picker open; Enter = done
+        r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0));
+        assert_eq!(r.notes.list.len(), 1);
+        assert_eq!((r.notes.list[0].kind, r.notes.list[0].pos, r.notes.list[0].class.as_ref()), (Kind::Rect, [0.125, 0.2, 0.375, 0.4], Some(&c1)));
+        assert!(r.notes.pick.as_ref().is_some_and(|p| p.new));
+        r.key(Key::Enter);
+        assert!(r.notes.pick.is_none());
+        // a click without a drag: no pin in Label mode
+        r.drag(pos2(600.0, 500.0), pos2(600.0, 500.0));
+        assert_eq!(r.notes.list.len(), 1);
+
+        // draw, Esc in the picker = the box is gone (and no undo step left behind)
+        r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
+        assert_eq!(r.notes.list.len(), 2);
+        r.key(Key::Escape);
+        assert_eq!((r.notes.list.len(), r.notes.undo.len(), r.notes.label), (1, 1, true));
+
+        // draw, class key 2 in the picker, Enter: one undo step; the class is remembered
+        r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
+        r.key(Key::Num2);
+        r.key(Key::Enter);
+        assert_eq!(r.notes.list[1].class.as_ref(), Some(&c2));
+        assert_eq!(r.notes.cur_class(), Some(c2.clone()));
+        r.key_mod(Key::Z, Modifiers::COMMAND);
+        assert_eq!(r.notes.list.len(), 1);
+        r.key_mod(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!((r.notes.list.len(), r.notes.list[1].class.as_ref()), (2, Some(&c2)));
+
+        // select the first box; drag its right edge, then its body
+        let id = r.notes.list[0].id;
+        r.notes.sel = Some(id);
+        r.frame(vec![]);
+        r.drag(pos2(300.0, 180.0), pos2(340.0, 180.0));
+        assert_eq!(r.notes.list[0].pos, [0.125, 0.2, 0.425, 0.4]);
+        r.drag(pos2(200.0, 180.0), pos2(200.0, 210.0));
+        let p = r.notes.list[0].pos;
+        assert!((p[1] - 0.25).abs() < 1e-5 && (p[3] - 0.45).abs() < 1e-5 && p[0] == 0.125, "{p:?}");
+        r.key_mod(Key::Z, Modifiers::COMMAND); // undo the move
+        assert_eq!(r.notes.list[0].pos, [0.125, 0.2, 0.425, 0.4]);
+        // class key on the selected box; Delete removes it
+        r.key(Key::Num2);
+        assert_eq!(r.notes.list[0].class.as_ref(), Some(&c2));
+        r.key(Key::Delete);
+        assert_eq!(r.notes.list.len(), 1);
+
+        // Space: held = the canvas pans (no box), tapped = fit / 100 %
+        let space = |pressed| Event::Key { key: Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        r.frame(vec![space(true)]);
+        assert!(!r.notes.owns_pointer());
+        r.drag(pos2(100.0, 400.0), pos2(200.0, 500.0));
+        assert_eq!(r.notes.list.len(), 1);
+        r.frame(vec![space(false)]);
+        assert!(!r.tap && r.notes.owns_pointer()); // it panned: not a tap
+        r.frame(vec![space(true)]);
+        r.frame(vec![space(false)]);
+        assert!(r.tap);
+
+        // Esc (no picker) leaves Label mode
+        r.key(Key::Escape);
+        assert!(!r.notes.label);
+        r.notes.list.clear();
+        r.notes.save();
     }
 
     #[test]

@@ -743,6 +743,7 @@ impl App {
             }
             return;
         }
+        let space_tap = self.notes.keys(ctx); // Label mode takes Space first: held = pan, tap = fit / 100 %
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
         let (mut next, mut prev, mut up, mut down) = (0, 0, 0, 0);
@@ -755,7 +756,7 @@ impl App {
         let zin = k(cmd, Key::Plus) || k(cmd, Key::Equals);
         let zout = k(cmd, Key::Minus);
         let fit = k(cmd, Key::Num0);
-        let space = k(Modifiers::NONE, Key::Space);
+        let space = k(Modifiers::NONE, Key::Space) || space_tap;
         let full = k(Modifiers::NONE, Key::F);
         let info = k(Modifiers::NONE, Key::I);
         let adjust = k(Modifiers::NONE, Key::E);
@@ -1707,7 +1708,7 @@ impl eframe::App for App {
                 if self.show_info {
                     self.info_panel(ui, full);
                 }
-                if let Some((z, o)) = self.notes.panel(ui, full, if self.show_adjust { adjust::WIDTH + 10.0 } else { 0.0 }, &self.files) {
+                if let Some((z, o)) = self.notes.panel(ui, full, if self.show_adjust { adjust::WIDTH + 10.0 } else { 0.0 }, &self.files, &mut self.ai) {
                     (self.zoom, self.offset) = (Some(z), o);
                 }
             }
