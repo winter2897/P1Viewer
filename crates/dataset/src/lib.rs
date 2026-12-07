@@ -140,7 +140,7 @@ pub struct Version {
 
 /// Versions directly inside `dir` (`<user_dir>/datasets/<project>/`), newest (name) first.
 pub fn versions(dir: &Path) -> Vec<Version> {
-    let mut v: Vec<Version> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| version(&e.ok()?.path())).collect();
+    let mut v: Vec<Version> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| version(&e.ok()?.path())).filter(|v| !v.path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect(); // .name = import in progress
     v.sort_by(|a, b| b.path.cmp(&a.path));
     v
 }
@@ -528,6 +528,73 @@ impl Rng {
 
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ *c as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+// --- moving a version between computers --------------------------------------
+
+fn zip_err(e: zip::result::ZipError) -> io::Error {
+    io::Error::other(e)
+}
+
+/// Pack a version folder into one file (`.p1dataset`, a zip with the folder at its root),
+/// leaving its training runs out.
+pub fn pack(version: &Path, out: &Path) -> io::Result<()> {
+    let name = version.file_name().ok_or_else(|| io::Error::other("no folder name"))?.to_string_lossy().into_owned();
+    let part = out.with_extension("part");
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&part)?);
+    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
+    let mut dirs = vec![version.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d)? {
+            let p = e?.path();
+            let rel = p.strip_prefix(version).map_err(io::Error::other)?;
+            if rel == Path::new("run") {
+                continue;
+            }
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                z.start_file(format!("{name}/{}", rel.to_string_lossy().replace('\\', "/")), o).map_err(zip_err)?;
+                io::copy(&mut std::fs::File::open(&p)?, &mut z)?;
+            }
+        }
+    }
+    z.finish().map_err(zip_err)?;
+    std::fs::rename(part, out)
+}
+
+/// Unpack a `pack`ed file into `root_of(its project)/<version>`. Returns the project's label set
+/// and the new folder. AlreadyExists when that version is here already.
+pub fn unpack(file: &Path, root_of: &dyn Fn(&str) -> PathBuf) -> io::Result<(LabelSet, PathBuf)> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a P1Viewer dataset");
+    let mut z = zip::ZipArchive::new(std::fs::File::open(file)?).map_err(|_| bad())?;
+    let top = z.file_names().find_map(|n| n.strip_suffix("/dataset.json")).filter(|t| !t.is_empty() && !t.starts_with('.') && !t.contains(['/', '\\'])).ok_or_else(bad)?.to_string();
+    let meta: serde_json::Value = serde_json::from_reader(z.by_name(&format!("{top}/dataset.json")).map_err(zip_err)?)?;
+    let set: LabelSet = serde_json::from_value(meta["label_set"].clone()).map_err(|_| bad())?;
+    let dest = root_of(&set.name).join(&top);
+    if dest.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("dataset {top} is already in project {}", set.name)));
+    }
+    let part = root_of(&set.name).join(format!(".{top}"));
+    let _ = std::fs::remove_dir_all(&part);
+    let r = (|| {
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).map_err(zip_err)?;
+            // enclosed_name: no absolute paths or ".." out of the folder
+            let Some(rel) = f.enclosed_name().and_then(|p| p.strip_prefix(&top).ok().map(Path::to_path_buf)) else { continue };
+            if f.is_dir() || rel.as_os_str().is_empty() {
+                continue;
+            }
+            let p = part.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap_or(&part))?;
+            io::copy(&mut f, &mut std::fs::File::create(p)?)?;
+        }
+        std::fs::rename(&part, &dest)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&part);
+    }
+    r.map(|_| (set, dest))
 }
 
 #[cfg(test)]

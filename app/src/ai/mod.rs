@@ -67,6 +67,8 @@ enum J {
     Models,
     Versions,
     Detect,
+    /// Export or import of a dataset version.
+    Pack,
 }
 
 struct FileInfo {
@@ -98,6 +100,8 @@ enum Msg {
     /// A model that failed to load, with the raw error.
     Broken(PathBuf, String),
     Saved(PathBuf),
+    /// Dataset export / import finished: the message, and an imported version to train on.
+    Packed(Result<String, String>, Option<PathBuf>),
 }
 
 struct Job {
@@ -167,6 +171,8 @@ pub struct Studio {
     pub toast: Option<String>,
     /// Set when a folder Find finishes; app.rs switches the filter to Suggestions and clears it.
     pub found: bool,
+    /// A dataset import opened this project; app.rs hands it to the Annotate panel.
+    pub opened: Option<String>,
     p: Prefs,
     tab: Tab,
     jobs: HashMap<J, Job>,
@@ -182,6 +188,8 @@ pub struct Studio {
     health: Health,
     env: Option<train::EnvState>,
     versions: Vec<dataset::Version>,
+    /// The dataset version Train uses; None = the current labels (a new version if they changed).
+    train_on: Option<PathBuf>,
     curve: Vec<(u32, f32, Option<f32>, Option<f32>)>,
     epochs: u32,
     log: VecDeque<String>,
@@ -209,6 +217,7 @@ impl Studio {
             start_labeling: false,
             toast: None,
             found: false,
+            opened: None,
             p,
             tab: Tab::Train,
             jobs: HashMap::new(),
@@ -222,6 +231,7 @@ impl Studio {
             health: Health::default(),
             env: None,
             versions: Vec::new(),
+            train_on: None,
             curve: Vec::new(),
             epochs: 0,
             log: VecDeque::new(),
@@ -275,6 +285,7 @@ impl Studio {
         }
         if project != self.project {
             self.project = project;
+            self.train_on = None;
             self.files.clear();
             self.health = Health::default();
             self.list_models(ctx);
@@ -357,6 +368,14 @@ impl Studio {
                 }
                 Msg::Env(s) => self.env = Some(s),
                 Msg::Versions(v) => self.versions = v,
+                Msg::Packed(r, version) => {
+                    self.toast = Some(r.unwrap_or_else(|e| e));
+                    self.reload(ctx); // an import may have switched the project
+                    self.list_versions(ctx);
+                    if version.is_some() {
+                        (self.train_on, self.opened) = (version, self.project.clone());
+                    }
+                }
                 Msg::Train(e) => match e {
                     train::Event::Log(l) => {
                         self.log.push_back(l);
@@ -488,6 +507,7 @@ impl Studio {
         let opts = dataset::Opts { tile: self.p.tile, classes: self.ready().iter().map(|c| c.id.clone()).collect(), ..Default::default() };
         let topts = train::TrainOpts { epochs: self.p.epochs, batch: self.p.batch, resolution: self.p.res, ..Default::default() };
         let install = matches!(self.env, Some(train::EnvState::Missing));
+        let chosen = self.train_on.clone().filter(|p| p.join("dataset.json").exists());
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
         self.log.clear();
@@ -504,10 +524,14 @@ impl Studio {
             tx.progress(0.0, "Checking labels");
             let root = datasets_dir(&set.name);
             let fp = dataset::fingerprint(&files, &set, &opts);
-            let ds = match dataset::versions(&root).into_iter().next().filter(|v| v.fingerprint == fp) {
-                Some(v) => {
-                    tx.log(format!("Labels unchanged since dataset {}: reusing it", name_of(&v.path)));
-                    v.path
+            let ds = match chosen.map(|p| (p, true)).or_else(|| dataset::versions(&root).into_iter().next().filter(|v| v.fingerprint == fp).map(|v| (v.path, false))) {
+                Some((p, true)) => {
+                    tx.log(format!("Training on the chosen dataset {}", name_of(&p)));
+                    p
+                }
+                Some((v, _)) => {
+                    tx.log(format!("Labels unchanged since dataset {}: reusing it", name_of(&v)));
+                    v
                 }
                 None => {
                     let out = unique_dir(&root, &stamp(&notes::iso_utc(notes::now())));
@@ -638,6 +662,39 @@ impl Studio {
                 self.msg = Some(("Export failed.".into(), e.to_string()));
             }
         }
+    }
+
+    /// Save a dataset version as one `.p1dataset` file, to train on another computer.
+    fn export_version(&mut self, ctx: &egui::Context, v: &Path) {
+        let name = format!("{} {}.p1dataset", self.project.as_deref().map(train::dir_name).unwrap_or_default(), name_of(v));
+        let Some(out) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).set_file_name(name).save_file() else { return };
+        let v = v.to_path_buf();
+        self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
+            tx.progress(0.0, "Exporting the dataset…");
+            let r = dataset::pack(&v, &out).map(|_| format!("Dataset exported to {}", name_of(&out))).map_err(|e| format!("Export failed: {e}"));
+            tx.send(Msg::Packed(r, None));
+        }));
+    }
+
+    /// Add a `.p1dataset` to its project (created from the file's classes if missing), open that
+    /// project and choose the version for Train.
+    fn import_version(&mut self, ctx: &egui::Context) {
+        let Some(file) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).pick_file() else { return };
+        self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
+            tx.progress(0.0, "Importing the dataset…");
+            let r = dataset::unpack(&file, &|p: &str| datasets_dir(p)).and_then(|(mut set, dir)| {
+                if notes::load_project(&set.name).is_err() {
+                    set.folders.clear(); // the other computer's image folders
+                    notes::save_project(&set)?;
+                }
+                notes::set_active_project(&set.name)?;
+                Ok((format!("Dataset {} added to project {}: ready to train", name_of(&dir), set.name), dir))
+            });
+            match r {
+                Ok((m, dir)) => tx.send(Msg::Packed(Ok(m), Some(dir))),
+                Err(e) => tx.send(Msg::Packed(Err(format!("Import failed: {e}")), None)),
+            }
+        }));
     }
 
     /// Move a model file or a dataset version folder to the Trash.

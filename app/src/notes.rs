@@ -1004,10 +1004,15 @@ impl Notes {
         let plus = adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(24.0, 24.0)), ph::PLUS, "New project…");
         self.new_project_menu(&plus);
         if let Some(name) = pick {
-            match notes::load_project(&name).and_then(|s| notes::set_active_project(&name).map(|_| s)) {
-                Ok(s) => self.set = Some(s),
-                Err(e) => self.toast = Some(format!("Could not open project {name}: {e}")),
-            }
+            self.open_project(&name);
+        }
+    }
+
+    /// Make `name` the active project (the dropdown, or a dataset import in AI Studio).
+    pub fn open_project(&mut self, name: &str) {
+        match notes::load_project(name).and_then(|s| notes::set_active_project(name).map(|_| s)) {
+            Ok(s) => self.set = Some(s),
+            Err(e) => self.toast = Some(format!("Could not open project {name}: {e}")),
         }
     }
 

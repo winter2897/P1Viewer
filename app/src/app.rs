@@ -1854,6 +1854,9 @@ impl eframe::App for App {
         if !touched.is_empty() {
             self.scan(&ctx, touched);
         }
+        if let Some(p) = self.ai.opened.take() {
+            self.notes.open_project(&p);
+        }
         if std::mem::take(&mut self.ai.found) {
             self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
         }

@@ -300,3 +300,23 @@ fn done_needed_matches_split() {
     let fl: Vec<PathBuf> = ["a", "b", "c"].iter().map(|d| PathBuf::from(format!("/f/{d}/0001.IIQ"))).collect();
     assert_eq!(done_needed(&fl.iter().map(PathBuf::as_path).collect::<Vec<_>>(), 0.15), 0);
 }
+
+#[test]
+fn pack_unpack() {
+    let d = tmp("pack");
+    let v = d.join("a").join("20261207-0941");
+    for (f, b) in [("dataset.json", r#"{"label_set": {"name": "Poles", "classes": []}}"#), ("train/0001.jpg", "jpg"), ("run/train.log", "log")] {
+        std::fs::create_dir_all(v.join(f).parent().unwrap()).unwrap();
+        std::fs::write(v.join(f), b).unwrap();
+    }
+    let file = d.join("x.p1dataset");
+    pack(&v, &file).unwrap();
+    let root = d.join("b");
+    let (set, out) = unpack(&file, &|p| root.join(p)).unwrap();
+    assert_eq!((set.name.as_str(), out.clone()), ("Poles", root.join("Poles/20261207-0941")));
+    assert_eq!(std::fs::read_to_string(out.join("train/0001.jpg")).unwrap(), "jpg");
+    assert!(!out.join("run").exists(), "training runs stay home");
+    assert_eq!(unpack(&file, &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(unpack(&v.join("dataset.json"), &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -10,3 +10,4 @@ serde.workspace = true
 serde_json.workspace = true
 image.workspace = true
 rayon.workspace = true
+zip = { version = "2", default-features = false } # stored: tiles are JPEG already

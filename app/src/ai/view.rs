@@ -237,8 +237,14 @@ impl Studio {
         if self.set.is_some() {
             return false;
         }
-        kit::empty(ui, icon, "No project yet", "Create a project and its defect classes in Annotate (N).");
+        kit::empty(ui, icon, "No project yet", "Create a project and its defect classes in Annotate (N), or import a dataset to train.");
         self.annotate_button(ui);
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            if kit::button(ui, ph::FILE_ARROW_UP, "Import dataset…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…")) {
+                self.import_version(ui.ctx());
+            }
+        });
         true
     }
 
@@ -284,7 +290,7 @@ impl Studio {
     // --- Train --------------------------------------------------------------------
 
     fn train_tab(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) -> Option<PathBuf> {
-        if self.no_project(ui, ph::CHART_LINE_UP) || self.no_folders(ui, dir) {
+        if self.no_project(ui, ph::CHART_LINE_UP) || (self.versions.is_empty() && self.no_folders(ui, dir)) {
             return None;
         }
         let go = self.ready_card(ui);
@@ -408,7 +414,10 @@ impl Studio {
         let ready = self.ready().len();
         let done = self.files.iter().filter(|f| f.done).count();
         let missing = matches!(self.env, Some(train::EnvState::Missing));
-        let blocked = if self.scanned.is_none() {
+        let chosen = self.train_on.as_ref().and_then(|p| self.versions.iter().find(|v| &v.path == p)).map(|v| (pretty(&name_of(&v.path)), v.stats.images));
+        let blocked = if chosen.is_some() {
+            None // a chosen version is trained as it is
+        } else if self.scanned.is_none() {
             Some("Counting images…".to_string())
         } else if set.classes.is_empty() {
             Some("Add defect classes in Annotate first.".to_string())
@@ -427,7 +436,16 @@ impl Studio {
         let new = since.map_or(0, |m| m.1);
         // had == 0: the model's dataset is unknown here (imported, deleted), so retraining may help
         let up_to_date = since.is_some_and(|(had, new)| had > 0 && new == 0) && !self.settings_changed();
-        let blocked = blocked.or_else(|| up_to_date.then(|| "Your model already uses every label and these settings. Label more images or change Details, then retrain.".to_string()));
+        let blocked = if chosen.is_some() {
+            match &self.env {
+                None => Some("Checking the training tools…".to_string()),
+                Some(train::EnvState::Installing) => Some("Another P1Viewer window is installing the training tools.".to_string()),
+                _ => None,
+            }
+        } else {
+            blocked
+        };
+        let blocked = blocked.or_else(|| (up_to_date && chosen.is_none()).then(|| "Your model already uses every label and these settings. Label more images or change Details, then retrain.".to_string()));
         let (mut start, mut stop) = (false, false);
         ui.add_space(14.0);
         kit::group(ui, |ui| {
@@ -441,7 +459,11 @@ impl Studio {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         let since = if new > 0 { format!("  ·  {new} new labels since the model in use") } else { String::new() };
-                        ui.label(RichText::new(format!("{ready} class{}  ·  {done} done images{since}", if ready == 1 { "" } else { "es" })).font(semibold(12.5)).color(TEXT));
+                        let what = match &chosen {
+                            Some((name, images)) => format!("Dataset {name}  ·  {images} images  (chosen in Details)"),
+                            None => format!("{ready} class{}  ·  {done} done images{since}", if ready == 1 { "" } else { "es" }),
+                        };
+                        ui.label(RichText::new(what).font(semibold(12.5)).color(TEXT));
                         let env = match &self.env {
                             Some(train::EnvState::Ready { device, .. }) => format!("Runs on this computer: {}. Takes from minutes to hours.", device_name(device)),
                             Some(train::EnvState::Missing) => format!("First time: downloads the training tools ({}).", train::INSTALL_SIZE),
@@ -542,22 +564,35 @@ impl Studio {
     }
 
     fn versions_list(&mut self, ui: &mut Ui, busy: bool) {
+        let mut import = false;
         kit::section(ui, "Dataset versions", |ui| {
-            ui.label(RichText::new("Train makes a new one when labels or done marks change").size(11.0).color(DIM));
+            import = kit::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, (busy || self.running(J::Pack).is_some()).then_some("Busy…"));
+            ui.label(RichText::new("Click one to train on it; click again for the current labels").size(11.0).color(DIM));
         });
+        if import {
+            self.import_version(ui.ctx());
+        }
         kit::group(ui, |ui| {
             if self.versions.is_empty() {
                 kit::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here.", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 2.0;
-            let (mut del, mut show) = (None, None);
+            let (mut del, mut show, mut export, mut pick) = (None, None, None, None);
             for (i, v) in self.versions.iter().enumerate() {
                 let name = name_of(&v.path);
                 let models = self.models.iter().filter(|m| m.meta.as_ref().is_ok_and(|m| m.dataset["version"] == name.as_str())).count();
-                let (r, _) = kit::row(ui, 44.0, false);
+                let chosen = self.train_on.as_ref() == Some(&v.path);
+                let (r, resp) = kit::row(ui, 44.0, chosen);
+                if resp.clicked() && !busy {
+                    pick = Some(v.path.clone());
+                }
                 let trash = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(26.0, 26.0));
-                let open = trash.translate(vec2(-30.0, 0.0));
+                let exp = trash.translate(vec2(-30.0, 0.0));
+                let open = exp.translate(vec2(-30.0, 0.0));
+                if self.running(J::Pack).is_none() && crate::adjust::icon_button(ui, exp, ph::EXPORT, "Export… (to train on another computer)").clicked() {
+                    export = Some(v.path.clone());
+                }
                 let reveal_tip = if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" };
                 if crate::adjust::icon_button(ui, open, ph::FOLDER_OPEN, reveal_tip).clicked() {
                     show = Some(v.path.clone());
@@ -569,7 +604,9 @@ impl Studio {
                 p.text(pos2(r.left() + 16.0, r.center().y), Align2::CENTER_CENTER, ph::DATABASE, FontId::proportional(16.0), if i == 0 { BLUE } else { DIM });
                 let x = r.left() + 34.0;
                 let tr = kit::text(p, pos2(x, r.top() + 14.0), Align2::LEFT_CENTER, &pretty(&name), semibold(12.5), TEXT, 220.0);
-                if i == 0 {
+                if chosen {
+                    pill(p, pos2(tr.right() + 8.0, tr.center().y), "Train on this", BLUE);
+                } else if i == 0 {
                     pill(p, pos2(tr.right() + 8.0, tr.center().y), "Latest", Color32::from_white_alpha(28));
                 }
                 let tiles: usize = v.stats.tiles.iter().sum();
@@ -586,6 +623,12 @@ impl Studio {
             }
             if let Some(p) = show {
                 reveal(&p);
+            }
+            if let Some(p) = pick {
+                self.train_on = if self.train_on.as_ref() == Some(&p) { None } else { Some(p) };
+            }
+            if let Some(p) = export {
+                self.export_version(ui.ctx(), &p);
             }
             if del.is_some() {
                 self.confirm_delete = del;
