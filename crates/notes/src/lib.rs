@@ -199,6 +199,10 @@ pub struct LabelSet {
     /// AI Studio counts, exports and detects over these.
     #[serde(default)]
     pub folders: Vec<PathBuf>,
+    /// The one confidence threshold for this project's suggestions (Annotate panel slider);
+    /// None = 0.5. Detection keeps everything >= `SUGGEST_MIN`, this only filters what is shown.
+    #[serde(default)]
+    pub min_score: Option<f32>,
 }
 
 impl LabelSet {
@@ -219,6 +223,7 @@ pub fn power_pole_template() -> LabelSet {
     let c = |id: &str, name: &str, color: [u8; 4], key| Class { id: id.into(), name: name.into(), color, key: Some(key) };
     LabelSet {
         folders: Vec::new(),
+        min_score: None,
         name: "Power pole".into(),
         classes: vec![
             c("broken-insulator", "Broken insulator", PALETTE[0].1, '1'),

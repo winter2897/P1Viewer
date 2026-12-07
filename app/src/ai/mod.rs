@@ -493,6 +493,38 @@ impl Studio {
         Ok(())
     }
 
+    /// Run the active model on `files` (keeps >= `SUGGEST_MIN`; the panel slider filters).
+    /// Panel's "Find in this folder". Same Err reasons as `suggest`.
+    // ponytail: contract stub (PLAN §11); ai-studio-v3 adds the folder to the project and skips done images upstream
+    pub fn find(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) -> Result<(), &'static str> {
+        if self.running(J::Detect).is_some() {
+            return Err("Detection is already running");
+        }
+        if self.active_model().is_none() {
+            return Err("No trained model yet");
+        }
+        self.start_detect(ctx, files, SUGGEST_MIN);
+        Ok(())
+    }
+
+    /// The one next action for the Annotate panel, from the Studio's own health scan
+    /// (may start a background scan; cheap to call every frame).
+    // ponytail: contract stub (PLAN §11); ai-studio-v3 computes it
+    pub fn next_step(&mut self, _ctx: &egui::Context) -> NextStep {
+        match &self.project {
+            None => NextStep::NoProject,
+            Some(_) => NextStep::Label,
+        }
+    }
+
+    /// Open the Studio on Train (the panel's "Train…" / "Retrain").
+    pub fn open_train(&mut self, ctx: &egui::Context) {
+        self.p.tab = Tab::Train;
+        if !self.open {
+            self.toggle(ctx);
+        }
+    }
+
     /// Progress 0..1 of the running detection (`suggest` or Studio's batch), if any.
     pub fn suggest_progress(&self) -> Option<f32> {
         self.running(J::Detect).map(|j| j.progress)
@@ -531,6 +563,25 @@ impl Studio {
         self.list_models(ctx);
         self.list_versions(ctx);
     }
+}
+
+/// What the user should do next (Annotate panel's "Next" line). PLAN §11.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NextStep {
+    /// No active project: create one.
+    NoProject,
+    /// Keep labelling (no class close to ready yet).
+    Label,
+    /// Labels are enough but the split needs `more` done images for validation.
+    MarkDone { more: usize },
+    /// Ready to train these class names.
+    Train { classes: Vec<String> },
+    /// A model exists and `new` labels were added since its dataset.
+    Retrain { new: usize },
+    /// A model is in use and nothing changed: run it on the folder.
+    Find,
+    /// Training / detection running, progress 0..1.
+    Working(f32),
 }
 
 /// Lowest score `suggest` keeps.

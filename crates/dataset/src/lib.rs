@@ -107,6 +107,20 @@ pub fn split_of(paths: &[&Path], val_frac: f32) -> Vec<usize> {
     split(paths, val_frac)
 }
 
+/// How many more done images (next to the last one) the split needs before it sets any aside
+/// for validation; 0 = enough. Same rule as `split` (flights, else blocks of frames).
+pub fn done_needed(paths: &[&Path], val_frac: f32) -> usize {
+    let dir = paths.last().and_then(|p| p.parent()).unwrap_or(Path::new("")).to_path_buf();
+    // ponytail: simulates up to 200 extra frames; enough for the "blocks of >= 5" rule
+    let extra: Vec<PathBuf> = (0..200).map(|i| dir.join(format!("\u{10FFFF}{i:04}"))).collect();
+    (0..=extra.len())
+        .find(|&k| {
+            let all: Vec<&Path> = paths.iter().copied().chain(extra[..k].iter().map(PathBuf::as_path)).collect();
+            split(&all, val_frac).contains(&1)
+        })
+        .unwrap_or(extra.len())
+}
+
 /// A finished export ("dataset version"): `dataset.json` is written last, so a folder without it
 /// is incomplete.
 #[derive(Clone, Debug, PartialEq)]

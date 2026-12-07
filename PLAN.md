@@ -255,3 +255,31 @@ impl Studio { pub fn suggest(&mut self, ctx, file: &Path) -> Result<(), &'static
 pub const SUGGEST_MIN: f32 = 0.05;                                             // suggest giữ mọi box >= 0.05
 ```
 Mỗi phiên: test bằng HOME tạm (không đụng dữ liệu thật, thư mục IIQ chỉ đọc), chụp màn hình kiểm tra, commit trên nhánh riêng, **không push**.
+
+## 11. Annotate + AI mượt hơn: "Label → Train → Find" (chốt 2026-12-07)
+
+Nguồn: `docs/ux-review-annotate-ai.md`, bản review UX đi lại toàn bộ quy trình như người dùng mới; ảnh chụp không commit vì là ảnh khảo sát thật. Anh duyệt: "Làm luôn". Làm theo mục (c) Luồng đề xuất và (d) Bỏ/gộp của review. Không thêm tính năng nào ngoài: dòng **Next**, nút **Find in this folder**, câu hỏi khi bấm D lúc còn gợi ý chưa duyệt.
+
+Nguyên tắc: **bảng Annotate là "nhà" và luôn chỉ đúng một việc tiếp theo.** AI Studio chỉ còn **Train** (gồm "Ready?" ở đầu) · **Models**. Nhận diện chạy ngay trong bảng Annotate.
+
+### 11.1 Phân công (song song)
+| Phiên | Sở hữu | Mục review |
+|---|---|---|
+| `annotate-panel` | `app/src/notes.rs` | 3, 4 (Next), 5 (một slider = `LabelSet.min_score`, lọc trong `shown()` ở mọi chế độ), 6 (Accept shown, reject the rest), 7, 8, 9 (Esc giữ box), 16, nút Suggest here / Find in this folder |
+| `viewer-flow` | `app/src/app.rs` | 2 (`picked` → bật Annotate + lọc Suggestions), 6 (D khi còn gợi ý → hỏi; tự bỏ gợi ý dưới ngưỡng), 9 (D ngoài Annotate thì bật Annotate), 16 (không có dự án thì không có thanh lọc; huy hiệu đúng loại), S nhảy sang ảnh có gợi ý kế tiếp |
+| `ai-studio-v3` | `app/src/ai/*`, `crates/{dataset,train}` | 1 (bỏ tab Detect; `find` thêm thư mục vào dự án), 4 (thông báo có số qua `dataset::done_needed`), 10 (dự án chỉ đọc trong Studio), 11 (ngôn ngữ dễ hiểu, Details), 12 (không nhớ tab), 13 (Thùng rác), 14 (`train::import_model` + kiểm tra loại lỗi), 15, `next_step` |
+
+### 11.2 Contracts (CTO đã commit; chỉ thêm, không đổi)
+```rust
+// notes:   LabelSet { .., #[serde(default)] pub min_score: Option<f32> }   // None = 0.5
+// dataset: pub fn done_needed(paths: &[&Path], val_frac: f32) -> usize     // 0 = đủ để tách validation
+// app/src/ai/mod.rs
+pub enum NextStep { NoProject, Label, MarkDone { more: usize }, Train { classes: Vec<String> }, Retrain { new: usize }, Find, Working(f32) }
+impl Studio {
+    pub fn find(&mut self, ctx, files: Vec<PathBuf>) -> Result<(), &'static str>; // giữ >= SUGGEST_MIN
+    pub fn next_step(&mut self, ctx) -> NextStep;   // gọi mỗi frame được; tự quét nền
+    pub fn open_train(&mut self, ctx);              // mở Studio ở Train
+}
+```
+"Find in this folder" = các ảnh **chưa Xong** của thư mục đang mở; bảng Annotate tự lọc rồi truyền `files`. Số nhãn ở mọi nơi = nhãn trong ảnh Xong (rê chuột: "+N trong ảnh chưa Xong").
+Mỗi phiên: test bằng HOME tạm, chụp màn hình rồi tự soát, commit trên nhánh riêng, **không push**.

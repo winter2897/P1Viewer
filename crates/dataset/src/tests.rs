@@ -284,3 +284,18 @@ fn done_only_export_and_fingerprint() {
     }
     let _ = std::fs::remove_dir_all(&out);
 }
+
+#[test]
+fn done_needed_matches_split() {
+    let own: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("/f/a/{i:04}.IIQ"))).collect();
+    let refs: Vec<&Path> = own.iter().map(PathBuf::as_path).collect();
+    let k = done_needed(&refs, 0.15);
+    assert!(k > 0 && !split_of(&refs, 0.15).contains(&1));
+    let more: Vec<PathBuf> = (3..3 + k).map(|i| PathBuf::from(format!("/f/a/{i:04}.IIQ"))).collect();
+    let all: Vec<&Path> = own.iter().chain(&more).map(PathBuf::as_path).collect();
+    assert_eq!(done_needed(&all, 0.15), 0);
+    assert!(split_of(&all, 0.15).contains(&1));
+    // three flights split at once
+    let fl: Vec<PathBuf> = ["a", "b", "c"].iter().map(|d| PathBuf::from(format!("/f/{d}/0001.IIQ"))).collect();
+    assert_eq!(done_needed(&fl.iter().map(PathBuf::as_path).collect::<Vec<_>>(), 0.15), 0);
+}
