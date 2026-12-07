@@ -49,6 +49,31 @@ pub fn set_app_version(v: &str) {
     *APP_VERSION.lock().unwrap() = v.into();
 }
 
+/// Model sizes offered: (arch, name, default resolution). Only RF-DETR detection sizes whose code
+/// and weights are Apache-2.0 (rfdetr 1.13.0 README "License"); never Atto/Femto/Pico/XL/2XL (PML 1.0).
+pub const SIZES: [(&str, &str, u32); 4] = [("rfdetr-n", "Nano", 384), ("rfdetr-s", "Small", 512), ("rfdetr-m", "Medium", 576), ("rfdetr-l", "Large", 704)];
+
+/// Resolutions a size trains at: its default plus the larger tile sizes, all divisible by
+/// `patch_size * num_windows` (16 * 2 for N/S/M/L in rfdetr 1.13.0 `config.py`).
+pub fn resolutions(arch: &str) -> Vec<u32> {
+    let Some(&(_, _, def)) = SIZES.iter().find(|s| s.0 == arch) else { return Vec::new() };
+    let mut v: Vec<u32> = [def, 640, 896, 1120, 1344].into_iter().filter(|r| r % 32 == 0 && *r >= def).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// `res` if `arch` trains at it, else that size's default (1120-style values stay across sizes).
+pub fn valid_resolution(arch: &str, res: u32) -> u32 {
+    let v = resolutions(arch);
+    if v.contains(&res) { res } else { v.first().copied().unwrap_or(res) }
+}
+
+/// "Medium" for "rfdetr-m"; the arch itself when unknown.
+pub fn size_name(arch: &str) -> &str {
+    SIZES.iter().find(|s| s.0 == arch).map_or(arch, |s| s.1)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EnvState {
     Missing,

@@ -26,9 +26,13 @@ def device_name(want=None):
     return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
 
 
+# Apache-2.0 sizes only (code and weights, rfdetr 1.13.0 README); never Atto/Femto/Pico/XL/2XL (PML 1.0).
+SIZES = {"rfdetr-n": "RFDETRNano", "rfdetr-s": "RFDETRSmall", "rfdetr-m": "RFDETRMedium", "rfdetr-l": "RFDETRLarge"}
+
+
 def model_class(arch):
-    from rfdetr import RFDETRMedium
-    return {"rfdetr-m": RFDETRMedium}[arch]  # ponytail: only M (Apache-2.0); never XL/2XL (PML)
+    import rfdetr
+    return getattr(rfdetr, SIZES[arch])
 
 
 def num(v):
@@ -79,6 +83,7 @@ def train(dataset, out, opts):
     dev, res = device_name(opts.get("device")), opts["resolution"]
     batch = opts["batch"]
     emit("log", msg=f"device {dev}, resolution {res}, batch {batch}, epochs {epochs}")
+    emit("log", msg=f"loading {SIZES[opts['arch']]} COCO weights (downloaded once, on first use of this size)")
     model = model_class(opts["arch"])()
     resume = opts.get("resume")
     model.train(dataset_dir=str(dataset), output_dir=str(out), epochs=epochs, batch_size=batch,

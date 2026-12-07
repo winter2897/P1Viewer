@@ -53,13 +53,13 @@ fn p1model_round_trip() {
     let metrics = json!({"map50": 0.8, "map50_95": 0.5, "per_class": {"1": 0.6, "2": 0.4}, "best_epoch": 3,
                          "test": {"map50": 0.7, "map50_95": 0.45, "per_class": {"2": 0.3}}});
     set_app_version("0.1.1");
-    let opts = TrainOpts::default();
+    let opts = TrainOpts { arch: "rfdetr-s".into(), ..Default::default() };
     let models = d.join("models");
     let p = package(&models, &dataset_json(), &onnx, &metrics, 1120, &opts).unwrap();
     assert_eq!(p.parent().unwrap(), models.join("Cột điện – Khách A"));
     let m = read_meta(&p).unwrap();
     assert_eq!(m["format"], 1);
-    assert_eq!(m["arch"], "rfdetr-m");
+    assert_eq!(m["arch"], "rfdetr-s");
     assert_eq!(m["resolution"], 1120);
     assert_eq!(m["tile"], 1120);
     assert_eq!((m["epochs"].as_u64(), m["batch"].as_u64()), (Some(opts.epochs.into()), Some(opts.batch.into())));
@@ -88,6 +88,19 @@ fn p1model_round_trip() {
     assert!(list_in(&models, "nope").is_empty());
     assert!(read_meta(&onnx).is_err());
     fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn resolution_per_size() {
+    assert_eq!(resolutions("rfdetr-n"), vec![384, 640, 896, 1120, 1344]);
+    assert_eq!(resolutions("rfdetr-m"), vec![576, 640, 896, 1120, 1344]);
+    assert_eq!(resolutions("rfdetr-l"), vec![704, 896, 1120, 1344]);
+    assert!(resolutions("rfdetr-xl").is_empty()); // never offered (PML)
+    assert_eq!(valid_resolution("rfdetr-m", 1120), 1120);
+    assert_eq!(valid_resolution("rfdetr-m", 384), 576); // N's default isn't an M size
+    assert_eq!(valid_resolution("rfdetr-m", 728), 576); // not divisible by 32
+    assert_eq!(valid_resolution("rfdetr-l", 640), 704);
+    assert_eq!(size_name("rfdetr-s"), "Small");
 }
 
 #[test]

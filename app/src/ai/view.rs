@@ -554,7 +554,11 @@ impl Studio {
     fn details(&mut self, ui: &mut Ui, busy: bool) {
         ui.add_space(10.0);
         let (v, tile) = (self.versions.len(), self.p.tile);
-        let summary = format!("{} rounds  ·  batch {}  ·  {} px  ·  tile {} px  ·  {v} dataset version{}", self.p.epochs, self.p.batch, self.p.res, self.p.tile, if v == 1 { "" } else { "s" });
+        if train::valid_resolution(&self.p.arch, self.p.res) != self.p.res {
+            self.p.res = train::valid_resolution(&self.p.arch, self.p.res); // size changed, or an old pref
+        }
+        let size = train::size_name(&self.p.arch).to_string();
+        let summary = format!("{size}  ·  {} rounds  ·  batch {}  ·  {} px  ·  tile {} px  ·  {v} dataset version{}", self.p.epochs, self.p.batch, self.p.res, self.p.tile, if v == 1 { "" } else { "s" });
         self.details = Self::disclosure(ui, self.details, &summary);
         if !self.details {
             return;
@@ -567,9 +571,15 @@ impl Studio {
                 let mut b = self.p.batch as f32;
                 kit::slider(ui, "Batch size", "Lower it if training runs out of GPU memory", &mut b, 1.0, 32.0, 1.0, train::TrainOpts::default().batch as f32, !busy, |v| format!("{v:.0}"));
                 self.p.batch = b as u32;
+                let resp = kit::field_dropdown(ui, "Model size", &size, !busy).on_hover_text("Larger finds more but trains and runs slower. All sizes offered are Apache-2.0.");
+                egui::Popup::menu(&resp).show(|ui| {
+                    for (arch, name, res) in train::SIZES {
+                        ui.selectable_value(&mut self.p.arch, arch.to_string(), format!("{name}  ·  {res} px base"));
+                    }
+                });
                 let resp = kit::field_dropdown(ui, "Resolution", &format!("{} px", self.p.res), !busy);
                 egui::Popup::menu(&resp).show(|ui| {
-                    for v in [576, 728, 896, 1120] {
+                    for v in train::resolutions(&self.p.arch) {
                         ui.selectable_value(&mut self.p.res, v, format!("{v} px"));
                     }
                 });
@@ -747,7 +757,7 @@ impl Studio {
                         let tip = format!("{SCORE_TIP}\n\nmAP50 {:.3}  ·  mAP50-95 {:.3}", meta.metrics.map50, meta.metrics.map50_95);
                         match broken {
                             Some(e) => (title, BROKEN.to_string(), RED, e.clone()),
-                            None => (title, format!("{n} class{}  ·  score {}", if n == 1 { "" } else { "es" }, score(meta.metrics.map50)), DIM, tip),
+                            None => (title, format!("{}  ·  {n} class{}  ·  score {}", train::size_name(&meta.arch), if n == 1 { "" } else { "es" }, score(meta.metrics.map50)), DIM, tip),
                         }
                     }
                     Err(e) => (stem(&m.path), BROKEN.to_string(), RED, e.clone()),
@@ -776,6 +786,7 @@ impl Studio {
                 ("Score", score(meta.metrics.map50), BLUE),
                 ("mAP50", format!("{:.3}", meta.metrics.map50), BLUE),
                 ("mAP50-95", format!("{:.3}", meta.metrics.map50_95), CYAN),
+                ("Size", train::size_name(&meta.arch).to_string(), Color32::WHITE),
                 ("Tile", format!("{} px", meta.tile), Color32::WHITE),
             ],
         );

@@ -41,7 +41,8 @@ enum Tab {
 struct Prefs {
     /// Legacy: the studio's own folder list, moved into the project once (`reload`).
     folders: Vec<PathBuf>,
-    /// Details: dataset tile (source px), training epochs, batch size and resolution.
+    /// Details: model size (`train::SIZES`), dataset tile (source px), epochs, batch size, resolution.
+    arch: String,
     tile: u32,
     epochs: u32,
     batch: u32,
@@ -53,7 +54,7 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { folders: Vec::new(), tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, active_model: BTreeMap::new() }
+        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, active_model: BTreeMap::new() }
     }
 }
 
@@ -491,7 +492,7 @@ impl Studio {
     /// Training settings (Details) differ from the in-use model's; unknown counts as different.
     fn settings_changed(&self) -> bool {
         let m = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).and_then(|r| r.meta.as_ref().ok());
-        m.is_none_or(|m| (m.tile, m.resolution, m.epochs, m.batch) != (self.p.tile, self.p.res, self.p.epochs, self.p.batch))
+        m.is_none_or(|m| (m.arch.as_str(), m.tile, m.resolution, m.epochs, m.batch) != (self.p.arch.as_str(), self.p.tile, self.p.res, self.p.epochs, self.p.batch))
     }
 
     // --- actions (all long work on threads) ---------------------------------------
@@ -559,7 +560,8 @@ impl Studio {
     fn start_train(&mut self, ctx: &egui::Context) {
         let Some(set) = self.set.clone() else { return };
         let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
-        let topts = train::TrainOpts { epochs: self.p.epochs, batch: self.p.batch, resolution: self.p.res, ..Default::default() };
+        let (arch, res) = (self.p.arch.clone(), train::valid_resolution(&self.p.arch, self.p.res));
+        let topts = train::TrainOpts { arch, epochs: self.p.epochs, batch: self.p.batch, resolution: res, ..Default::default() };
         let chosen = self.train_on.clone().filter(|p| p.join("dataset.json").exists());
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);
