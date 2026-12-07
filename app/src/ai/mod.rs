@@ -49,12 +49,26 @@ struct Prefs {
     res: u32,
     /// project -> the .p1model in use
     active_model: BTreeMap<String, PathBuf>,
+    /// Details' "Start from".
+    start: Start,
+}
+
+/// Weights a training run starts from (Details).
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+enum Start {
+    /// RF-DETR's COCO weights.
+    #[default]
+    Coco,
+    /// The project's model in use (its `weights.pth`).
+    InUse,
+    /// A `.p1model` (its size, and whether it carries weights, read when picked) or an RF-DETR `.pth`.
+    File { path: PathBuf, arch: Option<String> },
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, active_model: BTreeMap::new() }
+        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, res: t.resolution, active_model: BTreeMap::new(), start: Start::Coco }
     }
 }
 
@@ -87,6 +101,8 @@ struct FileInfo {
 struct ModelRow {
     path: PathBuf,
     meta: Result<detect::Meta, String>,
+    /// Carries training weights: can be a "Start from".
+    weights: bool,
 }
 
 enum Msg {
@@ -330,7 +346,7 @@ impl Studio {
         };
         self.jobs.insert(J::Models, spawn(ctx, move |tx, _| {
             let v = train::list_models(&project); // newest first
-            tx.send(Msg::Models(v.into_iter().map(|path| ModelRow { meta: detect::read_meta(&path).map_err(|e| e.to_string()), path }).collect()));
+            tx.send(Msg::Models(v.into_iter().map(|path| ModelRow { meta: detect::read_meta(&path).map_err(|e| e.to_string()), weights: train::has_weights(&path), path }).collect()));
         }));
     }
 
@@ -489,6 +505,48 @@ impl Studio {
         same && self.scanned.is_some() && !self.settings_changed()
     }
 
+    /// The weights file Details' "Start from" points at (None = COCO), or why it can't be used.
+    fn start_point(&self) -> Result<Option<PathBuf>, String> {
+        self.start_of(&self.p.start)
+    }
+
+    fn start_of(&self, start: &Start) -> Result<Option<PathBuf>, String> {
+        let size = |a: &str| train::size_name(a).to_string();
+        match start {
+            Start::Coco => Ok(None),
+            Start::InUse => {
+                let row = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).ok_or("No model in use yet.")?;
+                let arch = row.meta.as_ref().map(|m| m.arch.clone()).map_err(|_| BROKEN.to_string())?;
+                if !row.weights {
+                    Err("The model in use was saved without training weights (older P1Viewer): start from RF-DETR base.".into())
+                } else if arch != self.p.arch {
+                    Err(format!("The model in use is {}: set Model size to {} to start from it.", size(&arch), size(&arch)))
+                } else {
+                    Ok(Some(row.path.clone()))
+                }
+            }
+            Start::File { path, arch } => match arch {
+                Some(a) if *a != self.p.arch => Err(format!("{} is {}: set Model size to {} to start from it.", name_of(path), size(a), size(a))),
+                _ if !path.exists() => Err(format!("{} is gone: pick another start.", name_of(path))),
+                _ => Ok(Some(path.clone())),
+            },
+        }
+    }
+
+    /// Details' "Model file…": a `.p1model` with weights (its size is kept), or an RF-DETR `.pth`.
+    fn pick_start(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("P1Viewer model or RF-DETR weights", &["p1model", "pth"]).pick_file() else { return };
+        if path.extension().is_some_and(|e| e == "pth") {
+            self.p.start = Start::File { path, arch: None };
+            return;
+        }
+        match detect::read_meta(&path) {
+            Ok(_) if !train::has_weights(&path) => self.msg = Some((format!("{} was saved without training weights (older P1Viewer), so training can't start from it.", name_of(&path)), String::new())),
+            Ok(m) => self.p.start = Start::File { path, arch: Some(m.arch) },
+            Err(e) => self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
+        }
+    }
+
     /// Training settings (Details) differ from the in-use model's; unknown counts as different.
     fn settings_changed(&self) -> bool {
         let m = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).and_then(|r| r.meta.as_ref().ok());
@@ -561,7 +619,8 @@ impl Studio {
         let Some(set) = self.set.clone() else { return };
         let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
         let (arch, res) = (self.p.arch.clone(), train::valid_resolution(&self.p.arch, self.p.res));
-        let topts = train::TrainOpts { arch, epochs: self.p.epochs, batch: self.p.batch, resolution: res, ..Default::default() };
+        let start = self.start_point().ok().flatten(); // the Train button is blocked on Err
+        let topts = train::TrainOpts { arch, epochs: self.p.epochs, batch: self.p.batch, resolution: res, start, ..Default::default() };
         let chosen = self.train_on.clone().filter(|p| p.join("dataset.json").exists());
         let files = self.scope_files();
         (self.curve, self.epochs, self.train_end) = (Vec::new(), self.p.epochs, None);

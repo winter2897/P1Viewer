@@ -496,7 +496,7 @@ impl Studio {
         };
         let new = self.since_model().map_or(0, |s| s.new);
         let up_to_date = chosen.is_none() && self.up_to_date();
-        let blocked = blocked.or(env.map(String::from)).or_else(|| {
+        let blocked = blocked.or(env.map(String::from)).or_else(|| self.start_point().err().map(|e| format!("Start from: {e}"))).or_else(|| {
             up_to_date.then(|| "Your model already learned from these done images, boxes and rejected suggestions with these settings. Label or review more images, or change Details, then retrain.".to_string())
         });
         let (mut start, mut stop) = (false, false);
@@ -590,12 +590,40 @@ impl Studio {
                     }
                 });
                 ui.label(RichText::new("Images are cut into tiles at full resolution; keep the resolution equal to the tile size so nothing is downscaled.").size(10.5).color(FAINT));
+                self.start_field(ui, busy);
             });
         });
         if self.p.tile != tile {
             self.gen += 1; // the fingerprint Retrain compares depends on it
         }
         self.versions_list(ui, busy);
+    }
+
+    /// Details' "Start from": RF-DETR base, the model in use, or a model file of the same size.
+    fn start_field(&mut self, ui: &mut Ui, busy: bool) {
+        let in_use = self.active_model().map(|m| pretty(&stem(m)));
+        let value = match &self.p.start {
+            Start::Coco => "RF-DETR base (COCO)".to_string(),
+            Start::InUse => format!("Model in use ({})", in_use.clone().unwrap_or_else(|| "none".into())),
+            Start::File { path, .. } => name_of(path),
+        };
+        let resp = kit::field_dropdown(ui, "Start from", &value, !busy).on_hover_text("Continue from earlier training instead of RF-DETR's general weights. A stopped run of the same settings continues from its checkpoint first.");
+        let mut pick = false;
+        let in_use_err = self.start_of(&Start::InUse).err();
+        egui::Popup::menu(&resp).show(|ui| {
+            ui.selectable_value(&mut self.p.start, Start::Coco, "RF-DETR base (COCO)");
+            let r = ui.add_enabled_ui(in_use_err.is_none(), |ui| ui.selectable_value(&mut self.p.start, Start::InUse, format!("Model in use{}", in_use.map(|d| format!(" ({d})")).unwrap_or_default())));
+            if let Some(e) = &in_use_err {
+                r.response.on_disabled_hover_text(e);
+            }
+            pick = ui.button("Model file…").on_hover_text(".p1model of the same size, or an RF-DETR .pth").clicked();
+        });
+        if pick {
+            self.pick_start();
+        }
+        if let Err(e) = self.start_point() {
+            ui.label(RichText::new(e).size(10.5).color(ORANGE));
+        }
     }
 
     /// Curve, stats and log of the current / last run.
@@ -810,6 +838,11 @@ impl Studio {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(format!("Score per class (mAP50 × 100), on the images set aside to check the model of {}", pretty(&stamp(&meta.trained_at)))).size(10.5).color(FAINT)).on_hover_text(SCORE_TIP);
+            let from = match meta.start_from.as_str() {
+                "" | "coco" => "RF-DETR base (COCO)".to_string(),
+                f => f.to_string(),
+            };
+            ui.label(RichText::new(format!("{} model, started from {from}", train::size_name(&meta.arch))).size(10.5).color(FAINT));
         });
     }
 

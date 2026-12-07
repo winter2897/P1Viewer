@@ -35,6 +35,8 @@ pub struct Meta {
     pub trained_at: String,
     pub dataset: serde_json::Value,
     pub app_version: String,
+    /// "coco" (RF-DETR's base weights) or the file name of the model training started from.
+    pub start_from: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

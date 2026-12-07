@@ -1,7 +1,7 @@
 """RF-DETR training driven by P1Viewer (crates/train). Contract: PLAN.md §9.2.
 
     train.py --probe                       print {"torch", "device"}; fetches pretrained weights (RF_HOME)
-    train.py <dataset> <out> '<opts json>' train; opts: arch, epochs, batch, resolution, device, resume
+    train.py <dataset> <out> '<opts json>' train; opts: arch, epochs, batch, resolution, device, resume, pretrain
 
 stdout carries only JSON lines: {"event": "log"|"epoch"|"done"|"failed", ...}; library noise goes to stderr.
 Stop: a "stop" line on stdin, stdin EOF or SIGTERM -> checkpoint <out>/last.ckpt, then {"event":"failed","error":"cancelled"}.
@@ -83,9 +83,12 @@ def train(dataset, out, opts):
     dev, res = device_name(opts.get("device")), opts["resolution"]
     batch = opts["batch"]
     emit("log", msg=f"device {dev}, resolution {res}, batch {batch}, epochs {epochs}")
-    emit("log", msg=f"loading {SIZES[opts['arch']]} COCO weights (downloaded once, on first use of this size)")
-    model = model_class(opts["arch"])()
-    resume = opts.get("resume")
+    resume, pretrain = opts.get("resume"), opts.get("pretrain")
+    if pretrain:  # a class list different from the dataset's gets a new head (rfdetr aligns num_classes)
+        model = model_class(opts["arch"])(pretrain_weights=pretrain)
+    else:
+        emit("log", msg=f"loading {SIZES[opts['arch']]} COCO weights (downloaded once, on first use of this size)")
+        model = model_class(opts["arch"])()
     model.train(dataset_dir=str(dataset), output_dir=str(out), epochs=epochs, batch_size=batch,
                 grad_accum_steps=max(1, 16 // batch), resolution=res, device=dev,
                 multi_scale=False,  # ponytail: fixed-GSD tiles; multi-scale at 1120 needs 2-4x memory (32 GB on MPS)
