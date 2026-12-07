@@ -760,7 +760,7 @@ impl Studio {
     /// Why `suggest` / `find` can't run now.
     fn detect_blocked(&self) -> Option<&'static str> {
         if self.running(J::Detect).is_some() {
-            Some("Find is already running")
+            Some("Already finding defects")
         } else if self.active_model().is_none() {
             Some("No trained model yet")
         } else {

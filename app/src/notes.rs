@@ -1704,7 +1704,7 @@ fn bar_button(a: &crate::ai::Action, finding: bool) -> Option<&'static str> {
 }
 
 /// Hover reason on rename / delete while `Studio::busy`.
-const BUSY: &str = "Wait for training / detection to finish";
+const BUSY: &str = "Wait for training or Find defects to finish";
 
 /// A project other than `except` already has this name: same file ignoring case and the
 /// characters file names can't hold (`notes::project_name_taken`).
