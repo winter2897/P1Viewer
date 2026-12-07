@@ -31,6 +31,9 @@ const FIND_SECS: (f32, f32) = (2.4, 20.0);
 /// Height of the Next footer (section bar + two-line row).
 const NEXT_H: f32 = 30.0 + 50.0;
 
+/// The panel's model line: Ok(text), Err(why the model can't be loaded), None = no model file.
+type ModelLine = Option<Result<String, String>>;
+
 /// Labels per class: [in done images, in images not done yet].
 type Counts = [BTreeMap<String, usize>; 2];
 
@@ -157,6 +160,12 @@ pub struct Notes {
     warm: bool,
     /// Notes export running on its thread: its result toast.
     exporting: Option<std::sync::mpsc::Receiver<String>>,
+    /// Focus the last class's name with its text selected (just added).
+    focus_class: bool,
+    /// `select_first_suggestion` asked: the next image loaded selects its first shown suggestion.
+    first_sugg: bool,
+    /// The panel's model line, re-read every 2 s: (project, model, when, line; see `model_line`).
+    model_line: Option<(String, Option<PathBuf>, f64, ModelLine)>,
 }
 
 impl Notes {
@@ -165,7 +174,7 @@ impl Notes {
         let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
         let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: String::new(), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false, exporting: None }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), cache: HashMap::new(), toast: None, set, labels: false, rename: None, del_confirm: None, new_project: String::new(), jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, suggest_err: None, proj_files: None, done: None, warm: false, exporting: None, focus_class: false, first_sugg: false, model_line: None }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -207,7 +216,7 @@ impl Notes {
         if let Some(rx) = &self.exporting {
             match rx.try_recv() {
                 Ok(t) => self.toast = Some(t),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.toast = Some("Notes export failed".into()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.toast = Some("Export failed".into()),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return self.toast.take(),
             }
             self.exporting = None;
@@ -254,7 +263,17 @@ impl Notes {
             self.saved = self.list.clone();
             self.undo.clear();
             self.redo.clear();
+            if std::mem::take(&mut self.first_sugg) {
+                self.next_suggestion();
+            }
         }
+    }
+
+    /// The next image loaded selects (and centres on) its first shown suggestion: app.rs calls this
+    /// before it opens an image from the Suggestions filter or with S.
+    #[allow(dead_code)] // ponytail: app.rs (lane C) calls it once merged
+    pub fn select_first_suggestion(&mut self) {
+        self.first_sugg = true;
     }
 
     /// Write `list`; a change since the last save becomes an undo step.
@@ -289,7 +308,7 @@ impl Notes {
         self.save();
     }
 
-    /// Close the popover (↩, ⌘↩, Done, Esc, click-away): the note stays (⌘Z removes it), its edits
+    /// Close the popover (↩, ⌘↩, OK, Esc, click-away): the note stays (⌘Z removes it), its edits
     /// become one undo step, and nothing is selected, so a class key picks the class of the next box.
     fn close_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
@@ -484,8 +503,9 @@ impl Notes {
     /// (full RAW px), `adj` = live adjustments (geometry).
     #[allow(clippy::too_many_arguments)] // ponytail: the canvas's frame (rect, size, view, adj, path) from app.rs; a struct when it grows
     pub fn canvas(&mut self, ui: &mut Ui, resp: &egui::Response, rect: Rect, size: Vec2, view: View, adj: &Adjustments, path: &Path) {
-        self.sync(path);
         let fr = Frame { rect, size, view, adj: adj.clone() };
+        self.frame = Some(fr.clone()); // before `sync`: a first suggestion centres with this image's geometry
+        self.sync(path);
         let ctx = ui.ctx().clone();
         if !self.label {
             self.hl = None;
@@ -630,9 +650,11 @@ impl Notes {
                     self.save();
                     self.sel = Some(id);
                     self.show = true;
-                    self.open_edit(id, kind == Kind::Pin, hist);
+                    // a label needs nothing more (a class key still re-classes it while selected); a note gets its text
                     if class.is_some() {
                         self.labelled();
+                    } else {
+                        self.open_edit(id, kind == Kind::Pin, hist);
                     }
                 }
                 None => {}
@@ -766,7 +788,7 @@ impl Notes {
         let Some(i) = self.list.iter().position(|n| n.id == id) else { return };
         let mut n = self.list[i].clone();
         let (mut changed, mut close, mut delete) = (false, false, false);
-        let (mut class, mut review) = (None, None);
+        let mut class = None;
         let set = self.set.clone();
         let suggested = match &n.status {
             Status::Suggested { model, score } => Some((*score, model.clone())),
@@ -789,14 +811,14 @@ impl Notes {
                 let icon = if suggested.is_some() { ph::SPARKLE } else if n.kind == Kind::Pin { ph::MAP_PIN } else { ph::BOUNDING_BOX };
                 ui.painter().text(pos2(r.left() + 7.0, r.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(15.0), c32(n.color));
                 let class_name = n.class.as_deref().and_then(|c| set.as_ref()?.class(c)).map(|c| c.name.clone());
-                let title = if suggested.is_some() { "Suggestion".to_string() } else if n.kind == Kind::Pin { "Pin note".into() } else { class_name.unwrap_or_else(|| "Note box".into()) };
+                let title = if suggested.is_some() { "Suggestion".to_string() } else { class_name.unwrap_or_else(|| "Note".into()) };
                 let t = ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, title, semibold(13.0), Color32::WHITE);
                 if let Some((score, model)) = &suggested {
                     let g = ui.painter().layout_no_wrap(format!("{:.0}%", score * 100.0), FontId::proportional(11.0), Color32::from_gray(210));
                     let b = Rect::from_min_size(pos2(t.right() + 8.0, r.center().y - 9.0), vec2(g.size().x + 14.0, 18.0));
                     ui.painter().rect_filled(b, 9.0, Color32::from_white_alpha(22));
                     ui.painter().galley(b.center() - g.size() / 2.0, g, Color32::WHITE);
-                    ui.interact(b, Id::unique("note_score"), Sense::hover()).on_hover_text(format!("Detector confidence · {model}"));
+                    ui.interact(b, Id::unique("note_score"), Sense::hover()).on_hover_text(format!("Confidence · model {model}"));
                 }
                 let del = if cfg!(target_os = "macos") { "Delete (⌫)" } else { "Delete (Del)" };
                 if adjust::icon_button(ui, Rect::from_center_size(pos2(r.right() - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, del).clicked() {
@@ -859,20 +881,10 @@ impl Notes {
                     });
                 }
 
-                // footer: date + actions (same pills as Adjustments' Cancel / Apply)
+                // footer: OK (a suggestion is reviewed with the keys or its on-image ✓ ✕)
                 ui.add_space(12.0);
                 let (r, _) = ui.allocate_exact_size(vec2(iw, 26.0), Sense::hover());
-                ui.painter().text(pos2(r.left(), r.center().y), Align2::LEFT_CENTER, notes::iso_utc(n.modified)[..10].to_string(), FontId::proportional(10.5), Color32::from_gray(120));
-                let right = Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max);
-                if suggested.is_some() {
-                    if pill(ui, right, "Accept", BLUE, true).on_hover_text("Keep as a label (Enter)").clicked() {
-                        review = Some(true);
-                    }
-                    let rej = if cfg!(target_os = "macos") { "Not a defect (⌫)" } else { "Not a defect (Del)" };
-                    if pill(ui, right.translate(vec2(-76.0, 0.0)), "Reject", Color32::from_white_alpha(28), true).on_hover_text(rej).clicked() {
-                        review = Some(false);
-                    }
-                } else if pill(ui, right, "Done", BLUE, true).on_hover_text(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }).clicked() {
+                if suggested.is_none() && pill(ui, Rect::from_min_max(pos2(r.right() - 70.0, r.top()), r.max), "OK", BLUE, true).on_hover_text(if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" }).clicked() {
                     close = true;
                 }
             });
@@ -897,9 +909,6 @@ impl Notes {
         }
         if close {
             self.close_edit();
-        }
-        if let Some(accept) = review {
-            self.review(id, accept);
         }
     }
 
@@ -934,7 +943,8 @@ impl Notes {
                 ui.set_max_height(max_h);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                 self.header_ui(ui);
-                // Next stays in view under the scrolling part
+                // Next stays in view under the scrolling part; a thin handle shows there is more
+                ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
                 egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(max_h - 44.0 - NEXT_H).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     self.project_ui(ui, ai.busy());
@@ -961,7 +971,7 @@ impl Notes {
         let p = ui.painter();
         p.text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::BOUNDING_BOX, FontId::proportional(15.0), BLUE);
         let t = p.text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Annotate", semibold(13.0), Color32::WHITE);
-        p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| n.status != Status::Rejected).count().to_string(), FontId::proportional(11.5), DIM);
+        p.text(pos2(t.right() + 6.0, r.center().y), Align2::LEFT_CENTER, self.list.iter().filter(|n| self.shown(n)).count().to_string(), FontId::proportional(11.5), DIM);
         if adjust::icon_button(ui, b(0.0), ph::X, "Leave Annotate (N)").clicked() {
             self.label = false;
         }
@@ -972,7 +982,7 @@ impl Notes {
         }
     }
 
-    /// Footer: export this folder's annotations (CSV / JSON with GPS, as before).
+    /// Footer: export this folder's report (labels and notes, with GPS: Excel / CSV / JSON).
     fn export_ui(&mut self, ui: &mut Ui, folder: &[PathBuf]) {
         ui.add_space(4.0);
         let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 32.0), Sense::click());
@@ -981,7 +991,7 @@ impl Notes {
             ui.painter().rect_filled(r.shrink2(vec2(PAD - 6.0, 3.0)), 6.0, Color32::from_white_alpha(12));
         }
         ui.painter().text(pos2(r.left() + PAD + 8.0, r.center().y), Align2::CENTER_CENTER, ph::EXPORT, FontId::proportional(13.0), DIM);
-        ui.painter().text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Export folder annotations…", FontId::proportional(11.5), Color32::from_gray(200));
+        ui.painter().text(pos2(r.left() + PAD + 22.0, r.center().y), Align2::LEFT_CENTER, "Export report…", FontId::proportional(11.5), Color32::from_gray(200));
         egui::Popup::menu(&resp).show(|ui| {
             for (label, ext) in [("As Excel (.xlsx)…", "xlsx"), ("As CSV…", "csv"), ("As JSON…", "json")] {
                 if ui.button(label).clicked() {
@@ -1006,17 +1016,25 @@ impl Notes {
             (self.rename, self.del_confirm) = (None, None);
         }
         if let (true, Some(old)) = (self.labels, cur.clone()) {
-            // edit mode: the name is a text field, renamed on Enter / leaving it
+            // edit mode: the name is a framed text field, renamed on Enter or ✓ only (Esc / leaving it keeps the name)
             if busy {
                 self.rename = None;
             }
             let buf = self.rename.get_or_insert_with(|| old.clone());
             ui.painter().rect_filled(field, 6.0, Color32::from_black_alpha(60));
-            let te = ui.put(field, egui::TextEdit::singleline(buf).interactive(!busy).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(10, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0)));
-            let te = te.on_hover_text(if busy { BUSY } else { "Project name" });
+            let te = ui.put(field.shrink2(vec2(8.0, 0.0)), egui::TextEdit::singleline(buf).interactive(!busy).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(10, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0)));
+            let edge = if te.has_focus() { BLUE } else { Color32::from_white_alpha(if te.hovered() { 70 } else { 40 }) };
+            ui.painter().rect_stroke(field, 6.0, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            let te = te.on_hover_text(if busy { BUSY } else { "Project name: Enter or ✓ renames it" });
             let new = buf.trim().to_string();
-            if te.lost_focus() && new != old && !busy {
+            let can = new != old && !new.is_empty() && !busy;
+            let ok = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(24.0, 24.0));
+            let tick = if can { adjust::icon_button(ui, ok, ph::CHECK, "Rename").clicked() } else { false };
+            let (enter, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+            if tick || can && enter && te.lost_focus() {
                 self.rename_project(&old, &new);
+            } else if esc && te.lost_focus() {
+                self.rename = None;
             }
             return;
         }
@@ -1155,14 +1173,16 @@ impl Notes {
         }
     }
 
-    /// Label-set editor: colour, name, 1-key shortcut, delete; add class.
+    /// Label-set editor: colour, name, 1-key shortcut, delete; add class (its name focused and
+    /// selected; Enter in the last name adds another); delete project at the bottom.
     fn labels_ui(&mut self, ui: &mut Ui, busy: bool) {
         let Some(set) = &mut self.set else { return };
         let bar = section(ui, "Classes");
-        if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Done", BLUE, true).clicked() {
+        if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Close", BLUE, true).clicked() {
             self.labels = false;
         }
-        let (mut changed, mut del, mut key) = (false, None, None);
+        let (mut changed, mut del, mut key, mut add) = (false, None, None, false);
+        let last = set.classes.len().wrapping_sub(1);
         if set.classes.is_empty() {
             hint(ui, "No classes yet. Add the defect types this customer wants found.", PAD);
         }
@@ -1193,7 +1213,16 @@ impl Notes {
             // name
             let name = Rect::from_min_max(pos2(sw.right() + 8.0, r.top() + 4.0), pos2(r.right() - PAD - 58.0, r.bottom() - 4.0));
             ui.painter().rect_filled(name, 6.0, Color32::from_black_alpha(60));
-            changed |= ui.put(name, egui::TextEdit::singleline(&mut c.name).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0))).changed();
+            let te = ui.put(name, egui::TextEdit::singleline(&mut c.name).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0)));
+            changed |= te.changed();
+            if i == last && std::mem::take(&mut self.focus_class) {
+                // just added: typing replaces "New class"
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), te.id).unwrap_or_default();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&c.name)));
+                st.store(ui.ctx(), te.id);
+                te.request_focus();
+            }
+            add |= i == last && te.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
             // shortcut keycap
             let kr = Rect::from_min_size(pos2(name.right() + 6.0, name.top()), vec2(24.0, name.height()));
             ui.painter().rect(kr, 6.0, Color32::from_black_alpha(60), Stroke::new(1.0, Color32::from_white_alpha(25)), egui::StrokeKind::Inside);
@@ -1222,13 +1251,15 @@ impl Notes {
         }
         ui.painter().text(pos2(r.left() + PAD + 9.0, r.center().y), Align2::CENTER_CENTER, ph::PLUS, FontId::proportional(13.0), BLUE);
         ui.painter().text(pos2(r.left() + PAD + 26.0, r.center().y), Align2::LEFT_CENTER, "Add class", semibold(12.0), BLUE);
-        if resp.clicked() {
-            let key = "1234567890".chars().find(|k| set.classes.iter().all(|c| c.key != Some(*k)));
-            set.classes.push(notes::Class { id: set.new_id("New class"), name: "New class".into(), color: notes::PALETTE[set.classes.len() % notes::PALETTE.len()].1, key });
-            changed = true;
+        if resp.clicked() || add {
+            new_class(set);
+            (changed, self.focus_class) = (true, true);
         }
-        // delete project (asks once, inline)
-        ui.add_space(6.0);
+        // delete project (asks once, inline), apart from the class rows
+        ui.add_space(14.0);
+        let c = ui.cursor().min;
+        ui.painter().hline(c.x + PAD..=c.x + PANEL_W - PAD, c.y, Stroke::new(1.0, Color32::from_white_alpha(18)));
+        ui.add_space(4.0);
         let red = Color32::from_rgb(255, 69, 58);
         let name = set.name.clone();
         let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::click());
@@ -1349,16 +1380,16 @@ impl Notes {
         ui.add_space(6.0);
     }
 
-    /// The "Note" row, dimmed (not a training class): note-colour dot (click = colour), count of
-    /// plain notes here. True = row clicked.
+    /// The "Note" row, one dim line (not a training class): note-colour dot (click = colour), count
+    /// of plain notes here. True = row clicked.
     fn note_row(&mut self, ui: &mut Ui, on: bool) -> bool {
         let here = self.list.iter().filter(|n| n.class.is_none() && n.status == Status::Manual).count();
-        let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 38.0), Sense::click());
+        let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::click());
         let r = row.shrink2(vec2(PAD - 6.0, 1.0));
         if on || resp.hovered() {
             ui.painter().rect_filled(r, 6.0, Color32::from_white_alpha(if on { 26 } else { 12 }));
         }
-        let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.top() + 14.0);
+        let (x0, x1, y) = (r.left() + 6.0, r.right() - 6.0, r.center().y);
         // colour dot: palette + custom picker, as the old note popover
         let sw = Rect::from_center_size(pos2(x0 + 4.0, y), vec2(16.0, 16.0));
         let dot = ui.interact(sw, Id::unique("note_colour"), Sense::click()).on_hover_text("Note colour");
@@ -1391,8 +1422,7 @@ impl Notes {
             p.rect_filled(cnt, 9.0, c32(self.color).gamma_multiply(0.35));
         }
         p.galley(cnt.center() - cg.size() / 2.0, cg, if here > 0 { Color32::WHITE } else { Color32::from_gray(100) });
-        p.text(pos2(x0 + 14.0, r.bottom() - 8.0), Align2::LEFT_CENTER, "pins and plain boxes · not used for training", FontId::proportional(10.0), Color32::from_gray(115));
-        resp.on_hover_text(format!("{here} plain notes in this image")).clicked()
+        resp.on_hover_text(format!("Pins and plain boxes: in the report, not used for training\n{here} in this image")).clicked()
     }
 
     /// Labels per class over the project's folders and the open folder (cached note files and done marks).
@@ -1409,74 +1439,119 @@ impl Notes {
         self.counts(&set.name, &files)
     }
 
-    /// AI card: one dim line without a model; else the model, Suggest here / Find in this folder,
-    /// the confidence slider (saved in the project) and Accept shown, reject the rest.
+    /// The panel's model line, re-read every 2 s: Ok("Model of 7 Dec, 09:10 · quality 61") for the
+    /// model in use, Err(why) when the project has model files and none can be read (the Studio
+    /// skips those, so `model` is None), None when it has none.
+    fn model_line(&mut self, project: &str, model: Option<&PathBuf>, now: f64) -> ModelLine {
+        if let Some((p, m, t, l)) = &self.model_line {
+            if p == project && m.as_ref() == model && now - t < 2.0 {
+                return l.clone();
+            }
+        }
+        let l = match model {
+            Some(m) => {
+                let date = model_date(&m.file_stem().unwrap_or_default().to_string_lossy());
+                let q = detect::read_meta(m).ok().map(|meta| meta.metrics.map50).filter(|q| *q > 0.0);
+                Some(Ok(q.map_or_else(|| format!("Model of {date}"), |q| format!("Model of {date} · quality {:.0}", q * 100.0))))
+            }
+            None => {
+                let files = train::list_models(project);
+                let errs: Vec<String> = files.iter().filter_map(|f| detect::read_meta(f).err().map(|e| e.to_string())).collect();
+                (!files.is_empty() && errs.len() == files.len()).then(|| Err(errs[0].clone()))
+            }
+        };
+        self.model_line = Some((project.to_string(), model.cloned(), now, l.clone()));
+        l
+    }
+
+    /// AI: the model line (or why it can't be loaded), Find in this image / Find in this folder and
+    /// one status line; while this image has suggestions, the confidence slider (saved in the
+    /// project) and one row of key hints + Accept all. Nothing without a model or suggestions (Next says what to do).
     fn suggest_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
         let ctx = ui.ctx().clone();
         let Some(project) = self.set.as_ref().map(|s| s.name.clone()) else { return };
-        let model = ai.model().cloned(); // the one Suggest / Find run: chosen in Models, else newest
+        let model = ai.model().cloned(); // the one Find runs: chosen in Models, else newest
+        let line = self.model_line(&project, model.as_ref(), ctx.input(|i| i.time));
         let min = self.min_score();
         let all: Vec<f32> = self.list.iter().filter(|n| n.status != Status::Rejected).filter_map(score).collect();
         let shown = all.iter().filter(|s| **s >= min).count();
+        let running = ai.suggest_progress();
+        if line.is_none() && all.is_empty() && running.is_none() {
+            return;
+        }
         let bar = section(ui, "AI");
         if !all.is_empty() {
             ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{shown} of {} shown", all.len()), FontId::proportional(10.5), DIM);
         }
-        if model.is_none() && all.is_empty() {
-            hint(ui, "No model yet: see Next below.", PAD);
-            return;
+        let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
+        let (text, col) = match &line {
+            Some(Ok(l)) => (l.clone(), Color32::from_gray(200)),
+            Some(Err(e)) => (format!("Model can't be loaded: {e}"), DIM),
+            None => ("No model yet".into(), DIM),
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(text, FontId::proportional(11.5), col);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 2.0 * PAD);
+        ui.painter().galley(pos2(r.left() + PAD, r.center().y - 7.0), ui.painter().layout_job(job), col);
+        if let Some(Err(e)) = &line {
+            resp.on_hover_text(format!("The model file is damaged or from a newer P1Viewer: import it again or train again in AI Studio (A).\n{e}"));
         }
-        let stem = model.as_ref().and_then(|m| m.file_stem()).map(|s| model_date(&s.to_string_lossy()));
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
-        ui.painter().text(pos2(r.left() + PAD, r.center().y), Align2::LEFT_CENTER, stem.map_or("No model".into(), |d| format!("Model of {d}")), FontId::proportional(11.5), Color32::from_gray(200));
 
-        // Suggest here | Find in this folder (its not-done images)
+        // Find in this image | Find in this folder (its not-done images)
         let todo: Vec<PathBuf> = folder.iter().filter(|f| !self.is_done(&project, f)).cloned().collect();
-        let running = ai.suggest_progress();
         let ok = model.is_some() && running.is_none();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
         let r = r.shrink2(vec2(PAD, 0.0));
-        let a = Rect::from_min_max(r.min, pos2(r.left() + 104.0, r.bottom()));
-        let b = Rect::from_min_max(pos2(a.right() + 6.0, r.top()), r.max);
-        if pill(ui, a, &format!("{}  Suggest here", ph::SPARKLE), BLUE, ok).on_hover_text("Run the model on this image").clicked() {
+        let a = Rect::from_min_max(r.min, pos2(r.center().x - 3.0, r.bottom()));
+        let b = Rect::from_min_max(pos2(r.center().x + 3.0, r.top()), r.max);
+        if pill(ui, a, "Find in this image", BLUE, ok).on_hover_text("Find defects in this image").clicked() {
             if let Some(path) = self.path.clone() {
                 self.suggest_err = ai.suggest(&ctx, &path).err();
                 self.warm |= self.suggest_err.is_none();
             }
         }
-        if pill(ui, b, "Find in this folder", BLUE, ok && !todo.is_empty()).on_hover_text("Run the model on this folder's images not done yet").clicked() {
+        if pill(ui, b, "Find in this folder", BLUE, ok && !todo.is_empty()).on_hover_text("Find defects in this folder's images not done yet").clicked() {
             self.find_here(&ctx, ai, folder);
         }
-        // one status line under the buttons: progress, why it can't run, or what Find will do
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 24.0), Sense::hover());
-        let line = match (running, self.suggest_err) {
-            (Some(p), _) => {
+        // one status line under the buttons: progress, why it can't run, or what Find will do (only when it can run)
+        let status = match (running, self.suggest_err) {
+            (Some(p), _) => Some(format!("Finding defects… {:.0}%", p * 100.0)),
+            (None, Some(e)) => Some(format!("{e}.")),
+            _ if model.is_none() => None,
+            _ if todo.is_empty() => Some("Every image in this folder is done.".into()),
+            _ => {
+                let secs = FIND_SECS.0 * todo.len() as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
+                Some(format!("{} not done here · ≈ {}", plural(todo.len(), "image"), duration(secs)))
+            }
+        };
+        if let Some(status) = status {
+            let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 24.0), Sense::hover());
+            if let Some(p) = running {
                 let t = Rect::from_min_max(pos2(r.left() + PAD, r.bottom() - 4.0), pos2(r.right() - PAD, r.bottom() - 2.0));
                 ui.painter().rect_filled(t, 1.0, Color32::from_white_alpha(28));
                 ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * p.clamp(0.0, 1.0), t.height())), 1.0, BLUE);
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                format!("Detecting… {:.0}%", p * 100.0)
             }
-            (None, Some(e)) => format!("{e}."),
-            (None, None) if todo.is_empty() => "Every image in this folder is done.".into(),
-            (None, None) => {
-                let secs = FIND_SECS.0 * todo.len() as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
-                format!("{} not done here · ≈ {}", plural(todo.len(), "image"), duration(secs))
-            }
-        };
-        ui.painter().text(pos2(r.left() + PAD, r.center().y - 2.0), Align2::LEFT_CENTER, line, FontId::proportional(11.0), DIM);
+            ui.painter().text(pos2(r.left() + PAD, r.center().y - 2.0), Align2::LEFT_CENTER, status, FontId::proportional(11.0), DIM);
+        } else {
+            ui.add_space(6.0);
+        }
+        if all.is_empty() {
+            return;
+        }
 
+        // this image's suggestions: confidence, then one row of key hints + Accept all
         let mut v = min;
-        slider(ui, "Confidence", "Hide suggestions scoring below this (saved in the project)", &mut v, 0.05, 0.95, 0.05, 0.5);
+        slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05, 0.95, 0.05, 0.5);
         if v != min {
             if let Some(s) = &mut self.set {
                 s.min_score = Some(v);
             }
             self.save_set();
         }
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 28.0), Sense::hover());
-        let r = r.shrink2(vec2(PAD, 0.0));
-        if pill(ui, r, "Accept shown, reject the rest", Color32::from_white_alpha(28), !all.is_empty()).on_hover_text(format!("Keep the {shown} shown as labels; the {} below the slider are not defects", all.len() - shown)).clicked() {
+        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::hover());
+        let r = r.shrink2(vec2(PAD, 2.0));
+        let acc = Rect::from_min_max(pos2(r.right() - 80.0, r.top()), r.max);
+        if pill(ui, acc, "Accept all", Color32::from_white_alpha(28), true).on_hover_text(format!("Keep the {shown} shown as labels; reject the {} below the confidence", all.len() - shown)).clicked() {
             for n in self.list.iter_mut() {
                 if let Some(s) = score(n) {
                     n.status = if s >= min { Status::Manual } else { Status::Rejected };
@@ -1490,17 +1565,16 @@ impl Notes {
             self.sel = None;
             self.reviewed();
         }
-        // key hints (room kept when there is nothing to review: no jump)
-        let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 26.0), Sense::hover());
         if shown > 0 {
             let p = ui.painter();
-            let mut x = r.left() + PAD;
+            let mut x = r.left();
             let del = if cfg!(target_os = "macos") { ph::BACKSPACE } else { "Del" };
             for (key, what) in [("S", "next"), (ph::KEY_RETURN, "accept"), (del, "reject")] {
-                x = keycap(p, pos2(x, r.center().y), key) + 5.0;
-                x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 12.0;
+                x = keycap(p, pos2(x, r.center().y), key) + 4.0;
+                x = p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, what, FontId::proportional(10.5), DIM).right() + 8.0;
             }
         }
+        ui.add_space(4.0);
     }
 
     /// Run the model on the open folder's images not done yet (Find in this folder / Next's Find).
@@ -1511,19 +1585,13 @@ impl Notes {
         self.warm |= self.suggest_err.is_none();
     }
 
-    /// "Next": the one next action (`Studio::next_step`) with its numbers, a button when there is one,
-    /// and this folder's done progress.
+    /// "Next": the one next action (`Studio::next_step`) with its numbers, and a button when there
+    /// is one (the folder's done progress is the filter bar's).
     fn next_ui(&mut self, ui: &mut Ui, ai: &mut crate::ai::Studio, folder: &[PathBuf], counts: Option<&Counts>) {
         use crate::ai::NextStep as N;
         let ctx = ui.ctx().clone();
-        let bar = section(ui, "Next");
+        section(ui, "Next");
         let project = self.project().map(str::to_owned);
-        let mut frac = None;
-        if let Some(p) = &project {
-            let done = folder.iter().filter(|f| self.is_done(p, f)).count();
-            ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("{done} / {} done", folder.len()), FontId::proportional(10.5), DIM);
-            frac = Some(done as f32 / folder.len().max(1) as f32);
-        }
         let step = match ai.next_step(&ctx) {
             _ if project.is_none() => N::NoProject,
             N::NoProject => N::Label, // the Studio hasn't loaded the panel's project yet
@@ -1536,10 +1604,10 @@ impl Notes {
             N::Train { classes } => (format!("Ready to train {}.", classes.join(", ")), Some("Train…")),
             N::Retrain { new } => (format!("{} since your model.", plural(*new, "new label")), Some("Retrain")),
             N::Find if folder.iter().all(|f| project.as_ref().is_some_and(|p| self.is_done(p, f))) => ("Every image here is done. Open the next flight to find defects.".into(), None),
-            N::Find => ("Model ready: find defects in the images not done here.".into(), Some("Find")),
+            N::Find => ("Model ready: find defects in the images not done here.".into(), Some("Find defects")),
             N::Working(p) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                let what = if ai.suggest_progress().is_some() { "Detecting" } else { "Training" };
+                let what = if ai.suggest_progress().is_some() { "Finding defects" } else { "Training" };
                 (format!("{what}… {:.0}%", p * 100.0), (what == "Training").then_some("Show"))
             }
         };
@@ -1559,12 +1627,6 @@ impl Notes {
                 _ => {}
             }
         }
-        // this folder's done progress, a hairline under the line
-        if let Some(f) = frac {
-            let t = Rect::from_min_max(pos2(r.left() + PAD, r.bottom() - 3.0), pos2(r.right() - PAD, r.bottom() - 1.0));
-            ui.painter().rect_filled(t, 1.0, Color32::from_white_alpha(28));
-            ui.painter().rect_filled(Rect::from_min_size(t.min, vec2(t.width() * f, t.height())), 1.0, Color32::from_rgb(48, 209, 88));
-        }
         ui.add_space(4.0);
     }
 
@@ -1583,7 +1645,7 @@ impl Notes {
 
     /// Notes of this image (click = centre and zoom on it).
     fn list_ui(&mut self, ui: &mut Ui) -> Option<(f32, Vec2)> {
-        section(ui, "Annotations in this image");
+        section(ui, "In this image");
         if !self.list.iter().any(|n| self.shown(n)) {
             hint(ui, "Nothing yet. Drag a box, or click to pin a note.", PAD);
             return None;
@@ -1617,7 +1679,7 @@ impl Notes {
             }
             let (t, col) = match self.label(&n) {
                 Some(t) => (t, Color32::from_gray(230)),
-                None => ((if n.kind == Kind::Pin { "Pin note" } else { "Note" }).to_string(), Color32::from_gray(150)),
+                None => ("Note".to_string(), Color32::from_gray(150)),
             };
             let mut job = egui::text::LayoutJob::simple_singleline(t, FontId::proportional(12.0), col);
             job.wrap = egui::text::TextWrapping::truncate_at_width(right - r.left() - 38.0);
@@ -1667,7 +1729,7 @@ impl Notes {
         let dir = folder.first().and_then(|f| f.parent());
         let stem = dir.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "notes".into());
         let kind = if ext == "xlsx" { "Excel".to_string() } else { ext.to_uppercase() };
-        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{stem} notes.{ext}")).add_filter(kind, &[ext]);
+        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{stem} report.{ext}")).add_filter(kind, &[ext]);
         if let Some(d) = dir {
             dlg = dlg.set_directory(d);
         }
@@ -1676,15 +1738,21 @@ impl Notes {
         let (folder, set, ctx) = (folder.to_vec(), self.set.clone(), ctx.clone());
         std::thread::spawn(move || {
             let _ = tx.send(match notes::export(&folder, &out, set.as_ref()) {
-                Ok(n) => format!("Exported {n} notes to {}", out.display()),
-                Err(e) => format!("Notes export failed: {e}"),
+                Ok(n) => format!("Exported {} to {}", plural(n, "row"), out.display()),
+                Err(e) => format!("Export failed: {e}"),
             });
             ctx.request_repaint();
         });
         self.exporting = Some(rx);
-        self.toast = Some("Exporting notes…".into());
+        self.toast = Some("Exporting report…".into());
     }
 
+}
+
+/// Append "New class" with the next palette colour and the first free digit key.
+fn new_class(set: &mut LabelSet) {
+    let key = "1234567890".chars().find(|k| set.classes.iter().all(|c| c.key != Some(*k)));
+    set.classes.push(notes::Class { id: set.new_id("New class"), name: "New class".into(), color: notes::PALETTE[set.classes.len() % notes::PALETTE.len()].1, key });
 }
 
 /// Hover reason on rename / delete while `Studio::busy`.
@@ -1975,6 +2043,14 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+        /// One frame of `f` (a panel part) instead of the canvas.
+        fn frame_ui(&mut self, events: Vec<Event>, f: impl Fn(&mut super::Notes, &mut egui::Ui)) {
+            self.t += 0.1;
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(self.t), events, ..Default::default() };
+            let notes = &mut self.notes;
+            let mut out = self.ctx.run_ui(input, |ui| f(notes, ui));
+            out.textures_delta.clear();
+        }
         fn button(&mut self, p: Pos2, pressed: bool) {
             self.frame(vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
         }
@@ -2006,11 +2082,11 @@ mod tests {
         r.notes.label = true;
         r.frame(vec![]);
 
-        // draw -> a box with the first class, picker open; Enter = done, and nothing stays selected
+        // draw -> a box with the first class, selected, no popover; Enter deselects
         r.drag(pos2(100.0, 120.0), pos2(300.0, 240.0));
         assert_eq!(r.notes.list.len(), 1);
         assert_eq!((r.notes.list[0].kind, r.notes.list[0].pos, r.notes.list[0].class.as_ref()), (Kind::Rect, [0.125, 0.2, 0.375, 0.4], Some(&c1)));
-        assert!(r.notes.edit.as_ref().is_some_and(|e| !e.focus));
+        assert_eq!((r.notes.edit.is_none(), r.notes.sel), (true, Some(r.notes.list[0].id)));
         r.key(Key::Enter);
         assert!(r.notes.edit.is_none() && r.notes.sel.is_none());
         // so a class key now picks the class of the next box: the box just made keeps its class
@@ -2026,7 +2102,7 @@ mod tests {
         r.key_mod(Key::Z, Modifiers::COMMAND); // drawn + typed = one undo step
         assert_eq!(r.notes.list.len(), 1);
 
-        // draw, Esc in the picker: the box stays, Annotate stays on; ⌘Z removes it
+        // draw, Esc: the box stays, unselected, Annotate stays on; ⌘Z removes it
         r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
         assert_eq!(r.notes.list.len(), 2);
         r.key(Key::Escape);
@@ -2034,16 +2110,20 @@ mod tests {
         r.key_mod(Key::Z, Modifiers::COMMAND);
         assert_eq!(r.notes.list.len(), 1);
 
-        // draw, class key 2 in the picker, Enter: one undo step; the class is remembered
+        // draw (class 2), class key 1 while it is selected, Enter: the class is remembered; ⌘Z undoes the class, then the box
         r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
-        r.key(Key::Num2);
-        r.key(Key::Enter);
         assert_eq!(r.notes.list[1].class.as_ref(), Some(&c2));
-        assert_eq!(r.notes.cur_class(), Some(c2.clone()));
+        r.key(Key::Num1);
+        r.key(Key::Enter);
+        assert_eq!(r.notes.list[1].class.as_ref(), Some(&c1));
+        assert_eq!(r.notes.cur_class(), Some(c1.clone()));
+        r.key_mod(Key::Z, Modifiers::COMMAND);
+        assert_eq!(r.notes.list[1].class.as_ref(), Some(&c2));
         r.key_mod(Key::Z, Modifiers::COMMAND);
         assert_eq!(r.notes.list.len(), 1);
         r.key_mod(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
-        assert_eq!((r.notes.list.len(), r.notes.list[1].class.as_ref()), (2, Some(&c2)));
+        r.key_mod(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!((r.notes.list.len(), r.notes.list[1].class.as_ref()), (2, Some(&c1)));
 
         // select the first box; drag its right edge, then its body
         let id = r.notes.list[0].id;
@@ -2075,12 +2155,14 @@ mod tests {
         r.frame(vec![space(false)]);
         assert!(r.tap);
 
-        // "Note" chosen explicitly: the next box is a plain note in the note colour
+        // "Note" chosen explicitly: the next box is a plain note in the note colour, popover open for its text
         r.notes.choose(None);
         r.drag(pos2(100.0, 400.0), pos2(200.0, 500.0));
         let n = r.notes.list.last().unwrap();
         assert_eq!((n.kind, n.class.as_ref(), n.color, n.is_label()), (Kind::Rect, None, r.notes.color, false));
+        assert!(r.notes.edit.as_ref().is_some_and(|e| e.id == n.id && !e.focus));
         r.key(Key::Enter);
+        assert!(r.notes.edit.is_none());
 
         // Esc never leaves Annotate (N / ✕ do); outside it a drag draws nothing (the canvas pans)
         r.key(Key::Escape);
@@ -2209,6 +2291,45 @@ mod tests {
         r.notes.done = Some(("rig-slider".into(), [(a.clone(), true), (b.clone(), false)].into()));
         let [ready, open] = r.notes.counts("rig-slider", &[a, b]);
         assert_eq!((ready.get("bird-nest"), open.get("bird-nest")), (Some(&2), Some(&1)));
+    }
+
+    #[test]
+    fn add_class_types_its_name_and_enter_adds_another() {
+        let mut r = rig("/nonexistent/notes-ui-addclass.IIQ");
+        let mut set = notes::LabelSet { name: "rig-addclass".into(), ..Default::default() };
+        super::new_class(&mut set); // what Add class does
+        (r.notes.set, r.notes.labels, r.notes.focus_class) = (Some(set), true, true);
+        let ui = |n: &mut super::Notes, ui: &mut egui::Ui| n.labels_ui(ui, false);
+        r.frame_ui(vec![], ui);
+        r.frame_ui(vec![], ui);
+        r.frame_ui(vec![Event::Text("Rust".into())], ui); // replaces the selected "New class"
+        let enter = |pressed| Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        r.frame_ui(vec![enter(true)], ui);
+        r.frame_ui(vec![enter(false)], ui);
+        r.frame_ui(vec![], ui);
+        r.frame_ui(vec![Event::Text("Nest".into())], ui);
+        let names: Vec<String> = r.notes.set.as_ref().unwrap().classes.iter().map(|c| c.name.clone()).collect();
+        assert_eq!(names, ["Rust", "Nest"]);
+        let _ = std::fs::remove_file(notes::project_path("rig-addclass"));
+    }
+
+    #[test]
+    fn select_first_suggestion_on_the_next_image() {
+        let img = "/nonexistent/notes-ui-first-b.IIQ";
+        let mut r = rig("/nonexistent/notes-ui-first-a.IIQ");
+        (r.notes.set, r.notes.label) = (Some(notes::power_pole_template()), true); // 50 %
+        r.frame(vec![]);
+        let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
+        notes::save(std::path::Path::new(img), &[Note::new(1, Kind::Rect, [0.5, 0.5, 0.7, 0.7], [0; 4]), sugg(2, 0.3), sugg(3, 0.8), sugg(4, 0.9)]).unwrap();
+        r.notes.select_first_suggestion();
+        r.frame(vec![]); // same image: waits for the next one
+        assert_eq!(r.notes.sel, None);
+        r.img = img;
+        r.frame(vec![]);
+        assert_eq!(r.notes.sel, Some(3)); // 2 is under the confidence
+        assert!(r.notes.jump.is_some() && !r.notes.first_sugg);
+        r.notes.list.clear();
+        r.notes.save(); // removes the test's notes file
     }
 
     #[test]
