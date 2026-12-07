@@ -85,16 +85,43 @@ struct St {
     done: bool,
     labels: usize,
     suggested: usize,
+    /// Annotations by kind (badges outside a project): not rejected, not pending.
+    boxes: usize,
+    pins: usize,
 }
 
 fn label_state(p: &Path, project: Option<&str>) -> St {
     // ponytail: two reads of the same small JSON (no notes API returns notes + done marks together)
     let list = ::notes::load(p);
+    let live = || list.iter().filter(|n| n.status == ::notes::Status::Manual);
     St {
         done: project.is_some_and(|pr| ::notes::is_done(p, pr)),
         labels: list.iter().filter(|n| n.is_label()).count(),
         suggested: list.iter().filter(|n| matches!(n.status, ::notes::Status::Suggested { .. })).count(),
+        boxes: live().filter(|n| n.kind != ::notes::Kind::Pin).count(),
+        pins: live().filter(|n| n.kind == ::notes::Kind::Pin).count(),
     }
+}
+
+/// The project's confidence slider (`LabelSet.min_score`, None = 0.5).
+fn min_score(project: Option<&str>) -> f32 {
+    project.and_then(|p| ::notes::load_project(p).ok()).and_then(|s| s.min_score).unwrap_or(0.5)
+}
+
+/// Pending suggestions the slider shows (score >= `min`).
+fn pending(list: &[::notes::Note], min: f32) -> usize {
+    list.iter().filter(|n| matches!(n.status, ::notes::Status::Suggested { score, .. } if score >= min)).count()
+}
+
+/// D's leftover rule: pending suggestions under `min` are rejected. True if any was.
+fn reject_below(list: &mut [::notes::Note], min: f32) -> bool {
+    let mut any = false;
+    for n in list.iter_mut().filter(|n| matches!(n.status, ::notes::Status::Suggested { score, .. } if score < min)) {
+        n.status = ::notes::Status::Rejected;
+        n.modified = ::notes::now();
+        any = true;
+    }
+    any
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -148,7 +175,7 @@ type Scan = (u64, Vec<(PathBuf, St)>);
 struct Flow {
     st: HashMap<PathBuf, St>,
     filter: Filter,
-    /// (folder, project, file count) the statuses belong to; None outside Label mode.
+    /// (folder, project, file count) the statuses belong to.
     key: Option<(Option<PathBuf>, Option<String>, usize)>,
     /// Scan generation: results of an older folder / project are dropped.
     gen: u64,
@@ -209,6 +236,8 @@ pub struct App {
     film_scroll: f32,
     export: Option<ExportDlg>,
     confirm_trash: Option<PathBuf>,
+    /// D on an image with shown suggestions: (image, how many) waiting for "reject them and mark done?".
+    confirm_done: Option<(PathBuf, usize)>,
     toast: Option<(String, f64)>,
     crop: Option<Crop>,
     /// What the canvas painted this frame (image, adjustments), for the histogram.
@@ -256,6 +285,7 @@ impl App {
             film_scroll: 0.0,
             export: None,
             confirm_trash: None,
+            confirm_done: None,
             toast: None,
             crop: None,
             painted: None,
@@ -340,9 +370,14 @@ impl App {
         self.files.get(i).and_then(|p| self.flow.st.get(p)).copied().unwrap_or_default()
     }
 
-    /// Indices the filmstrip, grid and arrow keys go through (the Label mode filter, else all).
+    /// Annotate mode with a project: filter bar, done marks and status badges (done marks are per project).
+    fn filtering(&self) -> bool {
+        self.notes.label && self.notes.project().is_some()
+    }
+
+    /// Indices the filmstrip, grid and arrow keys go through (the Annotate filter, else all).
     fn visible(&self) -> Vec<usize> {
-        let f = if self.notes.label { self.flow.filter } else { Filter::All };
+        let f = if self.filtering() { self.flow.filter } else { Filter::All };
         (0..self.files.len()).filter(|&i| f.keep(self.state(i))).collect()
     }
 
@@ -365,16 +400,12 @@ impl App {
         });
     }
 
-    /// Take scan results; rescan when Label mode starts or the folder / project changes.
+    /// Take scan results; rescan when the folder / project changes (both modes: badges need the counts).
     fn flow_sync(&mut self, ctx: &egui::Context) {
         while let Ok((gen, v)) = self.flow.rx.try_recv() {
             if gen == self.flow.gen {
                 self.flow.st.extend(v);
             }
-        }
-        if !self.notes.label {
-            self.flow.key = None; // statuses may change outside Label mode (AI Studio): rescan on return
-            return;
         }
         let key = (self.dir.clone(), self.notes.project().map(str::to_owned), self.files.len());
         if self.flow.key.as_ref() != Some(&key) {
@@ -397,14 +428,31 @@ impl App {
     }
 
     /// D: mark / unmark the current image done in the active project; marking moves on to the next
-    /// image still to label (within the filter).
-    fn toggle_done(&mut self) {
+    /// image still to label (within the filter). Pending suggestions: those under the slider are
+    /// rejected; shown ones are rejected only after a yes (`reject_shown`), else the question is asked.
+    fn toggle_done(&mut self, reject_shown: bool) {
         let Some(p) = self.current().cloned() else { return };
         let Some(project) = self.notes.project().map(str::to_owned) else {
             self.toast("Choose a project first (Annotate panel)");
             return;
         };
         let done = !::notes::is_done(&p, &project);
+        if done {
+            let mut list = ::notes::load(&p);
+            let min = if reject_shown { f32::INFINITY } else { min_score(Some(&project)) };
+            let n = pending(&list, min);
+            if n > 0 {
+                self.confirm_done = Some((p, n));
+                return;
+            }
+            if reject_below(&mut list, min) {
+                if let Err(e) = ::notes::save(&p, &list) {
+                    self.toast(format!("Could not save the suggestions: {e}"));
+                    return;
+                }
+                self.notes.invalidate(&p);
+            }
+        }
         let saved = ::notes::set_done(&p, &project, done).and_then(|_| match p.parent().filter(|_| done) {
             Some(d) => ::notes::add_folder(&project, d),
             None => Ok(()),
@@ -428,6 +476,15 @@ impl App {
         self.toast(if all { format!("{msg} · every image is done") } else { msg });
         if let Some(i) = next_todo(&self.visible(), self.idx, |i| !self.state(i).done) {
             self.go(i);
+        }
+    }
+
+    /// The "reject them and mark done?" answer (still on that image).
+    fn answer_done(&mut self, yes: bool) {
+        if let Some((p, _)) = self.confirm_done.take() {
+            if yes && self.current() == Some(&p) {
+                self.toggle_done(true);
+            }
         }
     }
 
@@ -736,6 +793,18 @@ impl App {
     // --- frame ----------------------------------------------------------------
 
     fn keys(&mut self, ctx: &egui::Context, img_rect: Rect) {
+        if self.confirm_done.is_some() {
+            // the modal owns the keyboard (the box editor below would take ↩ / Esc / ⌫)
+            let (yes, no) = ctx.input_mut(|i| {
+                let r = (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape));
+                i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+                r
+            });
+            if yes || no {
+                self.answer_done(yes);
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.open {
             return;
         }
@@ -777,8 +846,19 @@ impl App {
         if k(Modifiers::NONE, Key::N) {
             self.set_label(!self.notes.label);
         }
-        if self.notes.label && k(Modifiers::NONE, Key::D) {
-            self.toggle_done();
+        // D outside Annotate (with a project) turns it on
+        if (self.notes.label || self.notes.project().is_some()) && k(Modifiers::NONE, Key::D) {
+            self.set_label(true);
+            self.toggle_done(false);
+        }
+        // S after this image's last shown suggestion: next image with suggestions (else notes.rs's in-image S)
+        let s = self.notes.label && !self.grid && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::S));
+        if s && self.current().is_some_and(|p| pending(&::notes::load(p), min_score(self.notes.project())) == 0) {
+            k(Modifiers::NONE, Key::S);
+            match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
+                Some(i) => self.go(i),
+                None => self.toast("No other image has suggestions"),
+            }
         }
         ctx.input_mut(|i| {
             next = i.count_and_consume_key(Modifiers::NONE, Key::ArrowRight) as isize;
@@ -1349,7 +1429,7 @@ impl App {
 
     fn grid_view(&mut self, ui: &mut Ui, full: Rect) {
         let mut area = Rect::from_min_max(pos2(full.left(), full.top() + TITLE_H + 8.0), full.max);
-        if self.notes.label {
+        if self.filtering() {
             let band = Rect::from_min_size(area.min, vec2(area.width(), FILTER_H));
             self.filter_bar(ui, band);
             area.min.y = band.bottom() + 4.0;
@@ -1409,28 +1489,36 @@ impl App {
         }
     }
 
-    /// Thumbnail badge: Label mode status + label count, else the notes count.
+    /// Thumbnail badge: Annotate with a project = status + label count, else the notes count by kind.
     fn badge(&mut self, ui: &Ui, r: Rect, i: usize) {
-        if !self.notes.label {
-            let p = self.files[i].clone();
-            self.notes.badge(ui, r, &p);
-            return;
-        }
         let s = self.state(i);
-        let icon = if s.done && s.labels > 0 {
-            Some((ph::CHECK_CIRCLE, GREEN))
-        } else if s.done {
-            Some((ph::PROHIBIT, Color32::from_gray(170)))
-        } else {
-            (s.suggested > 0).then_some((ph::SPARKLE, CYAN))
-        };
         let mut job = egui::text::LayoutJob::default();
         let f = FontId::proportional(10.5);
-        if let Some((icon, col)) = icon {
-            job.append(icon, 0.0, egui::TextFormat::simple(f.clone(), col));
-        }
-        if s.labels > 0 {
-            job.append(&s.labels.to_string(), if icon.is_some() { 3.0 } else { 0.0 }, egui::TextFormat::simple(f, Color32::WHITE));
+        let mut add = |t: &str, col: Color32| {
+            let gap = if job.text.is_empty() { 0.0 } else { 3.0 };
+            job.append(t, gap, egui::TextFormat::simple(f.clone(), col));
+        };
+        if self.filtering() {
+            if s.done && s.labels > 0 {
+                add(ph::CHECK_CIRCLE, GREEN);
+            } else if s.done {
+                add(ph::PROHIBIT, Color32::from_gray(170));
+            } else if s.suggested > 0 {
+                add(ph::SPARKLE, CYAN);
+            }
+            if s.labels > 0 {
+                add(&s.labels.to_string(), Color32::WHITE);
+            }
+        } else {
+            for (n, icon) in [(s.boxes, ph::BOUNDING_BOX), (s.pins, ph::MAP_PIN)] {
+                if n > 0 {
+                    add(icon, Color32::WHITE);
+                    add(&n.to_string(), Color32::WHITE);
+                }
+            }
+            if s.suggested > 0 {
+                add(ph::SPARKLE, CYAN);
+            }
         }
         if job.text.is_empty() {
             return;
@@ -1579,6 +1667,23 @@ impl App {
                 self.confirm_trash = None;
             }
         }
+        if let Some((_, n)) = self.confirm_done {
+            let (mut yes, mut no) = (false, false);
+            egui::Modal::new(Id::unique("done")).frame(glass(14).inner_margin(20)).show(ctx, |ui| {
+                ui.set_width(320.0);
+                let s = if n == 1 { "" } else { "s" };
+                ui.label(egui::RichText::new(format!("{n} suggestion{s} not reviewed")).font(semibold(14.0)));
+                ui.label(egui::RichText::new(format!("Reject {} and mark this image done?", if n == 1 { "it" } else { "them" })).size(12.0).color(Color32::from_gray(160)));
+                ui.add_space(10.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    yes = ui.add(egui::Button::new(egui::RichText::new("Reject and mark done").color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked();
+                    no = ui.add(egui::Button::new("Cancel").corner_radius(6)).clicked();
+                });
+            });
+            if yes || no {
+                self.answer_done(yes);
+            }
+        }
         if let Some(mut d) = self.export.take() {
             let mut keep = true;
             let src = self.current().cloned();
@@ -1651,7 +1756,7 @@ impl App {
             let msg = msg.clone();
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(*until - now));
             egui::Area::new(Id::unique("toast")).fixed_pos(pos).pivot(Align2::CENTER_CENTER).order(egui::Order::Tooltip).interactable(false).show(ui.ctx(), |ui| {
-                glass(16).inner_margin(egui::Margin::symmetric(14, 7)).show(ui, |ui| ui.label(egui::RichText::new(msg).size(12.0)));
+                glass(16).inner_margin(egui::Margin::symmetric(14, 7)).show(ui, |ui| ui.add(egui::Label::new(egui::RichText::new(msg).size(12.0)).extend()));
             });
         }
     }
@@ -1664,13 +1769,13 @@ impl eframe::App for App {
         self.poll(&ctx);
         self.commit_hires(&ctx);
         self.flow_sync(&ctx);
-        // Label mode: re-read the current image's status after any click / key (the editor saves on them)
-        let edited = self.notes.label && ctx.input(|i| i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        // re-read the current image's status after any click / key (the notes editor saves on them)
+        let edited = ctx.input(|i| i.pointer.any_released() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, Color32::BLACK);
         let shown = !self.grid && !self.files.is_empty();
         let film = self.filmstrip && shown;
-        let filter = self.notes.label && shown;
+        let filter = self.filtering() && shown;
         let below = if film { FILM_H } else { 0.0 } + if filter { FILTER_H } else { 0.0 };
         let img = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - below));
         self.keys(&ctx, img);
@@ -1733,7 +1838,7 @@ impl eframe::App for App {
         for p in &touched {
             self.notes.invalidate(p);
         }
-        if self.notes.label && !touched.is_empty() {
+        if !touched.is_empty() {
             self.scan(&ctx, touched);
         }
         if std::mem::take(&mut self.ai.start_labeling) {
@@ -1753,6 +1858,9 @@ impl eframe::App for App {
             }
         }
         if let Some(p) = picked {
+            // Review: straight into Annotate, on the images that have suggestions
+            self.set_label(true);
+            self.flow.filter = Filter::Suggest;
             self.grid = false;
             match self.files.iter().position(|f| *f == p) {
                 Some(i) => self.go(i),
@@ -1878,6 +1986,32 @@ mod tests {
         assert_eq!(next_todo(&vis, 7, todo), Some(1)); // wraps
         assert_eq!(next_todo(&vis, 4, todo), Some(7)); // from a filtered-out image
         assert_eq!(next_todo(&vis, 3, |i| i == 3), None); // only the current one left
+    }
+
+    #[test]
+    fn done_leftovers() {
+        use ::notes::{Kind, Note, Status};
+        let sug = |id, score| Note { status: Status::Suggested { model: "m".into(), score }, ..Note::new(id, Kind::Rect, [0.0; 4], [0; 4]) };
+        let mut list = vec![sug(1, 0.3), sug(2, 0.6), sug(3, 0.9), Note::new(4, Kind::Pin, [0.0; 4], [0; 4])];
+        assert_eq!(super::pending(&list, 0.5), 2); // shown: ask once
+        assert!(super::reject_below(&mut list, 0.5)); // hidden: rejected silently
+        assert_eq!(list[0].status, Status::Rejected);
+        assert!(matches!(list[1].status, Status::Suggested { .. }));
+        assert!(!super::reject_below(&mut list, 0.5));
+        assert!(super::reject_below(&mut list, f32::INFINITY)); // "yes": the rest too
+        assert_eq!(super::pending(&list, 0.0), 0);
+        assert_eq!(list[3].status, Status::Manual);
+    }
+
+    #[test]
+    fn next_with_suggestions() {
+        // S after the last suggestion: next image (in the filter) that has some, wrapping, never the current one
+        let has = |i: usize| [false, true, false, true, false, false][i];
+        let vis = [0, 1, 2, 3, 5];
+        assert_eq!(super::next_todo(&vis, 1, has), Some(3));
+        assert_eq!(super::next_todo(&vis, 3, has), Some(1));
+        assert_eq!(super::next_todo(&vis, 4, has), Some(1)); // from an image outside the filter
+        assert_eq!(super::next_todo(&[0, 1], 1, has), None);
     }
 
     #[test]
