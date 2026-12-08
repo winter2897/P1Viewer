@@ -10,19 +10,27 @@ use egui_phosphor::regular as ph;
 
 /// The sheet's one column (no sidebar: the sheet covers less of the photo).
 const WIDTH: f32 = 620.0;
+/// The Find panel.
+const FIND_W: f32 = 440.0;
 
 fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// "20261207-0941" (or "-2") -> "7 Dec 2026, 09:41"; anything else unchanged.
+/// A training set's or model's name, "20261207-0941" (or "-2", UTC) -> "7 Dec 2026, 16:41" on
+/// this computer's clock; anything else unchanged.
 pub(super) fn pretty(name: &str) -> String {
-    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let Some(s) = name.get(..13).filter(|s| s.bytes().enumerate().all(|(i, c)| if i == 8 { c == b'-' } else { c.is_ascii_digit() })) else {
-        return name.to_string();
-    };
-    let month = s[4..6].parse::<usize>().ok().and_then(|m| M.get(m.wrapping_sub(1))).copied().unwrap_or("?");
-    format!("{} {month} {}, {}:{}", s[6..8].trim_start_matches('0'), &s[..4], &s[9..11], &s[11..13])
+    pretty_in(name, &chrono::Local)
+}
+
+fn pretty_in<Tz: chrono::TimeZone>(name: &str, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match name.get(..13).and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d-%H%M").ok()) {
+        Some(t) => tz.from_utc_datetime(&t).format("%-d %b %Y, %H:%M").to_string(),
+        None => name.to_string(),
+    }
 }
 
 fn size(b: u64) -> String {
@@ -56,8 +64,9 @@ fn reveal(p: &Path) {
 }
 
 impl Studio {
-    /// Draws the studio when open. `dir`: the viewer's folder. "Show" closes it with `Event::Show`.
-    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, _current: Option<&PathBuf>) {
+    /// Draws what is open: the Find panel, or the Train sheet. `dir`: the viewer's folder, `cur`
+    /// its open image, `folder` its images. "Show" closes it with `Event::Show`.
+    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, cur: Option<&Path>, folder: &[PathBuf]) {
         self.poll(ctx);
         if !self.open {
             // poll may have changed them (a finished training puts its model in use)
@@ -65,6 +74,12 @@ impl Studio {
             return;
         }
         self.sync(ctx);
+        if self.page == Page::Find {
+            self.find_panel(ctx, cur, folder);
+            self.delete_dialog(ctx);
+            ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), self.p.clone()));
+            return;
+        }
         let screen = ctx.content_rect();
         // Clear the macOS traffic lights (content runs under the title bar there).
         let margin = if cfg!(target_os = "macos") { 34.0 } else { 16.0 };
@@ -89,14 +104,124 @@ impl Studio {
     fn page(&mut self, ui: &mut Ui, dir: Option<&PathBuf>) -> Option<PathBuf> {
         let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let p = ui.painter();
-        p.text(pos2(hr.left() + 9.0, hr.center().y), Align2::CENTER_CENTER, ph::SPARKLE, FontId::proportional(18.0), BLUE);
-        let title = self.project.as_ref().map_or("AI Studio".to_string(), |p| format!("AI Studio · {p}"));
+        p.text(pos2(hr.left() + 9.0, hr.center().y), Align2::CENTER_CENTER, ph::GRADUATION_CAP, FontId::proportional(18.0), BLUE);
+        let title = self.project.as_ref().map_or("Training".to_string(), |p| format!("Training · {p}"));
         let tr = ui::text(p, pos2(hr.left() + 26.0, hr.center().y), Align2::LEFT_CENTER, &title, semibold(16.0), Color32::WHITE, hr.width() - 64.0);
         ui.interact(tr, ui.scope_id().with("ai_title"), Sense::hover()).on_hover_text("Switch or edit projects in Annotate (N)");
         let close = Rect::from_center_size(pos2(hr.right() - 12.0, hr.center().y), vec2(26.0, 26.0));
         if ui::icon_button(ui, close, ph::X, "Close (A / Esc)").clicked() {
             self.open = false;
         }
+        self.banners(ui);
+        let mut go = None;
+        egui::ScrollArea::vertical().id_salt("ai_page").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.set_max_width(ui.available_width() - 10.0); // the scroll bar floats over the right edge
+            go = self.train_section(ui);
+            self.advanced(ui, dir);
+            ui.add_space(12.0);
+        });
+        go
+    }
+
+    /// The Find panel (✦ / A): beside the image, where the Annotate panel would be. The model to
+    /// run (the list: Use, export, delete, import), where to run it, then Find with its progress,
+    /// time left and Stop, and the last run's result with Review.
+    fn find_panel(&mut self, ctx: &egui::Context, cur: Option<&Path>, folder: &[PathBuf]) {
+        let screen = ctx.content_rect();
+        let x = screen.right() - FIND_W - 10.0;
+        // as the Annotate panel: under the centred toolbar when it would cover it
+        let y = screen.top() + if x < screen.center().x + 160.0 { 96.0 } else { 46.0 };
+        let max_h = (screen.bottom() - 116.0 - y).max(180.0);
+        egui::Area::new(Id::unique("ai_find")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(ctx, |ui| {
+            glass(14).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(FIND_W - 28.0);
+                ui.set_max_height(max_h);
+                let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                let p = ui.painter();
+                p.text(pos2(hr.left() + 8.0, hr.center().y), Align2::CENTER_CENTER, ph::SPARKLE, FontId::proportional(15.0), BLUE);
+                let title = self.project.as_ref().map_or("Find defects".to_string(), |p| format!("Find defects · {p}"));
+                ui::text(p, pos2(hr.left() + 22.0, hr.center().y), Align2::LEFT_CENTER, &title, semibold(13.0), Color32::WHITE, hr.width() - 56.0);
+                if ui::icon_button(ui, Rect::from_center_size(pos2(hr.right() - 10.0, hr.center().y), vec2(24.0, 24.0)), ph::X, "Close (A)").clicked() {
+                    self.open = false;
+                }
+                self.banners(ui);
+                egui::ScrollArea::vertical().id_salt("ai_find_page").auto_shrink([false, true]).max_height(max_h - 40.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.set_max_width(ui.available_width() - 6.0);
+                    self.find_page(ui, cur, folder);
+                });
+            });
+        });
+    }
+
+    fn find_page(&mut self, ui: &mut Ui, cur: Option<&Path>, folder: &[PathBuf]) {
+        if self.project.is_none() {
+            ui::note(ui, ph::INFO, "A model belongs to a project: open or create one in Annotate (N).", DIM);
+            if ui::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Primary, None) {
+                self.events.push(Event::StartLabelling);
+            }
+            return;
+        }
+        let mut import = false;
+        ui::heading(ui, "Model", |ui| {
+            import = ui::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…"));
+            ui.label(RichText::new("a .p1model from another computer").size(11.0).color(DIM));
+        });
+        if import {
+            self.import(ui.ctx());
+        }
+        self.models_section(ui);
+        if self.active_model().is_none() {
+            if ui::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Secondary, None) {
+                self.events.push(Event::StartLabelling);
+            }
+            return;
+        }
+        // where to run it
+        let todo: Vec<PathBuf> = folder.iter().filter(|f| !self.index.get(f).is_some_and(|s| s.done)).cloned().collect();
+        ui::heading(ui, "Find in", |_| {});
+        let finding = self.running(J::Detect).map(|j| j.progress);
+        ui::group(ui, |ui| {
+            ui.add_enabled_ui(finding.is_none(), |ui| {
+                let all = format!("This folder's {} not done yet  ·  ≈ {}", plural(todo.len(), "image"), status::duration(self.find_secs(todo.len())));
+                ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("Images marked done keep their labels: Find leaves them alone");
+                ui.radio_value(&mut self.one_image, true, RichText::new("This image only").size(12.0).color(TEXT));
+            });
+        });
+        ui.add_space(2.0);
+        if let Some(p) = finding {
+            // "Finding defects… 54 % · ≈ 3 min left", the same sentence the Annotate bar shows
+            let st = self.state();
+            if progress(ui, &st.sentence, p, "Stop") {
+                self.cancel(J::Detect);
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            return;
+        }
+        let files = if self.one_image { cur.map(|c| vec![c.to_path_buf()]).unwrap_or_default() } else { todo };
+        let blocked = if files.is_empty() { Some(if self.one_image { "Open an image first" } else { "No images left to check in this folder" }) } else { None };
+        if ui::big_button(ui, ph::SPARKLE, "Find defects", blocked) {
+            let r = if self.one_image { self.suggest(ui.ctx(), &files[0]) } else { self.find(ui.ctx(), files) };
+            if let Err(e) = r {
+                self.find_end = Some(Err(format!("{e}.")));
+            }
+        }
+        match self.find_end.clone() {
+            Some(Ok(s)) => {
+                ui::note(ui, ph::CHECK_CIRCLE, &s, GREEN);
+                // ponytail: count via the message, it's ours (`run_detect`)
+                if !s.starts_with("Found 0 ") && ui::button(ui, ph::CHECKS, "Review", Kind::Primary, None) {
+                    self.events.push(Event::Review);
+                }
+            }
+            Some(Err(e)) => ui::note(ui, ph::X_CIRCLE, &e, RED),
+            None => {}
+        }
+    }
+
+    /// The banner (an import that needs attention) and the "which project?" question of an imported model.
+    fn banners(&mut self, ui: &mut Ui) {
         if let Some((m, raw)) = self.msg.clone() {
             ui.add_space(8.0);
             egui::Frame::new().fill(ORANGE.gamma_multiply(0.16)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -115,15 +240,6 @@ impl Studio {
             });
         }
         self.adopt_banner(ui);
-        let mut go = None;
-        egui::ScrollArea::vertical().id_salt("ai_page").auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-            go = self.train_section(ui);
-            self.models_section(ui);
-            self.advanced(ui, dir);
-            ui.add_space(12.0);
-        });
-        go
     }
 
     /// An imported model trained for another project whose classes match the open one: where to add it.
@@ -155,7 +271,7 @@ impl Studio {
 
     // --- Train --------------------------------------------------------------------
 
-    /// The state card: each class's labels in done images against the 100 it needs, the project's
+    /// The state card: each class's labels in done images against the `MIN_PER_CLASS` it needs, the project's
     /// one sentence (`status`, as the Annotate panel says it) and its one button, the running
     /// job, the last run's result, then notes that don't block training.
     fn train_section(&mut self, ui: &mut Ui) -> Option<PathBuf> {
@@ -196,7 +312,7 @@ impl Studio {
         go
     }
 
-    /// One row per class: ✓, colour, name, bar, n / 100 (hover: labels in images not done yet).
+    /// One row per class: ✓, colour, name, bar, n / `MIN_PER_CLASS` (hover: labels in images not done yet).
     /// False when the project has no classes.
     fn class_rows(&self, ui: &mut Ui) -> bool {
         let Some(set) = self.set.as_ref().filter(|s| !s.classes.is_empty()) else { return false };
@@ -365,9 +481,8 @@ impl Studio {
         if self.project.is_none() {
             return;
         }
-        ui::heading(ui, "Models", |_| {});
         if self.models.is_empty() {
-            ui::group(ui, |ui| ui::note(ui, ph::INFO, "No model yet. Train one above, or import a .p1model in Advanced.", DIM));
+            ui::group(ui, |ui| ui::note(ui, ph::INFO, "No model yet. Label and train one in Annotate (N), or import a .p1model.", DIM));
             return;
         }
         let active = self.active_model().cloned();
@@ -377,7 +492,7 @@ impl Studio {
             for m in &self.models {
                 let in_use = active.as_ref() == Some(&m.path);
                 let open = self.model_open.as_ref() == Some(&m.path);
-                let (r, resp) = ui::row(ui, 36.0, open);
+                let (r, resp) = ui::row(ui, 44.0, open);
                 if resp.clicked() {
                     toggle = Some(m.path.clone());
                 }
@@ -414,9 +529,9 @@ impl Studio {
                     (Ok(meta), Some(e)) => (pretty(&stamp(&meta.trained_at)), BROKEN.to_string(), RED, e.clone()),
                     (Err(e), _) => (stem(&m.path), BROKEN.to_string(), RED, e.clone()),
                 };
-                let tr = ui::text(p, pos2(x, r.center().y), Align2::LEFT_CENTER, &title, semibold(12.5), TEXT, 150.0);
-                let sx = tr.right().max(x + 120.0) + 14.0;
-                let sr = ui::text(p, pos2(sx, r.center().y), Align2::LEFT_CENTER, &sub, FontId::proportional(11.5), col, slot.left() - sx - 8.0);
+                // two lines: the panel is narrow
+                ui::text(p, pos2(x, r.center().y - 8.0), Align2::LEFT_CENTER, &title, semibold(12.5), TEXT, slot.left() - x - 8.0);
+                let sr = ui::text(p, pos2(x, r.center().y + 9.0), Align2::LEFT_CENTER, &sub, FontId::proportional(11.0), col, slot.left() - x - 8.0);
                 ui.interact(sr, ui.scope_id().with(("ai_model_tip", &m.path)), Sense::hover()).on_hover_text(hover);
                 if open {
                     if let Ok(meta) = &m.meta {
@@ -825,4 +940,17 @@ fn per_class(ui: &mut Ui, meta: &detect::Meta) {
     });
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_show_local_time() {
+        use super::pretty_in;
+        // names are UTC; the list shows this computer's clock (here UTC+7: past midnight, the next day)
+        let ict = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+        assert_eq!(pretty_in("20261207-0941", &chrono::Utc), "7 Dec 2026, 09:41");
+        assert_eq!(pretty_in("20261207-1745-2", &ict), "8 Dec 2026, 00:45");
+        assert_eq!(pretty_in("my model", &ict), "my model");
+    }
 }

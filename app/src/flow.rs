@@ -76,7 +76,6 @@ pub(super) fn step_in(vis: &[usize], cur: usize, d: isize) -> Option<usize> {
     Some(vis[k.clamp(0, last) as usize])
 }
 
-/// First index of `vis` after `cur` (wrapping) that `todo` accepts.
 /// After D, is the project's changed sentence news? Not while a progress line ticks, and not when
 /// only Find's "not done here" count went down (the D toast already says x / y here).
 fn worth_saying(old: &crate::ai::Status, new: &crate::ai::Status) -> bool {
@@ -84,6 +83,7 @@ fn worth_saying(old: &crate::ai::Status, new: &crate::ai::Status) -> bool {
     new.progress.is_none() && !(old.action == Action::Find && new.action == Action::Find)
 }
 
+/// First index of `vis` after `cur` (wrapping) that `todo` accepts.
 fn next_todo(vis: &[usize], cur: usize, todo: impl Fn(usize) -> bool) -> Option<usize> {
     let k = vis.partition_point(|&i| i <= cur);
     vis[k..].iter().chain(&vis[..k]).copied().find(|&i| i != cur && todo(i))
@@ -121,6 +121,7 @@ impl App {
         self.notes.label = on;
         if on {
             self.filmstrip = true; // the filter bar sits on it
+            self.ai.close_find(); // one panel beside the image at a time
         }
     }
 
@@ -251,7 +252,10 @@ impl App {
         if s && self.current().is_some_and(|p| ::notes::pending(&::notes::load(p), self.notes.min_score()).0 == 0) {
             k(Modifiers::NONE, Key::S);
             match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
-                Some(i) => self.go(i),
+                Some(i) => {
+                    self.go(i);
+                    self.notes.select_first_suggestion(); // S asked for the next suggestion: centre on it
+                }
                 None => self.toast("No more suggestions here."),
             }
         }
@@ -329,7 +333,7 @@ impl App {
         if let Some(f) = pick.filter(|&f| scanned && counts[f as usize] == 0 && f != Filter::All) {
             pick = None;
             self.toast(match f {
-                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in AI Studio (A).",
+                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in Annotate, or import one in Find defects (A).",
                 Filter::Suggest => "No suggestions yet: press Find defects in Annotate (N).",
                 Filter::ToDo => "Every image here is done.",
                 _ => "No image is done yet: press D when an image is finished.",
@@ -340,10 +344,8 @@ impl App {
             let vis = self.visible();
             if !vis.contains(&self.idx) {
                 if let Some(i) = step_in(&vis, self.idx, 1) {
-                    self.go(i); // lands via the `arrived` hook in the canvas
+                    self.go(i);
                 }
-            } else if f == Filter::Suggest {
-                self.notes.select_first_suggestion(); // switched to Suggestions, staying on this image
             }
         }
     }

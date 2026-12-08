@@ -19,6 +19,7 @@ use jobs::{dir_size, spawn, Job, Msg, J};
 pub use index::ProjectIndex;
 pub use status::{Action, Here, Status};
 use status::{health, Facts, Health, Since, Tools};
+use crate::ui::{plural, TRASH};
 use egui::Id;
 use notes::MIN_PER_CLASS;
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,6 @@ const PREFS: &str = "ai.studio";
 const LOG_LINES: usize = 300;
 /// A label box with a side under this many source pixels is flagged in the health check.
 const TINY_PX: f32 = 12.0;
-const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 /// Shown when a model can't be loaded; the raw error goes on hover.
 const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or train again.";
 
@@ -102,8 +102,10 @@ pub enum Event {
     Toast(String),
     /// An image whose notes a job rewrote on disk: the viewer reloads it.
     Touched(PathBuf),
-    /// A folder Find found something: switch the filter to Suggestions.
-    Found,
+    /// The Find panel opened: it takes the Annotate panel's place.
+    FindOpened,
+    /// The Find panel's "Review": Annotate on, the Suggestions filter.
+    Review,
     /// A dataset import opened this project: the Annotate panel follows.
     OpenProject(String),
     /// An "Open Annotate" button: turn Annotate on.
@@ -112,8 +114,21 @@ pub enum Event {
     Show(PathBuf),
 }
 
+/// What the Studio shows: ✦ opens Find (a side panel: pick a model, run it); the Annotate
+/// panel's Train… opens Train (a sheet: the state card, settings, training sets).
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Find,
+    Train,
+}
+
 pub struct Studio {
     open: bool,
+    page: Page,
+    /// Find's scope: the open image only, else the open folder's images not done yet.
+    one_image: bool,
+    /// The last Find's result line (or why it failed), shown under the Find button.
+    find_end: Option<Result<String, String>>,
     /// For app.rs, in the order they happened (`drain`).
     events: Vec<Event>,
     p: Prefs,
@@ -188,6 +203,9 @@ impl Studio {
         }
         let mut s = Studio {
             open: false,
+            page: Page::Find,
+            one_image: false,
+            find_end: None,
             events: Vec::new(),
             p,
             jobs: HashMap::new(),
@@ -228,14 +246,27 @@ impl Studio {
         s.jobs.insert(J::Hw, spawn(ctx, |tx, _| tx.send(Msg::Hw(train::hardware()))));
         // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
-            s.toggle(ctx);
+            s.open_train(ctx);
             s.details = t == "advanced";
         }
         s
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
+    /// The Train sheet is up: it is modal, the viewer's keys and bars wait.
+    pub fn modal(&self) -> bool {
+        self.open && self.page == Page::Train
+    }
+
+    /// The Find panel is up (beside the image, where the Annotate panel would be).
+    pub fn find_open(&self) -> bool {
+        self.open && self.page == Page::Find
+    }
+
+    /// Annotate turned on: its panel takes the Find panel's place.
+    pub fn close_find(&mut self) {
+        if self.find_open() {
+            self.open = false;
+        }
     }
 
     /// The events since the last call (toasts, rewritten images, "Show", …), oldest first.
@@ -243,10 +274,24 @@ impl Studio {
         std::mem::take(&mut self.events)
     }
 
-    /// Open or close.
+    /// ✦ / A: open the Find panel, or close what is open.
     pub fn toggle(&mut self, ctx: &egui::Context) {
-        self.open = !self.open;
         if self.open {
+            self.open = false;
+        } else {
+            self.open_find(ctx);
+        }
+    }
+
+    /// Open the Find panel (✦, the Annotate bar's "Find defects…" and its model line).
+    pub fn open_find(&mut self, ctx: &egui::Context) {
+        self.show_page(ctx, Page::Find);
+        self.events.push(Event::FindOpened);
+    }
+
+    fn show_page(&mut self, ctx: &egui::Context, page: Page) {
+        if !self.open || self.page != page {
+            (self.open, self.page) = (true, page);
             self.refresh(ctx);
         }
     }
@@ -317,14 +362,14 @@ impl Studio {
     }
 
     /// The panel's dim model line: "model of 7 Dec 2026, 09:10 · quality 61 / 100 (fair)";
-    /// "Model can't be opened: see AI Studio" when its meta is unreadable; None = no model.
+    /// "Model can't be opened: see Find defects (A)" when its meta is unreadable; None = no model.
     pub fn model_line(&self) -> Option<String> {
         let path = self.active_model()?;
         let row = self.models.iter().find(|m| &m.path == path)?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         Some(match &row.meta {
             Ok(m) => format!("model of {} · quality {}", view::pretty(&name), quality(m.metrics.map50)),
-            Err(_) => "Model can't be opened: see AI Studio".into(),
+            Err(_) => "Model can't be opened: see Find defects (A)".into(),
         })
     }
 
@@ -494,7 +539,8 @@ impl Studio {
         } else if self.set.is_none() || self.scanned.is_none() {
             Some("Counting images…".into())
         } else if self.ready().is_empty() {
-            Some(format!("No class has {MIN_PER_CLASS} labels in done images yet"))
+            // the same words as the Train card and the Annotate panel (how many are still missing)
+            Some(status::label_hint(self.set.as_ref().map_or(&[], |s| s.classes.as_slice()), &self.health).0)
         } else if self.health.more > 0 {
             Some(format!("Mark {} done first", plural(self.health.more, "more image")))
         } else {
@@ -614,11 +660,9 @@ impl Studio {
         self.state()
     }
 
-    /// Open the Studio (the panel's "Train…"); the Train card is on top.
+    /// Open the Train sheet (the Annotate panel's "Train…" / "Show").
     pub fn open_train(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            self.toggle(ctx);
-        }
+        self.show_page(ctx, Page::Train);
     }
 
     /// Progress 0..1 of the running detection (`suggest` or `find`), if any.
@@ -667,11 +711,6 @@ fn result_line(m: &detect::Meta) -> (String, Option<String>) {
     let weakest = m.classes.iter().filter_map(|c| Some((c.name.as_str(), *m.metrics.per_class.get(&c.id)?))).min_by(|a, b| a.1.total_cmp(&b.1));
     let weak = weakest.filter(|_| m.classes.len() > 1).map(|(name, v)| format!("Weakest: {name} {:.0}: label more of it.", v * 100.0));
     (format!("Model ready · quality {}", quality(m.metrics.map50)), weak)
-}
-
-/// "1 label", "3 labels".
-fn plural(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The resolution a size trains a tile at: the nearest it supports (no control of its own).

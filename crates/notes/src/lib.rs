@@ -258,10 +258,10 @@ pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
 // --- label sets (projects) ----------------------------------------------------
 
 /// Training needs at least this many labels (`Note::is_label`) per selected class.
-pub const MIN_PER_CLASS: usize = 100;
+pub const MIN_PER_CLASS: usize = 50;
 
 /// Confidence threshold of a project that never moved its slider (`LabelSet::show_min`).
-pub const DEFAULT_MIN_SCORE: f32 = 0.5;
+pub const DEFAULT_MIN_SCORE: f32 = 0.7; // 0.5 let a first model flood images it had never seen (docs/run-phaseone-e2e)
 
 /// One customer-defined defect type.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -911,9 +911,9 @@ mod tests {
         let mut manual = Note::new(1, Kind::Pin, [0.5; 4], [0; 4]);
         manual.text = "=HYPERLINK(\"x\")".into();
         let rejected = Note { status: Status::Rejected, ..Note::new(4, Kind::Rect, [0.1; 4], [0; 4]) };
-        save(&img, &[manual, sug(2, 0.3), sug(3, 0.6), rejected]).unwrap();
+        save(&img, &[manual, sug(2, 0.3), sug(3, 0.8), rejected]).unwrap();
         let ids = |set: Option<&LabelSet>| collect(std::slice::from_ref(&img), set).iter().map(|r| r.note_id).collect::<Vec<_>>();
-        assert_eq!(ids(None), vec![1, 3], "hidden (< 50 %) and rejected suggestions stay out");
+        assert_eq!(ids(None), vec![1, 3], "hidden (< 70 %) and rejected suggestions stay out");
         assert_eq!(ids(Some(&LabelSet { min_score: Some(0.2), ..Default::default() })), vec![1, 2, 3]);
         let csv = to_csv(&collect(std::slice::from_ref(&img), None));
         assert!(csv.lines().nth(1).unwrap().starts_with("export-filter.IIQ,1,pin,\"'=HYPERLINK(\"\"x\"\")\","), "{csv}");
@@ -965,7 +965,7 @@ mod tests {
         let list = [rect(1, Some("rust"), Status::Manual), rect(2, Some("rust"), Status::Manual), rect(3, None, Status::Manual), rect(4, Some("nest"), Status::Rejected), Note::new(5, Kind::Pin, [0.5; 4], [0; 4]), sug(6, 0.5), sug(7, 0.49), sug(8, 0.9)];
         save(&img, &list).unwrap();
         set_done(&img, "P", true).unwrap();
-        let s = image_state(&img, Some("P"), DEFAULT_MIN_SCORE);
+        let s = image_state(&img, Some("P"), 0.5);
         assert_eq!(s, ImageState { done: true, labels: BTreeMap::from([("rust".into(), 2)]), pending: 2, hidden: 1, boxes: 3, pins: 1 });
         assert!(!image_state(&img, Some("Q"), 0.5).done && !image_state(&img, None, 0.5).done);
         assert_eq!((image_state(&img, None, 0.95).pending, image_state(&img, None, 0.95).hidden), (0, 3));

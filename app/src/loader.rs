@@ -27,7 +27,7 @@ pub enum Job {
 /// RAW resolution tier above the embedded preview.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tier {
-    /// `iiq::decode_raw_half` (IIQ only).
+    /// Half-size RAW: `iiq::decode_raw_half` / `iiq::arw::decode_half`.
     Half = 0,
     /// `iiq::decode_raw` / full decode of other formats.
     Full = 1,
@@ -41,6 +41,7 @@ pub struct Loaded {
     pub adj: Adjustments,
 }
 
+#[allow(clippy::large_enum_variant)] // one message per finished job, moved once through the channel: boxing buys nothing
 pub enum Done {
     Listed { dir: PathBuf, files: Vec<PathBuf>, select: Option<PathBuf> },
     Preview(PathBuf, Result<Loaded, String>),

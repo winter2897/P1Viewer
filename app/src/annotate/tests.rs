@@ -96,12 +96,6 @@ fn annotate_mode() {
     assert_eq!((r.notes.list.len(), r.notes.edit.is_none(), r.notes.label), (2, true, true));
     r.key_mod(Key::Z, Modifiers::COMMAND); // drawn + typed = one undo step
     assert_eq!(r.notes.list.len(), 1);
-    // a pin closed with no text is not kept, and leaves no undo step
-    let undo = r.notes.undo.len();
-    r.drag(pos2(600.0, 500.0), pos2(600.0, 500.0));
-    assert_eq!(r.notes.list.len(), 2);
-    r.key(Key::Escape);
-    assert_eq!((r.notes.list.len(), r.notes.undo.len()), (1, undo));
 
     // draw, Esc: the box stays, unselected, Annotate stays on; ⌘Z removes it
     r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
@@ -204,6 +198,25 @@ fn place_type_move_delete() {
 }
 
 #[test]
+fn a_pin_nobody_wrote_on_is_not_kept() {
+    let img = std::path::Path::new("/nonexistent/notes-ui-blank-pin.IIQ");
+    let mut r = rig("/nonexistent/notes-ui-blank-pin.IIQ");
+    (r.notes.set, r.notes.label) = (None, true);
+    r.notes.list.clear();
+    r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0)); // click -> pin, popover open
+    assert!(r.notes.list.len() == 1 && r.notes.edit.is_some());
+    assert!(notes::load(img).is_empty()); // nothing written yet
+    r.key(Key::Escape); // closed without a word: gone, and no undo step brings it back
+    assert!(r.notes.list.is_empty() && r.notes.undo.is_empty() && notes::load(img).is_empty());
+    r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0));
+    r.frame(vec![Event::Text("crack".into())]);
+    r.key(Key::Escape);
+    assert_eq!(notes::load(img).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["crack"]); // a written note stays
+    r.notes.list.clear();
+    r.notes.save(); // removes the test's notes file
+}
+
+#[test]
 fn invalidate_keeps_selection_and_undo() {
     // detection rewrote the open image: reload in place, keep what the user had open
     let img = "/nonexistent/notes-invalidate-test.IIQ";
@@ -226,7 +239,7 @@ fn invalidate_keeps_selection_and_undo() {
 #[test]
 fn classes_and_suggestions() {
     let mut r = rig("/nonexistent/notes-ui-classes.IIQ");
-    r.notes.set = Some(notes::power_pole_template());
+    r.notes.set = Some(notes::LabelSet { min_score: Some(0.5), ..notes::power_pole_template() });
     r.notes.label = true;
     r.frame(vec![]); // loads (empty) notes for the test image
     let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
@@ -269,16 +282,16 @@ fn slider_everywhere_and_done_counts() {
     let mut r = rig("/nonexistent/notes-ui-slider.IIQ");
     let mut set = notes::power_pole_template();
     set.name = "rig-slider".into();
-    set.min_score = Some(0.7);
+    set.min_score = Some(0.8);
     r.notes.set = Some(set);
     r.frame(vec![]);
     let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
-    r.notes.list = vec![sugg(1, 0.9), sugg(2, 0.6)];
-    // outside Annotate the project's slider still hides the 60 % one
+    r.notes.list = vec![sugg(1, 0.9), sugg(2, 0.75)];
+    // outside Annotate the project's slider still hides the 75 % one
     r.frame(vec![]);
     assert!(!r.notes.label);
     assert_eq!(r.notes.hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1]);
-    r.notes.set.as_mut().unwrap().min_score = None; // = 50 %
+    r.notes.set.as_mut().unwrap().min_score = None; // = 70 %
     r.frame(vec![]);
     assert_eq!(r.notes.hits.len(), 2);
     r.notes.list.clear();
@@ -314,7 +327,7 @@ fn panel_studio_and_filter_counts_agree() {
     let settle = |ai: &mut crate::ai::Studio, min: f32| {
         for _ in 0..2000 {
             ai.follow(&ctx, Some("rig-index"), min, &files);
-            ai.ui(&ctx, None, None);
+            ai.ui(&ctx, None, None, &[]);
             if !ai.train_counts().2 {
                 return;
             }
@@ -375,7 +388,7 @@ fn flow_suggested(ai: &crate::ai::Studio, p: &std::path::Path) -> usize {
 }
 
 #[test]
-fn add_class_types_its_name_and_enter_adds_another() {
+fn add_class_types_its_name_and_enter_only_commits() {
     let mut r = rig("/nonexistent/notes-ui-addclass.IIQ");
     let mut set = notes::LabelSet { name: "rig-addclass".into(), ..Default::default() };
     super::project::new_class(&mut set); // what Add class does
@@ -388,9 +401,17 @@ fn add_class_types_its_name_and_enter_adds_another() {
     r.frame_ui(vec![enter(true)], ui);
     r.frame_ui(vec![enter(false)], ui);
     r.frame_ui(vec![], ui);
-    r.frame_ui(vec![Event::Text("Nest".into())], ui);
+    r.frame_ui(vec![Event::Text("Nest".into())], ui); // the name lost focus: typed nowhere
     let names: Vec<String> = r.notes.set.as_ref().unwrap().classes.iter().map(|c| c.name.clone()).collect();
-    assert_eq!(names, ["Rust", "Nest"]);
+    assert_eq!(names, ["Rust"]); // Enter never leaves an empty "New class" behind
+    // a name left blank gets a placeholder
+    r.notes.set.as_mut().unwrap().classes[0].name.clear();
+    r.notes.focus_class = true;
+    r.frame_ui(vec![], ui);
+    r.frame_ui(vec![], ui);
+    r.frame_ui(vec![enter(true)], ui);
+    r.frame_ui(vec![enter(false)], ui);
+    assert_eq!(r.notes.set.as_ref().unwrap().classes[0].name, "Unnamed class");
     let _ = std::fs::remove_file(notes::project_path("rig-addclass"));
 }
 
@@ -400,7 +421,7 @@ fn bar_button_per_action() {
     let b = super::panel::bar_button;
     assert_eq!((b(&A::NewProject, false), b(&A::AddClasses, false)), (Some("New project…"), Some("Add classes")));
     assert_eq!((b(&A::InstallAndTrain, false), b(&A::Train, false), b(&A::TrainAgain, false)), (Some("Train…"), Some("Train…"), Some("Train again…")));
-    assert_eq!(b(&A::Find, false), Some("Find defects"));
+    assert_eq!(b(&A::Find, false), Some("Find defects…")); // opens the Find panel
     assert_eq!((b(&A::Stop, false), b(&A::Stop, true)), (Some("Show"), Some("Stop"))); // training / finding
     assert_eq!((b(&A::None, false), b(&A::InstallTools, false), b(&A::ShowImage("x".into()), false)), (None, None, None));
 }
@@ -440,6 +461,12 @@ fn select_first_suggestion() {
     r.frame(vec![]);
     assert_eq!(r.notes.sel, Some(3)); // 2 is under the confidence
     assert!(r.notes.jump.is_some() && !r.notes.first_sugg);
+    // without that request an image just opens: nothing selected, the view left alone
+    (r.notes.sel, r.notes.jump, r.notes.path) = (None, None, None);
+    r.frame(vec![]);
+    assert_eq!((r.notes.sel, r.notes.jump), (None, None));
+    r.drag(pos2(80.0, 90.0), pos2(80.0, 90.0)); // click a suggestion's edge (they share 0.1..0.2 of 800x600): zoom to it
+    assert!(matches!(r.notes.sel, Some(3 | 4)) && r.notes.jump.is_some(), "{:?} {:?}", r.notes.sel, r.notes.jump);
     r.notes.list.clear();
     r.notes.save(); // removes the test's notes file
 }

@@ -24,4 +24,4 @@ App chỉ ký ad-hoc (chưa notarize) nên lần đầu hãy **chuột phải �
 Finder → select an `.IIQ` file → **Get Info** (⌘I) → **Open with** → choose P1Viewer → **Change All…**.
 Finder → chọn file `.IIQ` → ⌘I → **Open with** → P1Viewer → **Change All…**.
 
-P1Viewer is registered as *Alternate* viewer for IIQ (`com.phaseone.raw-image`), JPEG and TIFF, so it shows up under right-click → **Open With** without taking over any default.
+P1Viewer is registered as *Alternate* viewer for IIQ (`com.phaseone.raw-image`), Sony ARW (`com.sony.arw-raw-image`), JPEG and TIFF, so it shows up under right-click → **Open With** without taking over any default.

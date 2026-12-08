@@ -297,19 +297,6 @@ pub fn eval(pts: &[[f32; 2]], x: f32) -> f32 {
     ((2.0 * t3 - 3.0 * t2 + 1.0) * p0[1] + (t3 - 2.0 * t2 + t) * h * m[i] + (-2.0 * t3 + 3.0 * t2) * p1[1] + (t3 - t2) * h * m[i + 1]).clamp(0.0, 1.0)
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn curve_eval() {
-        let id = [[0.0, 0.0], [1.0, 1.0]];
-        assert!((super::eval(&id, 0.3) - 0.3).abs() < 1e-5);
-        let s = [[0.0, 0.0], [0.25, 0.15], [0.75, 0.85], [1.0, 1.0]];
-        assert!((super::eval(&s, 0.25) - 0.15).abs() < 1e-5);
-        let ys: Vec<f32> = (0..=100).map(|k| super::eval(&s, k as f32 / 100.0)).collect();
-        assert!(ys.windows(2).all(|w| w[1] >= w[0]), "monotone");
-    }
-}
-
 /// Overlaid RGB histogram (additive, so overlaps go grey/white) with clipping
 /// markers at 0 and 255 when more than 0.1% of a channel's pixels sit there.
 pub fn histogram(ui: &mut Ui, h: &[[u32; 256]; 3]) {
@@ -348,5 +335,18 @@ pub fn histogram(ui: &mut Ui, h: &[[u32; 256]; 3]) {
             let c = if col == [255; 3] { Color32::WHITE } else { c };
             p.add(egui::Shape::convex_polygon(vec![pos2(x, plot.top()), pos2(x + dir * 9.0, plot.top()), pos2(x, plot.top() + 9.0)], c, Stroke::NONE));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn curve_eval() {
+        let id = [[0.0, 0.0], [1.0, 1.0]];
+        assert!((super::eval(&id, 0.3) - 0.3).abs() < 1e-5);
+        let s = [[0.0, 0.0], [0.25, 0.15], [0.75, 0.85], [1.0, 1.0]];
+        assert!((super::eval(&s, 0.25) - 0.15).abs() < 1e-5);
+        let ys: Vec<f32> = (0..=100).map(|k| super::eval(&s, k as f32 / 100.0)).collect();
+        assert!(ys.windows(2).all(|w| w[1] >= w[0]), "monotone");
     }
 }

@@ -12,7 +12,7 @@ mod popover;
 mod project;
 
 use crate::adjust;
-use crate::ui::{glass, hint, icon_button, keycap, pill, section, semibold, slider, BLUE, DIM, GLASS, GREEN, RED, TEXT};
+use crate::ui::{glass, hint, icon_button, keycap, pill, plural, section, semibold, slider, BLUE, DIM, GLASS, GREEN, RED, TEXT};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use notes::{Kind, LabelSet, Note, Status};
@@ -28,11 +28,11 @@ const POPOVER_W: f32 = 264.0;
 const PREFS: &str = "notes.prefs";
 /// Screen points: press-drag shorter than this places a Pin instead of a Rect.
 const DRAG_MIN: f32 = 6.0;
+/// A box narrower than this on screen shows its tag only when hovered or selected.
+const TAG_MIN_W: f32 = 60.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
-/// Find in this folder's estimate: loading the model the first time (the rest is `Studio::find_secs`).
-const FIND_WARMUP: f32 = 20.0;
 
 /// Height of the action bar (hairline, two-line sentence row, model line, margin).
 const BAR_H: f32 = 1.0 + 52.0 + 18.0 + 8.0;
@@ -156,8 +156,6 @@ pub struct Notes {
     hl: Option<u64>,
     /// Space held in Label mode: Some(panned since pressed).
     space: Option<bool>,
-    /// A detection ran this session (the model load is cheaper after the first).
-    warm: bool,
     /// Notes export running on its thread: its result toast.
     exporting: Option<std::sync::mpsc::Receiver<String>>,
     /// Focus the last class's name with its text selected (just added).
@@ -172,7 +170,7 @@ impl Notes {
         let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
         let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, warm: false, exporting: None, focus_class: false, first_sugg: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, exporting: None, focus_class: false, first_sugg: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {
@@ -231,7 +229,12 @@ impl Notes {
         if self.path.as_deref() != Some(p) {
             return;
         }
+        // a pin still waiting for its text isn't on disk (`write`): keep it while its popover is open
+        let open = self.edit.as_ref().and_then(|e| self.list.iter().find(|n| n.id == e.id && blank(n)).cloned());
         self.list = notes::load(p);
+        if let Some(n) = open.filter(|n| self.list.iter().all(|d| d.id != n.id)) {
+            self.list.push(n);
+        }
         self.saved = self.list.clone();
         let has = |id: u64| self.list.iter().any(|n| n.id == id);
         let (sel, edit) = (self.sel.is_some_and(has), self.edit.as_ref().is_some_and(|e| has(e.id)));
@@ -262,7 +265,8 @@ impl Notes {
     }
 
     /// On the next frame, select (and centre on) the first shown suggestion of the image then
-    /// open: app.rs calls this when it lands on an image in the Suggestions filter.
+    /// open: S asks for it when it moves on to the next image. Just opening an image keeps the
+    /// whole image in view; the user picks what to zoom to (a box, a row, S).
     pub fn select_first_suggestion(&mut self) {
         self.first_sugg = true;
     }
@@ -276,9 +280,11 @@ impl Notes {
         self.write();
     }
 
+    /// A pin nobody wrote anything on is never written; closing its popover drops it (`close_edit`).
     fn write(&mut self) {
         let Some(p) = self.path.clone() else { return };
-        if let Err(e) = notes::save(&p, &self.list) {
+        let keep: Vec<Note> = self.list.iter().filter(|n| !blank(n)).cloned().collect();
+        if let Err(e) = notes::save(&p, &keep) {
             self.toast = Some(format!("Could not save notes: {e}"));
         }
     }
@@ -304,17 +310,13 @@ impl Notes {
     fn close_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
         self.sel = None;
-        let empty = |n: &Note| n.id == e.id && n.kind == Kind::Pin && n.class.is_none() && n.text.trim().is_empty();
-        if self.list.iter().any(empty) {
-            self.list.retain(|n| !empty(n));
-            if self.undo.get(e.hist).is_some_and(|before| !before.iter().any(|n| n.id == e.id)) {
-                // made in this popover: back to the state before it, as if never placed
-                self.undo.truncate(e.hist);
-                self.saved = self.list.clone();
-                self.write();
-                return;
-            }
-            self.save();
+        if self.list.iter().any(|n| n.id == e.id && blank(n)) {
+            // a click that pinned a note, then nothing typed: as if it never happened
+            self.list.retain(|n| n.id != e.id);
+            self.saved.retain(|n| n.id != e.id);
+            self.undo.truncate(e.hist);
+            self.write(); // a pin whose text was cleared was on disk
+            return;
         }
         self.undo.truncate(e.hist + 1);
     }
@@ -453,13 +455,13 @@ impl Notes {
     }
 }
 
-fn c32([r, g, b, a]: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(r, g, b, a)
+/// A pin with no text and no class says nothing.
+fn blank(n: &Note) -> bool {
+    n.kind == Kind::Pin && n.class.is_none() && n.text.trim().is_empty()
 }
 
-/// "3 images", "1 image".
-fn plural(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+fn c32([r, g, b, a]: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 fn first_line(t: &str) -> Option<String> {

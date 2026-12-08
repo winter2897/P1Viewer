@@ -30,7 +30,9 @@ impl Notes {
                 ui.set_width(PANEL_W);
                 ui.set_max_height(max_h);
                 ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                self.header_ui(ui, folder, busy);
+                if self.header_ui(ui, folder, busy) {
+                    ai.open_train(&ctx);
+                }
                 if self.set.is_some() {
                     // the action bar stays in view under the scrolling part; a thin handle shows there is more
                     ui.spacing_mut().scroll.dormant_handle_opacity = 0.6;
@@ -52,9 +54,10 @@ impl Notes {
     }
 
     /// Header: ⌗ project name ⌄ (the project menu: other projects, New project…, Edit classes,
-    /// Rename…, Delete…, Export report), show/hide (H), leave (N). `busy`: a training / detection
-    /// / pack job may be using the project's folders, so no rename or delete.
-    fn header_ui(&mut self, ui: &mut Ui, folder: &[PathBuf], busy: bool) {
+    /// Training…, Rename…, Delete…, Export report), show/hide (H), leave (N). `busy`: a training
+    /// / detection / pack job may be using the project's folders, so no rename or delete.
+    /// True = "Training…" was picked (the Train sheet: state, settings, training sets).
+    fn header_ui(&mut self, ui: &mut Ui, folder: &[PathBuf], busy: bool) -> bool {
         let ctx = ui.ctx().clone();
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 44.0), Sense::hover());
         let b = |k: f32| Rect::from_center_size(pos2(r.right() - PAD - 10.0 - k * 28.0, r.center().y), vec2(24.0, 24.0));
@@ -82,7 +85,7 @@ impl Notes {
         p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
         p.text(pos2(x + w + 5.0, r.center().y + 1.0), Align2::LEFT_CENTER, ph::CARET_DOWN, FontId::proportional(11.0), DIM);
         let resp = resp.on_hover_text("Project: switch, new, classes, rename, delete, export");
-        let (mut pick, mut ask, mut export) = (None, None, None);
+        let (mut pick, mut ask, mut export, mut train) = (None, None, None, false);
         on_top(egui::Popup::menu(&resp).show(|ui| {
             ui.set_min_width(190.0);
             for n in notes::list_projects().into_iter().filter(|n| Some(n) != cur.as_ref()) {
@@ -98,6 +101,7 @@ impl Notes {
                 if ui.button("Edit classes").clicked() {
                     self.labels = true;
                 }
+                train = ui.button("Training…").on_hover_text("Train, training settings, training sets").clicked();
                 if ui.add_enabled(!busy, egui::Button::new("Rename…")).on_disabled_hover_text(BUSY).clicked() {
                     ask = Some(Dialog::Rename(cur.clone()));
                 }
@@ -124,15 +128,16 @@ impl Notes {
         if let Some(ext) = export {
             self.export(&ctx, folder, ext);
         }
+        train
     }
 
-    /// Classes: the project's classes (dot, name, key, count in this image, ready = labels in done
-    /// images / 100, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
+    /// Classes: the project's classes (dot, name, key, count in this image, labels in done
+    /// images / `MIN_PER_CLASS`, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
     /// Click = class of the next box (and of the selected box).
     fn classes_ui(&mut self, ui: &mut Ui, counts: Option<&Counts>) {
         let set = self.set.clone();
         let bar = section(ui, "Classes");
-        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this image · ready / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
+        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this image · done / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
         let cur = self.cur_class();
         let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
         match (&set, counts) {
@@ -167,7 +172,7 @@ impl Notes {
                     if let Some(k) = c.key {
                         keycap(p, pos2(nx + 6.0, y), &k.to_string());
                     }
-                                        let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { GREEN } else { DIM });
+                    let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { GREEN } else { DIM });
                     let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
                     p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
                     let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
@@ -176,7 +181,7 @@ impl Notes {
                     }
                     let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
                     let more = if more > 0 { format!("\n+{more} in images not done yet") } else { String::new() };
-                    if resp.on_hover_text(format!("{n} / {} ready: labels in done images{more}\n{here} in this image{key}", notes::MIN_PER_CLASS)).clicked() {
+                    if resp.on_hover_text(format!("{n} / {} labels in images marked done (needed to train){more}\n{here} in this image{key}", notes::MIN_PER_CLASS)).clicked() {
                         self.choose(Some(c.id.clone()));
                         if let Some(id) = sel {
                             self.assign(id, Some(c.id.clone()));
@@ -248,14 +253,15 @@ impl Notes {
         let ctx = ui.ctx().clone();
         let project = self.project().map(str::to_owned);
         let todo = project.as_ref().map_or(0, |_| folder.iter().filter(|f| !done(ai, f)).count());
-        let secs = ai.find_secs(todo) + if self.warm { 0.0 } else { FIND_WARMUP };
+        let secs = ai.find_secs(todo);
         let st = ai.status(&ctx, Some(crate::ai::Here { todo, secs }));
         // the Studio hasn't loaded the panel's project (or its removal) yet: say nothing for that frame
         let st = if (st.action == A::NewProject) == project.is_none() { st } else { crate::ai::Status::default() };
         let finding = ai.suggest_progress().is_some();
-        let button = bar_button(&st.action, finding);
-        // Find, and Train again (Find moves into its ▾), are split buttons: the caret has "This image only"
-        let split = matches!(st.action, A::Find | A::TrainAgain);
+        // the open class editor has its own "Add class" row: no second button for the same thing
+        let button = bar_button(&st.action, finding).filter(|_| !(self.labels && st.action == A::AddClasses));
+        // Train again is a split button: Find moves into its ▾ (it opens the Find panel, as ✦ does)
+        let split = st.action == A::TrainAgain;
         let c = ui.cursor().min;
         ui.painter().hline(c.x..=c.x + PANEL_W, c.y, Stroke::new(1.0, Color32::from_white_alpha(14)));
         let (r, resp) = ui.allocate_exact_size(vec2(PANEL_W, 52.0), Sense::hover());
@@ -277,25 +283,19 @@ impl Notes {
             let br = Rect::from_min_max(pos2(r.right() - PAD - bw + 8.0, r.center().y - 13.0), pos2(r.right() - PAD, r.center().y + 13.0));
             if split {
                 let (main, caret) = split_pill(ui, br, b);
-                let (mut find, mut image) = (main.clicked() && st.action == A::Find, false);
-                on_top(egui::Popup::menu(&caret).show(|ui| {
-                    if st.action == A::TrainAgain && ui.button("Find defects").on_hover_text("In this folder's images not done yet").clicked() {
-                        find = true;
-                    }
-                    image |= ui.button("This image only").clicked();
-                }));
-                if main.clicked() && st.action == A::TrainAgain {
+                let mut find = false;
+                on_top(egui::Popup::menu(&caret).show(|ui| find = ui.button("Find defects…").on_hover_text("With the model you have now").clicked()));
+                if main.clicked() {
                     ai.open_train(&ctx);
                 } else if find {
-                    self.find_here(&ctx, ai, folder);
-                } else if image {
-                    self.find_image(&ctx, ai);
+                    ai.open_find(&ctx);
                 }
             } else if pill(ui, br, b, BLUE, true, 12.0).clicked() {
                 match st.action {
                     A::NewProject => self.dialog = Some((Dialog::New(String::new()), br, true)),
                     A::AddClasses => self.labels = true,
                     A::Stop if finding => ai.stop_find(),
+                    A::Find => ai.open_find(&ctx),
                     _ => ai.open_train(&ctx), // Train…, and Show while training
                 }
             }
@@ -306,34 +306,11 @@ impl Notes {
             let mut job = egui::text::LayoutJob::simple_singleline(ai.model_line().unwrap_or_else(|| "no model yet".into()), FontId::proportional(11.0), col);
             job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 2.0 * PAD);
             ui.painter().galley(pos2(r.left() + PAD, r.top()), ui.painter().layout_job(job), col);
-            if resp.on_hover_text("Open AI Studio (A)").clicked() {
-                ai.open_train(&ctx);
+            if resp.on_hover_text("Models and Find defects (A)").clicked() {
+                ai.open_find(&ctx);
             }
         }
         ui.add_space(8.0);
-    }
-
-    /// Run the model on the open folder's images not done yet (the bar's Find defects).
-    fn find_here(&mut self, ctx: &egui::Context, ai: &mut crate::ai::Studio, folder: &[PathBuf]) {
-        if self.project().is_none() {
-            return;
-        }
-        let files: Vec<PathBuf> = folder.iter().filter(|f| !done(ai, f)).cloned().collect();
-        self.ran(ai.find(ctx, files));
-    }
-
-    /// "This image only": run the model on the open image.
-    fn find_image(&mut self, ctx: &egui::Context, ai: &mut crate::ai::Studio) {
-        let Some(path) = self.path.clone() else { return };
-        self.ran(ai.suggest(ctx, &path));
-    }
-
-    /// A Find started (the next model load is cheaper), or a toast says why it couldn't.
-    fn ran(&mut self, r: Result<(), &'static str>) {
-        match r {
-            Ok(()) => self.warm = true,
-            Err(e) => self.toast = Some(format!("{e}.")),
-        }
     }
 
     /// "In this image": labels and notes, then (only when the image has suggestions) the
@@ -497,7 +474,7 @@ pub(super) fn bar_button(a: &crate::ai::Action, finding: bool) -> Option<&'stati
         A::AddClasses => "Add classes",
         A::Train | A::InstallAndTrain => "Train…",
         A::TrainAgain => "Train again…",
-        A::Find => "Find defects",
+        A::Find => "Find defects…",
         A::Stop if finding => "Stop",
         A::Stop => "Show",
         A::None | A::ShowImage(_) | A::InstallTools => return None,

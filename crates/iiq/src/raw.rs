@@ -45,7 +45,7 @@ pub(crate) fn load(path: &Path, bad_pixels: bool) -> Result<Cfa> {
     let f32s = |t: u32, n: usize| -> Option<Vec<f32>> {
         let (len, off) = tag(t)?;
         let b = f.d.get(8 + off..8 + off + 4 * n).filter(|_| len >= 4 * n)?;
-        Some(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Some(b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
     };
 
     let (rw, rh) = (val(0x108)?, val(0x109)?);
@@ -293,7 +293,7 @@ fn sensor_calibration(f: &Iiq, base: usize) -> Result<Calib> {
         let u16s = |n: usize| -> Result<Vec<u16>> { (0..n).map(|k| f.u16(off + 2 * k)).collect() };
         match tag {
             0x400 => {
-                c.defects = u16s(len / 2)?.chunks_exact(4).map(|d| [d[0], d[1], d[2]]).collect();
+                c.defects = u16s(len / 2)?.as_chunks::<4>().0.iter().map(|d| [d[0], d[1], d[2]]).collect();
             }
             0x401 | 0x410 | 0x416 | 0x40b => {
                 let head = u16s(8)?.iter().map(|&v| v as usize).collect::<Vec<_>>().try_into().unwrap();
@@ -362,7 +362,7 @@ impl Flat {
         let node = |gy: usize, gx: usize, c: usize| self.vals[(gy * self.wide + gx) * k + c];
         let start = self.x0.max(0) as usize;
         let end = (self.x_end.max(0) as usize).min(row.len());
-        for col in start..end {
+        for (col, v) in row.iter_mut().enumerate().take(end).skip(start) {
             let c = if k == 2 {
                 match fc(y, col) {
                     0 => 0,
@@ -377,7 +377,7 @@ impl Flat {
             let a = node(yi, xi, c) + t * (node(yi + 1, xi, c) - node(yi, xi, c));
             let b = node(yi, xi + 1, c) + t * (node(yi + 1, xi + 1, c) - node(yi, xi + 1, c));
             let g = a + s * (b - a);
-            row[col] = ((row[col] as f32 * g) as i32).clamp(0, 0xffff) as u16;
+            *v = ((*v as f32 * g) as i32).clamp(0, 0xffff) as u16;
         }
     }
 }

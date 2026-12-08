@@ -145,9 +145,11 @@ impl Notes {
                     self.save();
                 }
                 Some(Press::Move { id, .. }) => {
-                    // click on an annotation: its popover (suggestions use their ✓ / ✕)
-                    if self.list.iter().any(|n| n.id == id && score(n).is_none()) && self.edit.as_ref().is_none_or(|e| e.id != id) {
-                        self.open_edit(id, false, self.undo.len());
+                    // click on an annotation: its popover; on a suggestion (reviewed with its ✓ / ✕): zoom to it
+                    match self.list.iter().find(|n| n.id == id) {
+                        Some(n) if score(n).is_some() => self.jump = self.focus_view(n),
+                        Some(_) if self.edit.as_ref().is_none_or(|e| e.id != id) => self.open_edit(id, false, self.undo.len()),
+                        _ => {}
                     }
                 }
                 Some(Press::Resize { id, .. }) => {
@@ -230,7 +232,9 @@ impl Notes {
                         }
                     }
                     let tl = pts.iter().fold(pos2(f32::INFINITY, f32::INFINITY), |a, p| a.min(*p));
-                    let mut label = label_text.map(|t| draw_tag(&painter, tl - vec2(0.0, 5.0), Align2::LEFT_BOTTOM, &t, score(n), col));
+                    // a small box keeps its tag for hover / selection: a wall of tags hides the boxes
+                    let wide = pts.iter().fold(f32::NEG_INFINITY, |a, p| a.max(p.x)) - tl.x >= TAG_MIN_W;
+                    let mut label = label_text.filter(|_| emph || wide).map(|t| draw_tag(&painter, tl - vec2(0.0, 5.0), Align2::LEFT_BOTTOM, &t, score(n), col));
                     // compact accept / reject next to the label of the selected or hovered suggestion
                     if let Some(l) = label.filter(|_| emph && score(n).is_some()) {
                         let (a, r) = draw_review(&painter, l, ptr);

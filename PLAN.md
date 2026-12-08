@@ -122,7 +122,7 @@ Quy ước chung:
 
 Quyết định đã chốt với anh:
 - Model: **RF-DETR-M** (Apache-2.0 cho code + trọng số; tránh XL/2XL = PML). Giữ NOTICE/giấy phép trong app. Không dùng Ultralytics (AGPL).
-- Huấn luyện chỉ bật khi **mỗi loại lỗi được chọn có ≥ 100 vùng (Rect có class)**; thiếu thì báo "cần thêm N". Pin không tính.
+- Huấn luyện chỉ bật khi **mỗi loại lỗi được chọn có ≥ 50 vùng (Rect có class)**; thiếu thì báo "cần thêm N". Pin không tính.
 - Loại lỗi do khách hàng định nghĩa → **bộ nhãn theo dự án** (ví dụ "Cột điện – Khách A").
 - Chạy chéo Mac (Apple Silicon) ↔ Windows (NVIDIA). Gói model `.p1model` dùng chung.
 - Phát hiện (inference) nằm trong app Rust (ONNX Runtime, không cần Python). Huấn luyện là một phần app: tab Huấn luyện có nút "Cài bộ huấn luyện" (Python + PyTorch tải về khi cần, app tự điều khiển, người dùng không thấy Python).
@@ -150,7 +150,7 @@ pub struct Note { /* có sẵn */ pub class: Option<String> /* Class.id */, pub 
 pub enum Status { #[default] Manual, Suggested { model: String, score: f32 }, Rejected } // Rejected = mẫu "không phải lỗi", ẩn khỏi trình xem
 pub struct Class { pub id: String /* slug ổn định */, pub name: String, pub color: [u8; 4], pub key: Option<char> }
 pub struct LabelSet { pub name: String, pub classes: Vec<Class> }
-pub const MIN_PER_CLASS: usize = 100;
+pub const MIN_PER_CLASS: usize = 50;
 pub fn projects_dir() -> PathBuf;                       // <user_dir>/projects/<name>.json
 pub fn list_projects() -> Vec<String>; pub fn load_project(name:&str) -> io::Result<LabelSet>; pub fn save_project(s:&LabelSet) -> io::Result<()>;
 pub fn active_project() -> Option<String>; pub fn set_active_project(name:&str) -> io::Result<()>;

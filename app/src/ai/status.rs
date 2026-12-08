@@ -101,7 +101,7 @@ pub(super) struct Facts<'a> {
 
 const NO_PROJECT: &str = "Create a project with the defect classes to find.";
 const ADD_CLASSES: &str = "Add the defect classes to label.";
-const IMPORT: &str = "Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced).";
+const IMPORT: &str = "Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A).";
 const TIGHT: &str = "This computer has little memory for training: use Nano or Small and batch 1 (Advanced).";
 const SLOW: &str = "Slow on this computer: try This image only, or a smaller model (Nano / Small).";
 /// Find's estimate above this says `SLOW`.
@@ -155,10 +155,11 @@ pub(super) fn status(f: &Facts) -> Status {
         n => n,
     };
     match next {
-        NextStep::Label => match label_hint(f.classes, f.health) {
-            (s, true) => say(s, show()),
-            (s, false) => say(s, if f.tools == Tools::Missing { Action::InstallTools } else { Action::None }),
-        },
+        NextStep::Label => {
+            let (s, mark) = label_hint(f.classes, f.health);
+            let action = if mark { show() } else if f.tools == Tools::Missing { Action::InstallTools } else { Action::None };
+            Status { extra: Some(gate()), ..say(s, action) }
+        }
         NextStep::MarkDone { more } => Status { extra: Some("Some are kept aside to test the model.".into()), ..say(format!("Mark {} done to train.", plural(more, "more image")), show()) },
         NextStep::Train { classes } => train(format!("Ready to train {}.", classes.join(", ")), false),
         NextStep::Retrain { new } => {
@@ -281,15 +282,22 @@ pub(super) fn decide(project: bool, working: Option<f32>, ready: Vec<String>, mo
     }
 }
 
+/// The training gate in words (`notes::MIN_PER_CLASS`): the second line while labelling.
+pub(super) fn gate() -> String {
+    format!("A class can be trained once it has {MIN_PER_CLASS} labels in images marked done (D).")
+}
+
 /// While labelling, from the Studio's scan: the class closest to trainable and what it still
 /// needs; true when it only needs images marked done (its labels wait in images not done yet).
-fn label_hint(classes: &[notes::Class], h: &Health) -> (String, bool) {
+pub(super) fn label_hint(classes: &[notes::Class], h: &Health) -> (String, bool) {
     let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
-    let Some(c) = classes.iter().max_by_key(|c| get(&h.done, &c.id)) else { return (ADD_CLASSES.into(), false) };
+    // the first class wins a tie (`max_by_key` alone takes the last: a just-added empty class)
+    let Some(c) = classes.iter().rev().max_by_key(|c| (get(&h.done, &c.id), get(&h.open, &c.id))) else { return (ADD_CLASSES.into(), false) };
     let need = MIN_PER_CLASS.saturating_sub(get(&h.done, &c.id));
     match get(&h.open, &c.id) {
         o if o >= need => (format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name), true),
-        o if o > 0 => (format!("Label {need} more {} to train ({o} of them in images not done yet).", c.name), false),
+        o if o > 0 => (format!("Label {} more {}, then mark their images done to train.", need - o, c.name), false),
+        _ if h.more > 0 => (format!("Label {need} more {} and mark {} done to train.", c.name, plural(h.more, "more image")), false),
         _ => (format!("Label {need} more {} to train.", c.name), false),
     }
 }
@@ -362,8 +370,9 @@ mod tests {
         assert_eq!(row(status(&Facts { classes: &[], ..facts(&classes, &h, &img) })), ("Add the defect classes to label.".into(), A::AddClasses));
         assert_eq!(row(status(&Facts { counting: true, ..facts(&classes, &h, &img) })), ("Counting images…".into(), A::None));
         // Labelling (tools missing: install while you label)
-        h.done.insert("rust".into(), 70);
+        h.done.insert("rust".into(), 20);
         assert_eq!(row(status(&facts(&classes, &h, &img))), ("Label 30 more rust to train.".into(), A::None));
+        assert_eq!(status(&facts(&classes, &h, &img)).extra.as_deref(), Some("A class can be trained once it has 50 labels in images marked done (D)."));
         assert_eq!(status(&Facts { tools: Tools::Missing, ..facts(&classes, &h, &img) }).action, A::InstallTools);
         assert_eq!(row(status(&Facts { tools: Tools::Unsupported("x"), ..facts(&classes, &h, &img) })), ("Label 30 more rust to train.".into(), A::None)); // can't train here: no Install
         // Labels waiting
@@ -385,7 +394,7 @@ mod tests {
         // Below the training minimum (installed or not): no Install, no Train; export the set, import the model
         let why = "it has 8 GB of memory, training needs 16 GB";
         let s = ready(Tools::Unsupported(why));
-        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced)."), A::None));
+        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A)."), A::None));
         // Just above it: the Nano / Small hint, after the install note
         assert_eq!(status(&Facts { tight: true, ready: vec!["Rust".into()], ..facts(&classes, &h, &img) }).extra.as_deref(), Some("This computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         assert!(status(&Facts { tight: true, ready: vec!["Rust".into()], tools: Tools::Missing, ..facts(&classes, &h, &img) }).extra.unwrap().ends_with("\nThis computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
@@ -439,10 +448,14 @@ mod tests {
         let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
         let mut h = Health::default();
         assert_eq!(label_hint(&[], &h).0, "Add the defect classes to label.");
-        h.done.insert("rust".into(), 70);
+        h.done.insert("rust".into(), 20);
         assert_eq!(label_hint(&[c("nest"), c("rust")], &h).0, "Label 30 more rust to train.");
+        assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 50 more nest to train."); // a tie: the first class, not the one just added
+        h.more = 2; // too few done images: said now, not only once the labels are there
+        assert_eq!(label_hint(&[c("rust")], &h).0, "Label 30 more rust and mark 2 more images done to train.");
+        h.more = 0;
         h.open.insert("rust".into(), 5);
-        assert_eq!(label_hint(&[c("rust")], &h).0, "Label 30 more rust to train (5 of them in images not done yet).");
+        assert_eq!(label_hint(&[c("rust")], &h).0, "Label 25 more rust, then mark their images done to train.");
         h.open.insert("rust".into(), 32);
         assert_eq!(label_hint(&[c("rust")], &h).0, "Mark images done: 32 labels of rust wait in images not done yet.");
     }

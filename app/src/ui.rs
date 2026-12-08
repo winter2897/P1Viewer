@@ -17,6 +17,13 @@ pub const FAINT: Color32 = Color32::from_gray(105);
 pub const TRACK: Color32 = Color32::from_rgba_premultiplied(30, 30, 30, 30);
 /// Insets of the side panels (Adjustments, Annotate).
 const PAD: f32 = 12.0;
+/// The bin's name as the platform spells it.
+pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+
+/// "1 label", "3 labels".
+pub fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
 
 pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("semibold".into()))

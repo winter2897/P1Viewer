@@ -15,7 +15,10 @@ fn main() {
         .or_else(|e| match cfg!(windows) {
             true => Err(e),
             // ponytail: cross-checking from macOS has no rc.exe; skip the icon there, Windows CI still fails hard.
-            false => Ok(println!("cargo:warning=skipped Windows resources: {e}")),
+            false => {
+                println!("cargo:warning=skipped Windows resources: {e}");
+                Ok(())
+            }
         })
         .expect("embed Windows resources");
 }

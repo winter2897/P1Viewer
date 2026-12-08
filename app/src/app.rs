@@ -10,7 +10,7 @@ use crate::ai::Event;
 use crate::canvas;
 use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader, Tier};
-use crate::ui::{glass, semibold, BLUE, GLASS};
+use crate::ui::{glass, semibold, BLUE, GLASS, TRASH};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use pipeline::gpu::{ImageId, View};
@@ -27,9 +27,8 @@ const TITLE_H: f32 = 30.0;
 const FILM_H: f32 = 76.0;
 const STATUS_H: f32 = 24.0;
 const SLIDE_SECS: f64 = 3.0;
-/// Shortcut modifier and bin name as the platform spells them.
+/// Shortcut modifier as the platform spells it.
 const CMD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 type Hist = [[u32; 256]; 3];
 
@@ -560,7 +559,7 @@ impl App {
         if self.done_modal_keys(ctx) {
             return;
         }
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.is_open() {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.modal() {
             return;
         }
         if self.crop.is_some() {
@@ -609,7 +608,7 @@ impl App {
             up = i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
         });
         if open_file {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &iiq::EXTENSIONS).pick_file() {
                 self.open(p);
             }
         }
@@ -782,10 +781,6 @@ impl App {
         self.painted = None;
         if self.arrived.is_none() {
             self.arrived = Some((ui.input(|i| i.time), std::time::Instant::now()));
-            // first frame on a new image (S jump, filter switch, Review / picked, arrows)
-            if self.notes.label && self.flow.filter == Filter::Suggest {
-                self.notes.select_first_suggestion();
-            }
         }
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
@@ -932,7 +927,7 @@ impl App {
         let b1 = Rect::from_center_size(c + vec2(-70.0, 50.0), vec2(124.0, 30.0));
         let b2 = b1.translate(vec2(140.0, 0.0));
         if text_button(ui, b1, "Open File…", true).clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &iiq::EXTENSIONS).pick_file() {
                 self.open(p);
             }
         }
@@ -1059,7 +1054,7 @@ impl App {
                     if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box to add a label, click to add a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::SPARKLE, self.ai.is_open(), "AI Studio (A): train a model, find defects").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.find_open(), "Find defects (A): pick a model and run it on this image or folder").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });
@@ -1429,8 +1424,11 @@ impl eframe::App for App {
         if let Some(t0) = self.slideshow {
             let now = ctx.input(|i| i.time);
             if now - t0 >= SLIDE_SECS {
-                let i = if self.idx + 1 >= self.files.len() { 0 } else { self.idx + 1 };
-                self.go(i);
+                // through the images the Annotate filter shows, like the arrows and the filmstrip
+                let vis = self.visible();
+                if let Some(i) = vis.iter().copied().find(|&i| i > self.idx).or(vis.first().copied()) {
+                    self.go(i);
+                }
                 self.slideshow = Some(now);
             }
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SLIDE_SECS - (now - self.slideshow.unwrap_or(now)).min(SLIDE_SECS)));
@@ -1460,10 +1458,10 @@ impl eframe::App for App {
                 self.status_bar(ui, img);
                 if self.crop.is_some() {
                     self.crop_bar(ui, img, full);
-                } else if !self.ai.is_open() {
+                } else if !self.ai.modal() {
                     self.bottom_bar(ui, img, full);
                 }
-                if !self.ai.is_open() {
+                if !self.ai.modal() {
                     self.toolbar(ui, full);
                 }
                 if self.show_info {
@@ -1479,7 +1477,8 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
-        self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
+        let cur = self.current().cloned();
+        self.ai.ui(&ctx, self.dir.as_ref(), cur.as_deref(), &self.files);
         // any click / key may have changed the open image's notes (an edit, accept / reject, D): re-read it
         if edited && self.current().cloned().is_some_and(|p| self.ai.update_image(&p)) {
             ctx.request_repaint(); // the panel and the filter bar drew the old counts this frame
@@ -1489,9 +1488,10 @@ impl eframe::App for App {
                 Event::Toast(t) => self.toast(t),
                 Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
-                Event::Found => {
-                    self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
-                    self.notes.select_first_suggestion(); // Find finished, staying on this image
+                Event::FindOpened => self.set_label(false), // the Find panel sits where the Annotate panel does
+                Event::Review => {
+                    self.set_label(true); // closes the Find panel
+                    self.flow.filter = Filter::Suggest; // the view stays put: the user picks what to zoom to
                 }
                 Event::StartLabelling => {
                     self.set_label(true);
