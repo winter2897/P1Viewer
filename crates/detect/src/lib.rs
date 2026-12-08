@@ -679,7 +679,7 @@ mod tests {
         );
         for f in files.split(':') {
             let t = std::time::Instant::now();
-            let img = iiq::decode_raw(f).unwrap();
+            let img = iiq::decode_any(f).unwrap();
             let decode = t.elapsed();
             let t = std::time::Instant::now();
             let n = tiles(img.width, img.height, model.meta.tile, model.meta.overlap).len();

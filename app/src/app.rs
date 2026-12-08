@@ -827,7 +827,7 @@ impl App {
             if need == Some(Tier::Full) {
                 match self.hires.get(&(path.clone(), Tier::Full)) {
                     Some(Raw::Ready(..)) => {}
-                    Some(Raw::Failed(e)) => hint = Some(format!("Preview resolution · full RAW unavailable ({e})")),
+                    Some(Raw::Failed(e)) => hint = Some(format!("Preview resolution · full resolution unavailable ({e})")),
                     _ => hint = Some(format!("{}  Loading full resolution…", ph::SPINNER_GAP)),
                 }
             }
@@ -927,7 +927,7 @@ impl App {
     fn empty_state(&mut self, ui: &mut Ui, rect: Rect) {
         let c = rect.center();
         ui.painter().text(c - vec2(0.0, 60.0), Align2::CENTER_CENTER, ph::IMAGES, FontId::proportional(48.0), Color32::from_gray(90));
-        ui.painter().text(c - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Open a Phase One IIQ file or folder", semibold(16.0), Color32::from_gray(210));
+        ui.painter().text(c - vec2(0.0, 14.0), Align2::CENTER_CENTER, "Open an image or a folder", semibold(16.0), Color32::from_gray(210));
         ui.painter().text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, "or drop it on this window", FontId::proportional(12.5), Color32::from_gray(130));
         let b1 = Rect::from_center_size(c + vec2(-70.0, 50.0), vec2(124.0, 30.0));
         let b2 = b1.translate(vec2(140.0, 0.0));

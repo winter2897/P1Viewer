@@ -9,6 +9,8 @@ pub enum Error {
     Io(io::Error),
     Format(String),
     Unsupported(String),
+    /// JPEG/PNG/TIFF decode error.
+    Image(String),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -16,6 +18,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "io: {e}"),
             Error::Format(s) => write!(f, "bad IIQ: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::Image(s) => write!(f, "{s}"),
         }
     }
 }
@@ -94,8 +97,10 @@ pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
     Iiq::open(path.as_ref())?.preview()
 }
 
+mod any;
 mod develop;
 mod raw;
+pub use any::{decode_any, dimensions_any, is_iiq, preview_any, EXTENSIONS};
 
 /// Full-resolution RAW of the active area: calibrated, as-shot WB, RCD demosaic,
 /// camera->sRGB matrix, sRGB gamma. `Pixels::U16`, interleaved RGB.

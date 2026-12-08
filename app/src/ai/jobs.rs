@@ -509,12 +509,9 @@ fn tiny_boxes(path: &Path) -> usize {
     dims(path).map_or(0, |(w, h)| list.iter().filter(|n| n.is_label() && ((n.pos[2] - n.pos[0]).abs() * w as f32).min((n.pos[3] - n.pos[1]).abs() * h as f32) < TINY_PX).count())
 }
 
-/// Source pixel size, from the header only.
+/// Source pixel size (display orientation), from the header only.
 fn dims(p: &Path) -> Option<(u32, u32)> {
-    if loader::is_iiq(p) {
-        return iiq::read_meta(p).ok().map(|m| (m.width, m.height));
-    }
-    image::image_dimensions(p).ok()
+    iiq::dimensions_any(p).ok()
 }
 
 /// Background: run `model` over `files` (skipping those done in `skip_done` by their turn),
@@ -537,7 +534,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         tx.progress(i as f32 / n, format!("{name}: decoding"));
-        let dets = decode(f).and_then(|img| {
+        let dets = iiq::decode_any(f).map_err(|e| e.to_string()).and_then(|img| {
             let t2 = tx.clone();
             let name2 = name.clone();
             m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: finding defects")), cancel).map_err(|e| e.to_string())
@@ -558,14 +555,6 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
     let skipped = if failed > 0 { format!(", {failed} images couldn't be read") } else { String::new() };
     let below = if hidden > 0 { format!(" (+{hidden} below {:.0} % confidence)", show * 100.0) } else { String::new() };
     Ok(format!("Found {total} possible defect{} in {} image{}{below}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
-}
-
-fn decode(p: &Path) -> Result<iiq::Image, String> {
-    if loader::is_iiq(p) {
-        return iiq::decode_raw(p).map_err(|e| e.to_string());
-    }
-    let rgb = image::open(p).map_err(|e| e.to_string())?.into_rgb8();
-    Ok(iiq::Image { width: rgb.width(), height: rgb.height(), pixels: iiq::Pixels::U8(rgb.into_raw()) })
 }
 
 /// Replace the image's `Suggested` notes with `dets`; Manual and Rejected notes stay. A detection

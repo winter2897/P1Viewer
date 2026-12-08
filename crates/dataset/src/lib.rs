@@ -1,4 +1,4 @@
-//! Tiles full-res RAW + labels into an RF-DETR (COCO) dataset. Contract: PLAN.md §9.2.
+//! Tiles full-res images (IIQ RAW, JPEG, PNG, TIFF: `iiq::decode_any`) + labels into an RF-DETR (COCO) dataset. Contract: PLAN.md §9.2.
 //!
 //! Output (`out/`): `{train,valid,test}/_annotations.coco.json` + JPEG tiles, and
 //! `dataset.json` (opts, stats, label set). Tiles are cut at native resolution
@@ -26,7 +26,7 @@ pub const MAX_REJECTED_TILES: usize = 5;
 pub const KEEP: f32 = 0.5;
 /// Max jitter multiplier for an under-represented class (train split only).
 pub const MAX_OVERSAMPLE: u32 = 4;
-/// Full RAWs decoded at once. One 100 MP U16 image is ~600 MB and `decode_raw`
+/// Full-res images decoded at once. One 100 MP U16 image is ~600 MB and `decode_raw`
 /// is already rayon-parallel inside, so more buys little and costs RAM.
 pub const DECODERS: usize = 2;
 const SEED: u64 = 0x5031_5649_4557_4552; // "P1VIEWER"
@@ -79,7 +79,7 @@ pub struct Stats {
 /// A done image without labels ("no defects") gives `neg_per_image` random negative tiles.
 /// `out` must be empty, missing or a previous export. `dataset.json` records `fingerprint`.
 pub fn export(files: &[PathBuf], set: &LabelSet, opts: &Opts, out: &Path, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
-    export_with(files, set, opts, out, &|p| iiq::decode_raw(p).map_err(|e| io::Error::other(format!("{}: {e}", p.display()))), progress, cancel)
+    export_with(files, set, opts, out, &|p| iiq::decode_any(p).map_err(|e| io::Error::other(format!("{}: {e}", p.display()))), progress, cancel)
 }
 
 fn export_with(files: &[PathBuf], set: &LabelSet, opts: &Opts, out: &Path, decode: &Decode, progress: &dyn Fn(f32), cancel: &AtomicBool) -> io::Result<Stats> {
@@ -366,10 +366,12 @@ fn image_tiles((path, labels): &(PathBuf, Labels), split: usize, mult: &[u32], o
         .collect()
 }
 
-/// `<flight>_<stem>`, filename-safe (stems repeat across flights).
+/// `<flight>_<stem>`, filename-safe (stems repeat across flights). Non-IIQ files add their
+/// extension: Phase One writes `P0001.IIQ` and `P0001.jpg` side by side.
 fn file_stem(p: &Path) -> String {
     let part = |o: Option<&std::ffi::OsStr>| o.map(|s| s.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect::<String>()).unwrap_or_default();
-    format!("{}_{}", part(p.parent().and_then(|d| d.file_name())), part(p.file_stem()))
+    let ext = if iiq::is_iiq(p) { String::new() } else { format!("-{}", part(p.extension())) };
+    format!("{}_{}{ext}", part(p.parent().and_then(|d| d.file_name())), part(p.file_stem()))
 }
 
 /// RGB8 crop of a U16 (RAW) or U8 image.

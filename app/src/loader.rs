@@ -13,7 +13,6 @@ pub const THUMB: u32 = 256;
 /// Long edge of the "preview" made from non-IIQ files (IIQ has its own 1920 px one).
 const PREVIEW_EDGE: u32 = 2560;
 const WORKERS: usize = 6;
-const EXTS: [&str; 6] = ["iiq", "jpg", "jpeg", "tif", "tiff", "png"];
 
 pub enum Job {
     List { dir: PathBuf, select: Option<PathBuf> },
@@ -206,7 +205,7 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
         Job::Export { src, out, fmt, max_edge, adj } => Done::Exported((|| {
             let (img, note) = match load(&src, true) {
                 Ok((img, _)) => (img, ""),
-                Err(_) => (load(&src, false)?.0, " (from embedded preview: full RAW not available yet)"),
+                Err(_) => (load(&src, false)?.0, " (from the preview: full resolution not available)"),
             };
             pipeline::export(&img, &adj, &out, fmt, max_edge)?;
             Ok(format!("Exported {}{note}", out.display()))
@@ -231,14 +230,9 @@ fn page_in(p: &Path) {
     }
 }
 
-pub fn is_iiq(p: &Path) -> bool {
-    ext(p) == "iiq"
-}
-fn ext(p: &Path) -> String {
-    p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
-}
+pub use iiq::is_iiq;
 pub fn is_supported(p: &Path) -> bool {
-    EXTS.contains(&ext(p).as_str())
+    p.extension().is_some_and(|e| iiq::EXTENSIONS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
 }
 
 /// Supported images in `dir`, sorted by name (case-insensitive).
@@ -254,29 +248,26 @@ pub fn list_dir(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// `full`: full-resolution RAW (IIQ) / full decode (others); else the fast preview.
+/// `full`: `iiq::decode_any` (full-res RAW / full decode); else `iiq::preview_any` (IIQ's embedded
+/// preview, others shrunk to `PREVIEW_EDGE`). Same decoder, same orientation as training and Find.
 fn load(p: &Path, full: bool) -> Result<(iiq::Image, iiq::Meta), String> {
-    if is_iiq(p) {
-        let img = if full { iiq::decode_raw(p) } else { iiq::read_preview(p) }.map_err(|e| e.to_string())?;
-        let meta = if full { iiq::Meta::default() } else { iiq::read_meta(p).map_err(|e| e.to_string())? };
-        return Ok((img, meta));
-    }
-    let dynimg = image::open(p).map_err(|e| e.to_string())?;
-    let meta = iiq::Meta {
-        width: dynimg.width(),
-        height: dynimg.height(),
-        file_size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
-        ..Default::default()
+    let img = if full { iiq::decode_any(p) } else { iiq::preview_any(p, PREVIEW_EDGE) }.map_err(|e| e.to_string())?;
+    let meta = match (full, is_iiq(p)) {
+        (true, _) => iiq::Meta::default(),
+        (false, true) => iiq::read_meta(p).map_err(|e| e.to_string())?,
+        (false, false) => {
+            let (width, height) = iiq::dimensions_any(p).map_err(|e| e.to_string())?;
+            iiq::Meta { width, height, file_size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0), ..Default::default() }
+        }
     };
-    let dynimg = if !full && dynimg.width().max(dynimg.height()) > PREVIEW_EDGE { dynimg.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE) } else { dynimg };
-    let rgb = dynimg.into_rgb8();
-    Ok((iiq::Image { width: rgb.width(), height: rgb.height(), pixels: iiq::Pixels::U8(rgb.into_raw()) }, meta))
+    Ok((img, meta))
 }
 
 fn thumb(p: &Path) -> Option<image::RgbImage> {
     let md = std::fs::metadata(p).ok()?;
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    let key = fnv(format!("{}|{mtime}|{}", abs(p).display(), md.len()).as_bytes());
+    // "|o": non-IIQ thumbs made before EXIF orientation was applied are stale.
+    let key = fnv(format!("{}|{mtime}|{}{}", abs(p).display(), md.len(), if is_iiq(p) { "" } else { "|o" }).as_bytes());
     let file = iiq::user_dir(true).join("thumbs").join(format!("{key:016x}.jpg"));
     if let Ok(i) = image::open(&file) {
         return Some(i.into_rgb8());

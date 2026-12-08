@@ -401,3 +401,49 @@ fn unpack_rejects_escapes() {
     assert!(!o.with_extension("part").exists() && !o.exists());
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// JPEG and PNG done images go through the public `export` (real decoder, `iiq::decode_any`).
+/// Same stem in one folder (Phase One's `P0001.IIQ` + `P0001.jpg`) must not share tile names.
+#[test]
+fn jpg_and_png_export() {
+    let _home = home();
+    let root = tmp("jpgpng");
+    std::fs::create_dir_all(root.join("F1")).unwrap();
+    let (w, h) = (900u32, 600u32);
+    // A red 60x40 patch at (300, 200) on grey.
+    let img = image::RgbImage::from_fn(w, h, |x, y| if (300..360).contains(&x) && (200..240).contains(&y) { image::Rgb([255, 0, 0]) } else { image::Rgb([128, 128, 128]) });
+    let files = vec![root.join("F1/P0001.JPG"), root.join("F1/P0001.png")];
+    img.save_with_format(&files[0], image::ImageFormat::Jpeg).unwrap();
+    img.save(&files[1]).unwrap();
+    let pos = [300.0 / w as f32, 200.0 / h as f32, 360.0 / w as f32, 240.0 / h as f32];
+    for f in &files {
+        notes::save(f, &[Note { class: Some("crack".into()), status: Status::Manual, ..Note::new(1, Kind::Rect, pos, [0; 4]) }]).unwrap();
+        notes::set_done(f, "Poles", true).unwrap();
+    }
+    let out = tmp("jpgpng-out");
+    let stats = export(&files, &set(), &opts(), &out, &|_| {}, &AtomicBool::new(false)).unwrap();
+    assert_eq!(stats.images, 2);
+    assert!(stats.per_class["crack"] >= 2, "{stats:?}");
+    let (mut stems, mut red_boxes) = (HashSet::new(), 0);
+    for s in SPLITS {
+        let c: Value = serde_json::from_slice(&std::fs::read(out.join(s).join("_annotations.coco.json")).unwrap()).unwrap();
+        let imgs = c["images"].as_array().unwrap();
+        for a in c["annotations"].as_array().unwrap() {
+            let name = imgs[a["image_id"].as_u64().unwrap() as usize]["file_name"].as_str().unwrap();
+            stems.insert(name.rsplitn(3, '_').nth(2).unwrap().to_string());
+            let tile = image::open(out.join(s).join(name)).unwrap().into_rgb8();
+            let b: Vec<f64> = a["bbox"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            let px = tile.get_pixel((b[0] + b[2] / 2.0) as u32, (b[1] + b[3] / 2.0) as u32);
+            assert!(px[0] > 200 && px[1] < 60, "{name}: box centre is {px:?}, not the red patch");
+            red_boxes += 1;
+        }
+    }
+    assert_eq!(stems, HashSet::from(["F1_P0001-JPG".to_string(), "F1_P0001-png".to_string()]));
+    assert!(red_boxes >= 2);
+    for f in &files {
+        let _ = notes::set_done(f, "Poles", false);
+        let _ = notes::save(f, &[]);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&out);
+}

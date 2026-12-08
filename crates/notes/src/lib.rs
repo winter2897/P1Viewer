@@ -617,7 +617,7 @@ pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
         }
         let is_iiq = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("iiq"));
         let meta = if is_iiq { iiq::read_meta(f).ok() } else { None }.unwrap_or_else(|| {
-            let (width, height) = image::image_dimensions(f).unwrap_or((0, 0));
+            let (width, height) = iiq::dimensions_any(f).unwrap_or((0, 0));
             iiq::Meta { width, height, ..Default::default() }
         });
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
