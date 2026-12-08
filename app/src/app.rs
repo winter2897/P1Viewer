@@ -796,7 +796,7 @@ impl App {
             let half_w = (full.x / 2.0).floor();
             let need = if full.x <= csize.x + 1.0 || density(csize.x) <= 1.1 {
                 None
-            } else if density(half_w) <= 1.01 && loader::is_iiq(&path) {
+            } else if density(half_w) <= 1.01 && iiq::is_raw(&path) {
                 Some(Tier::Half)
             } else {
                 Some(Tier::Full)

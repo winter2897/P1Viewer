@@ -7,7 +7,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::path::Path;
 
 /// Extensions (lowercase) `decode_any` reads.
-pub const EXTENSIONS: [&str; 6] = ["iiq", "jpg", "jpeg", "tif", "tiff", "png"];
+pub const EXTENSIONS: [&str; 7] = ["iiq", "arw", "jpg", "jpeg", "tif", "tiff", "png"];
 
 fn ext(p: &Path) -> String {
     p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
@@ -17,13 +17,23 @@ pub fn is_iiq(p: &Path) -> bool {
     ext(p) == "iiq"
 }
 
+/// Sony ARW (ILX-LR1) by extension; `arw::is_arw` also sniffs the header.
+pub fn is_arw(p: &Path) -> bool {
+    ext(p) == "arw"
+}
+
+/// A camera RAW this crate develops itself (IIQ, ARW): U16 output, half-size path, embedded preview.
+pub fn is_raw(p: &Path) -> bool {
+    is_iiq(p) || is_arw(p)
+}
+
 /// Full-resolution pixels of any supported image, in display orientation (EXIF orientation
 /// applied). IIQ: `decode_raw` (U16). JPEG/PNG: U8. 16-bit TIFF/PNG: U16, else U8.
 pub fn decode_any(path: impl AsRef<Path>) -> Result<Image> {
     let p = path.as_ref();
     match ext(p).as_str() {
         "iiq" => crate::decode_raw(p),
-        // ARW (Sony ILX-LR1 raw) plugs in here: `"arw" => arw::decode(p)`, plus "arw" in EXTENSIONS.
+        "arw" => crate::arw::decode(p),
         _ => Ok(from_dynamic(open(p)?)),
     }
 }
@@ -34,6 +44,9 @@ pub fn preview_any(path: impl AsRef<Path>, max_edge: u32) -> Result<Image> {
     let p = path.as_ref();
     if is_iiq(p) {
         return crate::read_preview(p);
+    }
+    if is_arw(p) {
+        return crate::arw::read_preview(p);
     }
     let img = open(p)?;
     let img = if img.width().max(img.height()) > max_edge { img.thumbnail(max_edge, max_edge) } else { img };
@@ -47,6 +60,9 @@ pub fn dimensions_any(path: impl AsRef<Path>) -> Result<(u32, u32)> {
     if is_iiq(p) {
         let m = crate::read_meta(p)?;
         return Ok((m.width, m.height));
+    }
+    if is_arw(p) {
+        return crate::arw::dimensions(p);
     }
     let mut d = reader(p)?.into_decoder().map_err(img_err)?;
     let (w, h) = d.dimensions();

@@ -102,7 +102,12 @@ pub fn meta_any(path: impl AsRef<Path>) -> Result<Meta> {
         return read_meta(p);
     }
     // SAFETY: read-only map, as in `Iiq::open`; only the header segments get touched.
-    exif::read(&unsafe { Mmap::map(&File::open(p)?)? })
+    let mut m = exif::read(&unsafe { Mmap::map(&File::open(p)?)? })?;
+    if is_arw(p) {
+        // ARW's EXIF sizes describe its previews; the developed image is the raw crop.
+        (m.width, m.height) = arw::dimensions(p)?;
+    }
+    Ok(m)
 }
 
 /// Embedded camera preview (1920x1440 RGB8 on iXM). Fast: no decode.
@@ -111,10 +116,12 @@ pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
 }
 
 mod any;
+pub mod arw;
 mod develop;
 mod exif;
+use raw::Cfa;
 mod raw;
-pub use any::{decode_any, dimensions_any, is_iiq, preview_any, EXTENSIONS};
+pub use any::{decode_any, dimensions_any, is_arw, is_iiq, is_raw, preview_any, EXTENSIONS};
 
 /// Full-resolution RAW of the active area: calibrated, as-shot WB, RCD demosaic,
 /// camera->sRGB matrix, sRGB gamma. `Pixels::U16`, interleaved RGB.

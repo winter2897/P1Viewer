@@ -175,7 +175,8 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
             let t_read = t0.elapsed();
             let img = match tier {
                 Tier::Half if is_iiq(&p) => iiq::decode_raw_half(&p).map_err(|e| e.to_string()),
-                Tier::Half => Err("half-res is IIQ only".into()),
+                Tier::Half if iiq::is_arw(&p) => iiq::arw::decode_half(&p).map_err(|e| e.to_string()),
+                Tier::Half => Err("half-res is RAW only".into()),
                 Tier::Full => load(&p, true).map(|(img, _)| img),
             };
             let t_dec = t0.elapsed();

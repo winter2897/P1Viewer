@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::path::Path;
 
 /// Black-subtracted, calibrated Bayer data of the active area, 16-bit scale.
-pub(crate) struct Cfa {
+pub struct Cfa {
     pub data: Vec<u16>,
     pub w: usize,
     pub h: usize,

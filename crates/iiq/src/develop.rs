@@ -63,7 +63,7 @@ impl Colour {
 }
 
 /// 2x2 binning, no demosaic: each Bayer quad -> one RGB pixel.
-pub(crate) fn half(c: &Cfa) -> (usize, usize, Vec<u16>) {
+pub fn half(c: &Cfa) -> (usize, usize, Vec<u16>) {
     let col = Colour::new(c);
     let (w, h) = (c.w / 2, c.h / 2);
     let mut out = vec![0u16; w * h * 3];
@@ -84,7 +84,7 @@ pub(crate) fn half(c: &Cfa) -> (usize, usize, Vec<u16>) {
 }
 
 /// Full-resolution RCD demosaic + colour.
-pub(crate) fn full(c: &Cfa) -> Vec<u16> {
+pub fn full(c: &Cfa) -> Vec<u16> {
     let col = Colour::new(c);
     let w = c.w;
     let mut out = vec![0u16; w * c.h * 3];
