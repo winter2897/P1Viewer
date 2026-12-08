@@ -50,7 +50,7 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { tile: 1120, overlap: 0.2, jpeg_quality: 95, neg_per_image: 2, jitter: 2, val_frac: 0.15, classes: Vec::new() }
+        Opts { tile: 640, overlap: 0.2, jpeg_quality: 95, neg_per_image: 2, jitter: 2, val_frac: 0.15, classes: Vec::new() }
     }
 }
 

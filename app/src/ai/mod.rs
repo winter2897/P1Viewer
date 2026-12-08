@@ -49,6 +49,9 @@ struct Prefs {
     active_model: BTreeMap<String, PathBuf>,
     /// Advanced's "Start from".
     start: Start,
+    /// 1 = the 640 px default tile applied (prefs from before kept the old 1120 default).
+    #[serde(default)]
+    tile_v: u32,
 }
 
 /// Weights a training run starts from (Advanced).
@@ -66,7 +69,7 @@ enum Start {
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, active_model: BTreeMap::new(), start: Start::Coco }
+        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, active_model: BTreeMap::new(), start: Start::Coco, tile_v: 1 }
     }
 }
 
@@ -166,7 +169,14 @@ pub struct Studio {
 
 impl Studio {
     pub fn new(ctx: &egui::Context) -> Self {
-        let p = ctx.data_mut(|d| d.get_persisted::<Prefs>(Id::unique(PREFS))).unwrap_or_default();
+        let mut p = ctx.data_mut(|d| d.get_persisted::<Prefs>(Id::unique(PREFS))).unwrap_or_default();
+        if p.tile_v == 0 {
+            // The default tile went from 1120 to 640 px (model input follows): move prefs still on the old default.
+            if p.tile == 1120 {
+                p.tile = dataset::Opts::default().tile;
+            }
+            p.tile_v = 1;
+        }
         let mut s = Studio {
             open: false,
             events: Vec::new(),

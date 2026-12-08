@@ -740,7 +740,8 @@ fn chart(ui: &mut Ui, curve: &[(u32, Option<f32>)], epochs: u32) {
         let x = plot.left() + plot.width() * e as f32 / epochs as f32;
         p.text(pos2(x, plot.bottom() + 11.0), Align2::CENTER_CENTER, e.to_string(), small.clone(), DIM);
     }
-    p.text(pos2(plot.right(), plot.bottom() + 11.0), Align2::RIGHT_CENTER, "round", small, DIM);
+    // in the left gutter, under the y labels: at the right end it ran into the last round number
+    p.text(pos2(plot.left() - 8.0, plot.bottom() + 11.0), Align2::RIGHT_CENTER, "round", small, DIM);
     let x = |e: u32| plot.left() + plot.width() * e as f32 / epochs as f32;
     let y = |v: f32| plot.bottom() - plot.height() * v.clamp(0.0, 1.0);
     let pts: Vec<egui::Pos2> = curve.iter().filter_map(|c| Some(pos2(x(c.0), y(c.1?)))).collect();

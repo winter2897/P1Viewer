@@ -313,8 +313,11 @@ impl Studio {
             loop {
                 match run.events().recv_timeout(Duration::from_millis(200)) {
                     Ok(e) => {
-                        if let train::Event::Epoch { epoch, epochs, .. } = &e {
-                            tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · round {epoch} of {epochs}"));
+                        match &e {
+                            train::Event::Epoch { epoch, epochs, .. } => tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · round {epoch} of {epochs}")),
+                            // train.py's "loading … COCO weights": the first run of a model size downloads ~100–400 MB
+                            train::Event::Log(m) if m.contains("COCO weights") => tx.progress(0.0, "Downloading the base model (once per model size, a few minutes)…"),
+                            _ => {}
                         }
                         let end = matches!(e, train::Event::Done { .. } | train::Event::Failed(_));
                         // Promise "continue" only when the checkpoint is there and matches Advanced.

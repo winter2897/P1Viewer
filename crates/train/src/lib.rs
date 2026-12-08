@@ -97,7 +97,7 @@ pub struct TrainOpts {
 
 impl Default for TrainOpts {
     fn default() -> Self {
-        TrainOpts { arch: "rfdetr-m".into(), epochs: 50, batch: 2, resolution: 1120, device: None, start: None }
+        TrainOpts { arch: "rfdetr-m".into(), epochs: 50, batch: 2, resolution: 640, device: None, start: None }
     }
 }
 
