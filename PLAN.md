@@ -122,11 +122,11 @@ Quy ước chung:
 
 Quyết định đã chốt với anh:
 - Model: **RF-DETR-M** (Apache-2.0 cho code + trọng số; tránh XL/2XL = PML). Giữ NOTICE/giấy phép trong app. Không dùng Ultralytics (AGPL).
-- Huấn luyện chỉ bật khi **mỗi loại lỗi được chọn có ≥ 50 vùng (Rect có class)**; thiếu thì báo "cần thêm N". Pin không tính.
-- Loại lỗi do khách hàng định nghĩa → **bộ nhãn theo dự án** (ví dụ "Cột điện – Khách A").
+- Huấn luyện chỉ bật khi **mỗi class được chọn có ≥ 50 vùng (Rect có class)**; thiếu thì báo "cần thêm N". Pin không tính.
+- Class (thứ cần phát hiện: lỗi, vật thể, người…) do khách hàng định nghĩa → **bộ nhãn theo dự án** (ví dụ "Cột điện – Khách A").
 - Chạy chéo Mac (Apple Silicon) ↔ Windows (NVIDIA). Gói model `.p1model` dùng chung.
 - Phát hiện (inference) nằm trong app Rust (ONNX Runtime, không cần Python). Huấn luyện là một phần app: tab Huấn luyện có nút "Cài bộ huấn luyện" (Python + PyTorch tải về khi cần, app tự điều khiển, người dùng không thấy Python).
-- Giao diện riêng **AI Studio**: Nhãn · Dataset · Huấn luyện · Mô hình · Phát hiện & duyệt.
+- Giao diện riêng **AI Studio**: Nhãn · Dataset · Huấn luyện · Mô hình · Phát hiện & duyệt. (Nay: panel **Detect** + Training trong Annotate, xem §12.)
 - Phần AI **chưa push** lên repo public cho tới khi anh quyết giấy phép bán (GPL hiện tại vs thương mại).
 
 ### 9.1 Ownership (phiên song song)
@@ -147,7 +147,7 @@ Mỗi phiên chỉ sửa thư mục của mình; muốn đổi contract dưới 
 **notes** (thêm field, `#[serde(default)]` để file cũ vẫn đọc được):
 ```rust
 pub struct Note { /* có sẵn */ pub class: Option<String> /* Class.id */, pub status: Status }
-pub enum Status { #[default] Manual, Suggested { model: String, score: f32 }, Rejected } // Rejected = mẫu "không phải lỗi", ẩn khỏi trình xem
+pub enum Status { #[default] Manual, Suggested { model: String, score: f32 }, Rejected } // Rejected = mẫu "phát hiện sai", ẩn khỏi trình xem
 pub struct Class { pub id: String /* slug ổn định */, pub name: String, pub color: [u8; 4], pub key: Option<char> }
 pub struct LabelSet { pub name: String, pub classes: Vec<Class> }
 pub const MIN_PER_CLASS: usize = 50;
@@ -161,7 +161,7 @@ Gợi ý được Đồng ý → `status = Manual` (giữ class, có thể sửa
 **dataset**:
 ```rust
 pub struct Opts { pub tile: u32 /* px gốc, mặc định 1120 */, pub overlap: f32 /* 0.2 */, pub jpeg_quality: u8 /* 95 */,
-                  pub neg_per_image: u32 /* ô không lỗi lấy mỗi ảnh, mặc định 2 */, pub jitter: u32 /* số ô lệch quanh mỗi vật thể, mặc định 2 */,
+                  pub neg_per_image: u32 /* ô không có vật thể lấy mỗi ảnh, mặc định 2 */, pub jitter: u32 /* số ô lệch quanh mỗi vật thể, mặc định 2 */,
                   pub val_frac: f32 /* 0.15, tách theo chuyến bay = thư mục cha */, pub classes: Vec<String> /* class id được chọn */ }
 pub struct Stats { pub images: usize, pub tiles: [usize; 3] /* train/valid/test */, pub per_class: BTreeMap<String, usize>, pub negatives: usize }
 pub fn export(files:&[PathBuf], set:&notes::LabelSet, opts:&Opts, out:&Path, progress:&dyn Fn(f32), cancel:&AtomicBool) -> io::Result<Stats>;
@@ -200,12 +200,12 @@ Cắt ô như dataset (cùng `tile`/`overlap` trong meta), gộp khung giữa c�
 
 Anh: "chỉ lấy phần tinh gọn… user friendly nhất", giữ style P1Viewer (nền tối kính mờ, icon Phosphor, font hệ thống, màu nhấn xanh/vàng của app). Tham khảo: trình gán nhãn app.roboflow.com + docs.roboflow.com (bố cục: ảnh ở giữa, cột công cụ, bảng Classes/Layers, thanh zoom, Mark Null, Label Assist, Health Check, Versions).
 
-**Lấy:** chế độ gán nhãn riêng · vẽ box là có loại ngay (nhớ loại vừa dùng) · Undo/Redo · kéo cạnh + góc · giữ Space để kéo ảnh · ẩn/hiện nhãn (H) · trạng thái ảnh Xong/Không lỗi · lọc dải ảnh + tiến độ · AI gợi ý ngay trên ảnh đang gán + thanh ngưỡng tin cậy · Health Check · dataset version (tự tạo, xem, xoá).
+**Lấy:** chế độ gán nhãn riêng · vẽ box là có loại ngay (nhớ loại vừa dùng) · Undo/Redo · kéo cạnh + góc · giữ Space để kéo ảnh · ẩn/hiện nhãn (H) · trạng thái ảnh Xong/Không có gì · lọc dải ảnh + tiến độ · AI gợi ý ngay trên ảnh đang gán + thanh ngưỡng tin cậy · Health Check · dataset version (tự tạo, xem, xoá).
 **Không lấy:** giao việc/nhóm/người duyệt, polygon/mask/SAM, tag, bình luận, thước đo, chép nhãn ảnh trước, chọn nhiều box, nhiều định dạng export, tuỳ chỉnh augmentation/tiền xử lý, chia split bằng tay.
 
 Quyết định (CTO chốt mặc định):
 - **Label mode** riêng (phím **L**, nút trên toolbar), tách khỏi Note (N, giữ cho ghi chú khảo sát). Không tạo ghim trong Label mode. Nhãn vẫn lưu là Note Rect có class (dữ liệu cũ dùng tiếp).
-- **Ảnh Xong** (`notes::is_done/set_done`, theo dự án). Xong mà không có box = "Không lỗi" → mẫu âm. **Chỉ ảnh Xong vào dataset.**
+- **Ảnh Xong** (`notes::is_done/set_done`, theo dự án). Xong mà không có box = "Không có gì" → mẫu âm. **Chỉ ảnh Xong vào dataset.**
 - **Dự án tự nhớ thư mục** (`LabelSet.folders`, `notes::add_folder`): thêm khi đánh dấu Xong hoặc gán box đầu tiên trong thư mục. AI Studio dùng danh sách này, không phụ thuộc thư mục đang mở.
 
 ### 10.1 Label mode: trình gán (phiên `label-editor`, sở hữu `app/src/notes.rs`)
@@ -223,15 +223,15 @@ Quyết định (CTO chốt mặc định):
 
 ### 10.2 Trạng thái ảnh & điều hướng (phiên `label-flow`, sở hữu phần dải ảnh/lưới/phím trong `app/src/app.rs`)
 - Nút **Label** trên toolbar (icon bounding-box) + phím **L** bật/tắt `notes.label`. Đọc `ai.start_labeling` → bật Label mode, nhảy tới ảnh "To label" đầu tiên, xoá cờ.
-- **D** = đánh dấu/bỏ Xong ảnh hiện tại (dự án đang chọn) + `add_folder`; khi đánh dấu thì tự sang ảnh chưa Xong kế tiếp theo bộ lọc. Toast: "Done · 3 labels" hoặc "Done · no defects".
-- **Dải ảnh + lưới** (Label mode): huy hiệu trạng thái: ✓ xanh = Xong có nhãn · ⊘ xám = Không lỗi · ✦ = còn gợi ý chờ duyệt · không gì = chưa gán; kèm số nhãn.
+- **D** = đánh dấu/bỏ Xong ảnh hiện tại (dự án đang chọn) + `add_folder`; khi đánh dấu thì tự sang ảnh chưa Xong kế tiếp theo bộ lọc. Toast: "Done · …" (tiến độ thư mục).
+- **Dải ảnh + lưới** (Label mode): huy hiệu trạng thái: ✓ xanh = Xong có nhãn · ⊘ xám = Không có gì · ✦ = còn gợi ý chờ duyệt · không gì = chưa gán; kèm số nhãn.
 - **Thanh lọc** trên dải ảnh (chỉ Label mode): All · To label · Done · Suggestions (kèm số) + "132 / 480 done". ←→ và Home/End đi theo bộ lọc. Đếm chạy nền, không chặn UI.
 - Label mode: Backspace/Delete **không** chuyển file vào thùng rác.
 
 ### 10.3 AI Studio gọn lại (phiên `ai-studio-v2`, sở hữu `app/src/ai/*`, `crates/dataset`, `crates/train`)
 - Tab còn: **Overview · Train · Models · Detect**. Phạm vi = `LabelSet.folders` (xem, bỏ thư mục, "Add folder…"); bỏ danh sách thư mục riêng của Studio.
 - **Overview (Health Check):**
-  - Ảnh Xong / Không lỗi / Chưa gán / còn gợi ý.
+  - Ảnh Xong / Không có gì / Chưa gán / còn gợi ý.
   - Mỗi loại: số nhãn/100 + "cần thêm N".
   - Cảnh báo: box quá nhỏ, loại không có mẫu ở valid.
   - Nút lớn **"Start labelling"** → `start_labeling = true` và đóng Studio.
@@ -267,7 +267,7 @@ Nguyên tắc: **bảng Annotate là "nhà" và luôn chỉ đúng một việc 
 |---|---|---|
 | `annotate-panel` | `app/src/notes.rs` | 3, 4 (Next), 5 (một slider = `LabelSet.min_score`, lọc trong `shown()` ở mọi chế độ), 6 (Accept shown, reject the rest), 7, 8, 9 (Esc giữ box), 16, nút Suggest here / Find in this folder |
 | `viewer-flow` | `app/src/app.rs` | 2 (`picked` → bật Annotate + lọc Suggestions), 6 (D khi còn gợi ý → hỏi; tự bỏ gợi ý dưới ngưỡng), 9 (D ngoài Annotate thì bật Annotate), 16 (không có dự án thì không có thanh lọc; huy hiệu đúng loại), S nhảy sang ảnh có gợi ý kế tiếp |
-| `ai-studio-v3` | `app/src/ai/*`, `crates/{dataset,train}` | 1 (bỏ tab Detect; `find` thêm thư mục vào dự án), 4 (thông báo có số qua `dataset::done_needed`), 10 (dự án chỉ đọc trong Studio), 11 (ngôn ngữ dễ hiểu, Details), 12 (không nhớ tab), 13 (Thùng rác), 14 (`train::import_model` + kiểm tra loại lỗi), 15, `next_step` |
+| `ai-studio-v3` | `app/src/ai/*`, `crates/{dataset,train}` | 1 (bỏ tab Detect; `find` thêm thư mục vào dự án), 4 (thông báo có số qua `dataset::done_needed`), 10 (dự án chỉ đọc trong Studio), 11 (ngôn ngữ dễ hiểu, Details), 12 (không nhớ tab), 13 (Thùng rác), 14 (`train::import_model` + kiểm tra class), 15, `next_step` |
 
 ### 11.2 Contracts (CTO đã commit; chỉ thêm, không đổi)
 ```rust
@@ -283,3 +283,10 @@ impl Studio {
 ```
 "Find in this folder" = các ảnh **chưa Xong** của thư mục đang mở; bảng Annotate tự lọc rồi truyền `files`. Số nhãn ở mọi nơi = nhãn trong ảnh Xong (rê chuột: "+N trong ảnh chưa Xong").
 Mỗi phiên: test bằng HOME tạm, chụp màn hình rồi tự soát, commit trên nhánh riêng, **không push**.
+
+## 12. Panel Detect (chốt 2026-12-08)
+
+- Nút AI (✦ / A) mở panel **Detect**: chọn hoặc import model, chạy trên ảnh này hoặc các ảnh chưa Xong của thư mục, thanh tiến trình + thời gian còn lại + Stop, rồi Review. Có thanh **Confidence** (chung giá trị `LabelSet.min_score` với danh sách gợi ý của Annotate).
+- Panel rộng bằng Annotate / Adjustments (`adjust::WIDTH`), cùng chỗ; đứng bên trái Adjustments khi Adjustments mở.
+- Training mở từ Annotate (nút Train, hoặc "Training…" trong menu dự án).
+- Lời trong app chung cho mọi trường hợp phát hiện (lỗi, vật thể, người…), không gói trong "defect": Detect, Detecting…, possible detections, classes.
