@@ -25,6 +25,8 @@ pub(super) enum J {
     Detect,
     /// Export or import of a dataset version or a model file.
     Pack,
+    /// "Export training set…": cutting the done images into a training set (no GPU).
+    Cut,
 }
 
 pub(super) enum Msg {
@@ -48,6 +50,10 @@ pub(super) enum Msg {
     Packed(Result<String, String>, Option<PathBuf>),
     /// Banner text and its raw detail (an import that needs the user's attention).
     Banner(String, String),
+    /// Find measured an image: seconds per megapixel.
+    Rate(f32),
+    /// "Export training set…" made (or found up to date) this training set: offer to save it.
+    Cut(PathBuf),
 }
 
 pub(super) struct Job {
@@ -137,6 +143,16 @@ impl Studio {
                 Msg::EnvSize(b) => self.env_bytes = Some(b),
                 Msg::Versions(v) => self.versions = v,
                 Msg::Banner(m, raw) => self.msg = Some((m, raw)),
+                Msg::Rate(r) => {
+                    if let Some(k) = self.find_run.as_ref().and_then(|f| f.0.clone()) {
+                        let old = self.p.find_rate.get(&k).copied();
+                        self.p.find_rate.insert(k, status::average(old, r));
+                    }
+                }
+                Msg::Cut(dir) => {
+                    self.list_versions(ctx);
+                    self.export_version(ctx, &dir);
+                }
                 Msg::Packed(r, version) => {
                     self.events.push(Event::Toast(r.unwrap_or_else(|e| e)));
                     self.reload(ctx); // an import may have switched the project
@@ -281,29 +297,15 @@ impl Studio {
         self.log.clear();
         self.jobs.insert(J::Train, spawn(ctx, move |tx, cancel| {
             let fail = |e: String| tx.send(Msg::Train(train::Event::Failed(if cancel.load(Ordering::Relaxed) { train::CANCELLED.into() } else { e })));
-            tx.progress(0.0, "Checking labels");
-            let root = datasets_dir(&set.name);
-            let fp = dataset::fingerprint(&files, &set, &opts);
-            let ds = match chosen.map(|p| (p, true)).or_else(|| dataset::versions(&root).into_iter().next().filter(|v| v.fingerprint == fp).map(|v| (v.path, false))) {
-                Some((p, true)) => {
+            let ds = match chosen {
+                Some(p) => {
                     tx.log(format!("Training on the chosen training set {}", name_of(&p)));
                     p
                 }
-                Some((v, _)) => {
-                    tx.log(format!("Labels unchanged since training set {}: reusing it", name_of(&v)));
-                    v
-                }
-                None => {
-                    let out = unique_dir(&root, &stamp(&notes::iso_utc(notes::now())));
-                    let t2 = tx.clone();
-                    if let Err(e) = dataset::export(&files, &set, &opts, &out, &move |p| t2.progress(p, "Preparing the done images"), cancel) {
-                        let _ = std::fs::remove_dir_all(&out); // never leave half a version
-                        return fail(format!("Preparing the images failed: {e}"));
-                    }
-                    tx.log(format!("Training set {} created", name_of(&out)));
-                    tx.send(Msg::Versions(dataset::versions(&root)));
-                    out
-                }
+                None => match training_set(tx, cancel, &files, &set, &opts) {
+                    Ok(p) => p,
+                    Err(e) => return fail(e),
+                },
             };
             tx.progress(0.0, "Starting training");
             if train::resumable(&ds.join("run"), &topts) {
@@ -348,12 +350,27 @@ impl Studio {
         }));
     }
 
+    /// Advanced's "Export training set…": the training set Train would use (same done images,
+    /// classes and tile), reused when one is up to date, else cut now; then the save dialog.
+    /// Needs no GPU, so it works where training is locked.
+    pub(super) fn cut(&mut self, ctx: &egui::Context) {
+        let Some(set) = self.set.clone() else { return };
+        let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
+        let files = self.scope_files();
+        self.jobs.insert(J::Cut, spawn(ctx, move |tx, cancel| match training_set(tx, cancel, &files, &set, &opts) {
+            Ok(dir) => tx.send(Msg::Cut(dir)),
+            Err(_) if cancel.load(Ordering::Relaxed) => {}
+            Err(e) => tx.send(Msg::Banner("Making the training set failed.".into(), e)),
+        }));
+    }
+
     pub(super) fn start_detect(&mut self, ctx: &egui::Context, files: Vec<PathBuf>) {
         let Some(model) = self.active_model().cloned() else { return };
         let colors: HashMap<String, [u8; 4]> = self.set.iter().flat_map(|s| &s.classes).map(|c| (c.id.clone(), c.color)).collect();
         let show = self.set.as_ref().map_or(notes::DEFAULT_MIN_SCORE, notes::LabelSet::show_min);
         // Find (many files) skips images marked done since it started; Suggest runs on what it's asked.
         let skip_done = (files.len() > 1).then(|| self.project.clone()).flatten();
+        self.find_run = Some((self.rate_key(), files.len()));
         self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| {
             let r = run_detect(tx, cancel, &model, &files, show, skip_done.as_deref(), &colors);
             tx.send(Msg::Detected(files.len(), r))
@@ -498,6 +515,27 @@ fn class_note(file: &notes::LabelSet, here: &notes::LabelSet) -> Option<String> 
     (!missing.is_empty()).then(|| format!("This dataset has classes project “{}” doesn't have here ({}): add them in Annotate (N), or its model's boxes show without names.", here.name, missing.join(", ")))
 }
 
+/// The training set of the done images in `files` with `opts`: one already made with the same
+/// fingerprint, else cut now (removed again if that fails or is stopped).
+fn training_set(tx: &Tx, cancel: &AtomicBool, files: &[PathBuf], set: &notes::LabelSet, opts: &dataset::Opts) -> Result<PathBuf, String> {
+    tx.progress(0.0, "Checking labels");
+    let root = datasets_dir(&set.name);
+    let fp = dataset::fingerprint(files, set, opts);
+    if let Some(v) = dataset::versions(&root).into_iter().find(|v| v.fingerprint == fp) {
+        tx.log(format!("Labels unchanged since training set {}: reusing it", name_of(&v.path)));
+        return Ok(v.path);
+    }
+    let out = unique_dir(&root, &stamp(&notes::iso_utc(notes::now())));
+    let t2 = tx.clone();
+    if let Err(e) = dataset::export(files, set, opts, &out, &move |p| t2.progress(p, "Preparing the done images"), cancel) {
+        let _ = std::fs::remove_dir_all(&out); // never leave half a version
+        return Err(format!("Preparing the images failed: {e}"));
+    }
+    tx.log(format!("Training set {} created", name_of(&out)));
+    tx.send(Msg::Versions(dataset::versions(&root)));
+    Ok(out)
+}
+
 /// `<root>/<stamp>`, or `<stamp>-2…` if taken (two versions in one minute).
 fn unique_dir(root: &Path, stamp: &str) -> PathBuf {
     (1..).map(|i| root.join(if i == 1 { stamp.to_string() } else { format!("{stamp}-{i}") })).find(|p| !p.exists()).unwrap()
@@ -510,7 +548,7 @@ fn tiny_boxes(path: &Path) -> usize {
 }
 
 /// Source pixel size, from the header only.
-fn dims(p: &Path) -> Option<(u32, u32)> {
+pub(super) fn dims(p: &Path) -> Option<(u32, u32)> {
     if loader::is_iiq(p) {
         return iiq::read_meta(p).ok().map(|m| (m.width, m.height));
     }
@@ -528,6 +566,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
     tx.send(Msg::Provider(m.provider.clone()));
     let tag = model.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let (n, mut total, mut hidden, mut failed) = (files.len() as f32, 0, 0, 0);
+    let mut first = true; // the first image warms the model up: not measured
     for (i, f) in files.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(format!("Cancelled after {i} images ({total} suggestions)"));
@@ -537,13 +576,18 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
         tx.progress(i as f32 / n, format!("{name}: decoding"));
+        let (t0, mut mp) = (std::time::Instant::now(), 0.0);
         let dets = decode(f).and_then(|img| {
+            mp = img.width as f32 * img.height as f32 / 1e6;
             let t2 = tx.clone();
             let name2 = name.clone();
             m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: finding defects")), cancel).map_err(|e| e.to_string())
         });
         match dets {
             Ok(dets) => {
+                if !std::mem::take(&mut first) && mp > 0.0 {
+                    tx.send(Msg::Rate(t0.elapsed().as_secs_f32() / mp));
+                }
                 let mut list = notes::load(f);
                 merge_suggestions(&mut list, &dets, &tag, colors);
                 notes::save(f, &list).map_err(|e| format!("Couldn't save notes for {name}: {e}"))?;

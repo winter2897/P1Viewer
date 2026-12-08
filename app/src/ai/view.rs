@@ -276,7 +276,7 @@ impl Studio {
                     }
                 }
                 Action::Train | Action::TrainAgain => {
-                    if ui::big_button(ui, ph::PLAY, "Train", (!self.can_train()).then_some("Nothing new to train on")) {
+                    if ui::big_button(ui, ph::PLAY, "Train", if self.running(J::Cut).is_some() { Some("Wait for the training set to finish") } else { (!self.can_train()).then_some("Nothing new to train on") }) {
                         self.start_train(ui.ctx());
                     }
                 }
@@ -455,7 +455,7 @@ impl Studio {
             ui.label(RichText::new(summary).size(11.0).color(DIM)); // what `train::hardware` found
         });
         match self.hw.as_ref().and_then(|h| h.why.clone()) {
-            Some(why) => ui::note(ui, ph::INFO, &format!("This computer can't train: {why}. Import a model trained on another computer below."), DIM),
+            Some(why) => ui::note(ui, ph::INFO, &format!("This computer can't train: {why}. Export a training set below to train on another computer, then import its model."), DIM),
             None => self.settings(ui, busy),
         }
         if self.project.is_some() {
@@ -570,12 +570,29 @@ impl Studio {
         }
     }
 
-    /// Training sets (dataset versions): export, delete, and "Train on this once".
+    /// Training sets (dataset versions): "Export training set…" (any computer), and per row
+    /// export, delete, and "Train on this once".
     fn versions_list(&mut self, ui: &mut Ui, busy: bool) {
-        ui::heading(ui, "Training sets", |_| {});
+        let mut cut = false;
+        let blocked = self.cut_blocked();
+        ui::heading(ui, "Training sets", |ui| {
+            if self.running(J::Cut).is_none() {
+                cut = ui::button(ui, ph::EXPORT, "Export training set…", Kind::Secondary, blocked.as_deref().or(self.running(J::Pack).map(|_| "Busy…")));
+                ui.label(RichText::new(format!("done images in {} px tiles, to train on another computer", self.p.tile)).size(11.0).color(DIM));
+            }
+        });
+        if cut {
+            self.cut(ui.ctx());
+        }
         ui::group(ui, |ui| {
+            if let Some(job) = self.running(J::Cut) {
+                let (p, text) = (job.progress, job.status.clone());
+                if progress(ui, &text, p, "Stop") {
+                    self.cancel(J::Cut);
+                }
+            }
             if self.versions.is_empty() {
-                ui::note(ui, ph::INFO, "None yet. Train cuts the done images into tiles and keeps them here as a training set.", DIM);
+                ui::note(ui, ph::INFO, "None yet. Train, or Export training set…, cuts the done images into tiles and keeps them here.", DIM);
                 return;
             }
             ui.spacing_mut().item_spacing.y = 2.0;

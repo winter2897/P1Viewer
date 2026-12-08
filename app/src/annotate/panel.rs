@@ -248,7 +248,7 @@ impl Notes {
         let ctx = ui.ctx().clone();
         let project = self.project().map(str::to_owned);
         let todo = project.as_ref().map_or(0, |_| folder.iter().filter(|f| !done(ai, f)).count());
-        let secs = FIND_SECS.0 * todo as f32 + if self.warm { 0.0 } else { FIND_SECS.1 };
+        let secs = ai.find_secs(todo) + if self.warm { 0.0 } else { FIND_WARMUP };
         let st = ai.status(&ctx, Some(crate::ai::Here { todo, secs }));
         // the Studio hasn't loaded the panel's project (or its removal) yet: say nothing for that frame
         let st = if (st.action == A::NewProject) == project.is_none() { st } else { crate::ai::Status::default() };

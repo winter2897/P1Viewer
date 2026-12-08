@@ -80,7 +80,8 @@ pub(super) struct Facts<'a> {
     pub ready: Vec<String>,
     /// Training: (progress, round, rounds); round 0 = before the first round ends.
     pub training: Option<(f32, u32, u32)>,
-    pub finding: Option<f32>,
+    /// Finding: (progress, seconds left; None for one image).
+    pub finding: Option<(f32, Option<f32>)>,
     pub tools: Tools<'a>,
     /// Above the training minimum, below the recommendation, and Advanced isn't on Nano / Small at batch 1.
     pub tight: bool,
@@ -100,7 +101,7 @@ pub(super) struct Facts<'a> {
 
 const NO_PROJECT: &str = "Create a project with the defect classes to find.";
 const ADD_CLASSES: &str = "Add the defect classes to label.";
-const IMPORT: &str = "You can still find defects with a model trained on another computer (Import… in AI Studio's Advanced).";
+const IMPORT: &str = "Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced).";
 const TIGHT: &str = "This computer has little memory for training: use Nano or Small and batch 1 (Advanced).";
 const SLOW: &str = "Slow on this computer: try This image only, or a smaller model (Nano / Small).";
 /// Find's estimate above this says `SLOW`.
@@ -116,8 +117,9 @@ pub(super) fn status(f: &Facts) -> Status {
         let s = if round > 0 { format!("Training… round {round} of {rounds}.") } else { "Training…".into() };
         return Status { progress: Some(p), ..say(s, Action::Stop) };
     }
-    if let Some(p) = f.finding {
-        return Status { progress: Some(p), ..say(format!("Finding defects… {:.0}%", p * 100.0), Action::Stop) };
+    if let Some((p, left)) = f.finding {
+        let left = left.map_or(String::new(), |s| format!(" · ≈ {} left", duration(s)));
+        return Status { progress: Some(p), ..say(format!("Finding defects… {:.0}%{left}", p * 100.0), Action::Stop) };
     }
     if f.classes.is_empty() {
         return say(ADD_CLASSES.into(), Action::AddClasses);
@@ -183,6 +185,23 @@ pub(super) fn status(f: &Facts) -> Status {
         }
         NextStep::NoProject | NextStep::Working(_) => unreachable!("decide got a project and no job"),
     }
+}
+
+/// Find's speed before this computer measured one for the model in use: seconds per megapixel
+/// (2.4 s for a 100 MP iXM frame on an Apple GPU, notes/ai-detect).
+pub(super) const FIND_RATE: f32 = 2.4 / IIQ_MP;
+/// An iXM-100 frame (11664 × 8750), for an image whose size isn't known.
+const IIQ_MP: f32 = 102.06;
+
+/// Find's estimate for `todo` images of `mp` megapixels at `rate` seconds per megapixel (measured
+/// here, else `FIND_RATE`).
+pub(super) fn find_estimate(rate: Option<f32>, mp: Option<f32>, todo: usize) -> f32 {
+    rate.unwrap_or(FIND_RATE) * mp.unwrap_or(IIQ_MP) * todo as f32
+}
+
+/// Moving average of Find's measured seconds per megapixel: each image moves it 30 % of the way.
+pub(super) fn average(old: Option<f32>, new: f32) -> f32 {
+    old.map_or(new, |o| o + (new - o) * 0.3)
 }
 
 /// "40 s", "13 min", "1 h 5 min".
@@ -363,17 +382,18 @@ mod tests {
         assert_eq!(ready(Tools::Installing { then_train: true }).extra.as_deref(), Some("Training starts when the training tools are installed."));
         assert_eq!(row(status(&Facts { ready: vec!["Rust".into()], start_err: Some("No model in use yet.".into()), ..facts(&classes, &h, &img) })), ("Start from: No model in use yet.".into(), A::None));
         assert_eq!(row(status(&Facts { train_on: Some("7 Dec, 09:10".into()), ..facts(&classes, &h, &img) })), ("Training set of 7 Dec, 09:10 (chosen in Advanced).".into(), A::Train));
-        // Below the training minimum (installed or not): no Install, no Train, Import instead
+        // Below the training minimum (installed or not): no Install, no Train; export the set, import the model
         let why = "it has 8 GB of memory, training needs 16 GB";
         let s = ready(Tools::Unsupported(why));
-        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("You can still find defects with a model trained on another computer (Import… in AI Studio's Advanced)."), A::None));
+        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced)."), A::None));
         // Just above it: the Nano / Small hint, after the install note
         assert_eq!(status(&Facts { tight: true, ready: vec!["Rust".into()], ..facts(&classes, &h, &img) }).extra.as_deref(), Some("This computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         assert!(status(&Facts { tight: true, ready: vec!["Rust".into()], tools: Tools::Missing, ..facts(&classes, &h, &img) }).extra.unwrap().ends_with("\nThis computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         // Training / finding
         let s = status(&Facts { training: Some((0.24, 12, 50)), ..facts(&classes, &h, &img) });
         assert_eq!((s.sentence.as_str(), s.action, s.progress), ("Training… round 12 of 50.", A::Stop, Some(0.24)));
-        assert_eq!(row(status(&Facts { finding: Some(0.4), ..facts(&classes, &h, &img) })), ("Finding defects… 40%".into(), A::Stop));
+        assert_eq!(row(status(&Facts { finding: Some((0.4, None)), ..facts(&classes, &h, &img) })), ("Finding defects… 40%".into(), A::Stop));
+        assert_eq!(status(&Facts { finding: Some((0.4, Some(290.0))), ..facts(&classes, &h, &img) }).sentence, "Finding defects… 40% · ≈ 5 min left");
         // Model, nothing new / enough new / folder all done
         let model = |since, here| status(&Facts { ready: vec!["Rust".into()], since: Some(since), here, ..facts(&classes, &h, &img) });
         let here = Some(Here { todo: 312, secs: 780.0 });
@@ -393,6 +413,25 @@ mod tests {
         assert_eq!(model(Since::default(), Some(Here { todo: 4000, secs: 9620.0 })).extra.as_deref(), Some(SLOW));
         assert_eq!(duration(40.2), "41 s");
         assert_eq!(duration(3900.0), "1 h 5 min");
+    }
+
+    #[test]
+    fn find_estimates() {
+        // No measurement: 2.4 s per 100 MP frame, scaled by image size; unknown size = an IIQ.
+        assert!((find_estimate(None, None, 100) - 240.0).abs() < 0.01);
+        assert!((find_estimate(None, Some(24.0), 100) - 240.0 * 24.0 / IIQ_MP).abs() < 0.01);
+        // Measured on a slow computer (CPU, ~12 s per frame): 1000 frames is over 2 h, the hint shows.
+        let slow = 12.2 / IIQ_MP;
+        assert!(find_estimate(None, None, 1000) < SLOW_SECS);
+        assert!(find_estimate(Some(slow), None, 1000) > SLOW_SECS);
+        // Moving average: the first value as is, then 30 % of the way to each new one.
+        assert_eq!(average(None, 0.1), 0.1);
+        assert!((average(Some(0.1), 0.2) - 0.13).abs() < 1e-6);
+        let mut r = None;
+        for _ in 0..20 {
+            r = Some(average(r, 0.05));
+        }
+        assert!((r.unwrap() - 0.05).abs() < 1e-6);
     }
 
     #[test]
