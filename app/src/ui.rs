@@ -50,7 +50,11 @@ pub fn heading(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(title).font(semibold(12.5)).color(TEXT));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Right-side hints ellipsise (full text on hover) instead of running over the title.
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            right(ui)
+        });
     });
     ui.add_space(4.0);
 }

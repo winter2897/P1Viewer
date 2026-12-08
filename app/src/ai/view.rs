@@ -529,12 +529,13 @@ impl Studio {
         ui::heading(ui, "Training tools", |ui| {
             remove = ui::button(ui, ph::TRASH, "Remove…", Kind::Secondary, blocked);
             show = ui::button(ui, ph::FOLDER_OPEN, if cfg!(windows) { "Show in Explorer" } else { "Show in Finder" }, Kind::Secondary, None);
-            let device = match &self.env {
-                Some(train::EnvState::Ready { device, .. }) => format!("  ·  runs on {}", device_name(device)),
-                _ => String::new(),
-            };
-            ui.label(RichText::new(format!("{}  ·  Python, PyTorch, RF-DETR{device}", size(bytes))).size(11.0).color(DIM));
         });
+        // Own line under the heading: beside the buttons it overran the title on narrow panels.
+        let device = match &self.env {
+            Some(train::EnvState::Ready { device, .. }) => format!("  ·  runs on {}", device_name(device)),
+            _ => String::new(),
+        };
+        ui.label(RichText::new(format!("{}  ·  Python, PyTorch, RF-DETR{device}", size(bytes))).size(11.0).color(DIM));
         if show {
             reveal(&train::env_dir());
         }
