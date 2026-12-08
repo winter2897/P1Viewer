@@ -7,7 +7,7 @@
 **A fast, native macOS & Windows viewer for RAW aerial images.**
 
 Browse hundreds of 100-megapixel aerial frames instantly, inspect every pixel of the RAW,<br>
-adjust non-destructively on the GPU, and pin notes on anything that looks wrong.
+adjust non-destructively on the GPU, label what you look for and let a model you train find it.
 
 [![macOS 13.4+](https://img.shields.io/badge/macOS-13.4%2B-000000?logo=apple&logoColor=white)](#install)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4)](#windows)
@@ -32,7 +32,8 @@ P1Viewer is built for exactly that:
 
 - **Instant browsing.** Each IIQ embeds a camera-rendered preview; P1Viewer memory-maps it and shows it in about 1–2 ms. Arrow through 400 frames without waiting. Pause on a frame and a sharper half-resolution RAW replaces the preview a moment later.
 - **Full RAW quality, without the wait.** While you look at a frame, its 102-megapixel RAW is decoded in the background, so zooming to 100 % is instant. In *inspection mode* the next frame is pre-decoded too: step through a flight at 100 %, keeping the same zoom and position. The RAW is rendered to match the camera's own look, so nothing jumps.
-- **Inspection notes.** Pin a point or draw a region, pick a colour, write what you saw. Export every note in a folder to CSV/JSON, with pixel coordinates and the frame's GPS & attitude, ready to hand to the inspection team.
+- **Annotate.** Draw boxes of your own classes (defects, objects, people…) or pin a note on anything. Mark a frame done with <kbd>D</kbd>. Export a report of a folder to XLSX / CSV / JSON, with pixel coordinates and the frame's GPS & attitude.
+- **Detect.** Train an RF-DETR model on your labelled frames, on this computer, then run it over a whole flight. Its boxes come back as suggestions to accept or reject; train again with what you reviewed. Models move between computers as one `.p1model` file.
 - **Native and light.** One small Rust binary drawing with Metal. Idle CPU ≈ 0 %. No Electron, no web view, no subscriptions.
 
 ## Features
@@ -68,12 +69,12 @@ P1Viewer is built for exactly that:
 <tr>
 <td width="50%" valign="top">
 
-### Notes for inspection
-- Pin (point) or Rect (region) notes, 8 colour presets plus a custom colour
-- Notes stay on the right pixels through crop, straighten and perspective
-- Notes list per image; click a note to zoom to it
-- Note-count badges on thumbnails
-- Export a whole folder to **CSV / JSON** with RAW pixel coordinates, GPS (lat/lon/alt) and yaw/pitch/roll
+### Annotate (<kbd>N</kbd>)
+- Projects with your own classes, each with a colour and a one-key shortcut
+- Boxes of a class, or plain notes (a pin or a box with text) that are never trained on
+- Boxes stay on the right pixels through crop, straighten and perspective
+- Mark frames done (<kbd>D</kbd>); filter the filmstrip by All / To do / Done / Suggestions
+- Export a folder's report to **XLSX / CSV / JSON** with RAW pixel coordinates, GPS (lat/lon/alt) and yaw/pitch/roll
 
 </td>
 <td width="50%" valign="top">
@@ -86,6 +87,28 @@ P1Viewer is built for exactly that:
 
 ### Metadata
 - Camera, firmware, serial, lens, ISO, shutter, aperture, focal length, capture time, GPS & attitude
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Training
+- RF-DETR (Apache-2.0), sizes Nano / Small / Medium / Large
+- Trains on this computer: Apple Silicon GPU, or an NVIDIA GPU on Windows
+- The training tools (Python, PyTorch) install on demand, managed by the app
+- A class trains once it has 50 labels in frames marked done
+- Training sets are versioned; export one to train on another computer
+
+</td>
+<td width="50%" valign="top">
+
+### Detect (<kbd>A</kbd>)
+- Pick or import a model, run it on this frame or on the folder's frames not done yet
+- Progress with time left, and Stop
+- Confidence slider (shared with the Annotate list)
+- Review suggestions: <kbd>S</kbd> next, <kbd>↩</kbd> accept, <kbd>⌫</kbd> reject, or Accept all
+- Runs without Python (ONNX Runtime)
 
 </td>
 </tr>
@@ -162,8 +185,9 @@ Requires Windows 10 or 11 (x64) with a DirectX 12 or Vulkan capable GPU.
 | First / last image | <kbd>Home</kbd> <kbd>End</kbd> | | Info panel | <kbd>I</kbd> |
 | Fit ↔ 100 % | <kbd>Space</kbd> | | Grid view | <kbd>G</kbd> |
 | Zoom in / out | <kbd>⌘</kbd> <kbd>+</kbd> / <kbd>⌘</kbd> <kbd>−</kbd> | | Rotate 90° | <kbd>R</kbd> |
-| Fit to window | <kbd>⌘</kbd> <kbd>0</kbd> | | Note tool | <kbd>N</kbd> |
-| Full screen | <kbd>F</kbd> | | Delete selected note | <kbd>⌫</kbd> |
+| Fit to window | <kbd>⌘</kbd> <kbd>0</kbd> | | Annotate | <kbd>N</kbd> |
+| Full screen | <kbd>F</kbd> | | Detect panel | <kbd>A</kbd> |
+| Mark frame done (Annotate) | <kbd>D</kbd> | | Delete selected box / note | <kbd>⌫</kbd> |
 | Open file / folder | <kbd>⌘</kbd> <kbd>O</kbd> / <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>O</kbd> | | Export | <kbd>⌘</kbd> <kbd>E</kbd> |
 | Move to Trash (asks first) | <kbd>⌘</kbd> <kbd>⌫</kbd> | | Close panel / cancel | <kbd>Esc</kbd> |
 
@@ -174,7 +198,10 @@ P1Viewer never writes next to your images. Everything it stores lives in your us
 | What | Where |
 |---|---|
 | Adjustments (per image) | `~/Library/Application Support/P1Viewer/sidecars/` |
-| Notes (per image) | `~/Library/Application Support/P1Viewer/notes/` |
+| Labels and notes (per image) | `~/Library/Application Support/P1Viewer/notes/` |
+| Projects (classes) | `~/Library/Application Support/P1Viewer/projects/` |
+| Training sets and models | `~/Library/Application Support/P1Viewer/datasets/`, `models/` |
+| Training tools (removable in the app) | `~/Library/Application Support/P1Viewer/ai-env/` |
 | Presets | `~/Library/Application Support/P1Viewer/presets/` |
 | Thumbnail cache (safe to delete) | `~/Library/Caches/P1Viewer/` |
 
@@ -204,7 +231,10 @@ P1Viewer
 ├── crates/pipeline   Non-destructive adjustments: one definition, two implementations
 │                     (WGSL shader for the live Metal view, Rayon CPU path for export),
 │                     curves, .cube LUTs, crop/geometry, presets, histogram
-├── crates/notes      Annotation model, storage and CSV/JSON export
+├── crates/notes      Annotation model, projects, storage and XLSX/CSV/JSON export
+├── crates/dataset    Training sets: tiles cut from done frames, versioned
+├── crates/train      Training tools install, RF-DETR training, .p1model packages
+├── crates/detect     Inference with ONNX Runtime, tiled over the full RAW
 ├── app               eframe/egui UI: glass chrome, browsing, cache & prefetch, panels
 └── packaging         Info.plist, app icon, .app and .dmg scripts
 ```
