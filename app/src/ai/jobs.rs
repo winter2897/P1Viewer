@@ -155,11 +155,12 @@ impl Studio {
                 }
                 Msg::Packed(r, version) => {
                     self.events.push(Event::Toast(r.unwrap_or_else(|e| e)));
+                    let before = self.project.clone();
                     self.reload(ctx); // an import may have switched the project
                     self.list_versions(ctx);
                     self.list_models(ctx);
-                    if version.is_some() {
-                        self.train_on = version;
+                    if version.is_some() || self.project != before {
+                        self.train_on = version.or(self.train_on.take());
                         self.events.extend(self.project.clone().map(Event::OpenProject));
                     }
                 }
@@ -402,13 +403,24 @@ impl Studio {
     }
 
     /// Copy a model file into `to` (else its own project) off the UI thread; banner as `import_note`.
+    /// With no project open, its project opens, made from the model's classes when it isn't here:
+    /// Detect runs at once.
     pub(super) fn copy_model(&mut self, ctx: &egui::Context, src: PathBuf, to: Option<String>) {
-        let open = self.project.clone();
+        let mut open = self.project.clone();
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
             tx.progress(0.0, "Importing the model…");
             match train::import_model(&src, to.as_deref()).and_then(|dst| detect::read_meta(&dst)) {
                 Ok(meta) => {
                     let into = to.unwrap_or(meta.project.clone());
+                    if open.is_none() {
+                        let made = match notes::load_project(&into) {
+                            Ok(_) => Ok(()),
+                            Err(_) => notes::save_project(&project_of(&meta, &into)),
+                        };
+                        if made.and_then(|_| notes::set_active_project(&into)).is_ok() {
+                            open = Some(into.clone()); // `Packed` reloads: the panel follows
+                        }
+                    }
                     let set = notes::load_project(&into).ok();
                     if let Some(m) = import_note(&meta, &into, open.as_deref(), set.as_ref()) {
                         tx.send(Msg::Banner(m, String::new()));
@@ -488,6 +500,12 @@ pub(super) fn dir_size(dir: &Path) -> u64 {
 
 /// After an import into project `into`: where the model went if not the open project, and
 /// classes `into` lacks.
+/// A project for an imported model whose project isn't here: its classes (names, colours), keys 1–9.
+fn project_of(meta: &detect::Meta, name: &str) -> notes::LabelSet {
+    let classes = meta.classes.iter().enumerate().map(|(i, c)| notes::Class { id: c.id.clone(), name: c.name.clone(), color: c.color, key: char::from_digit(i as u32 + 1, 10).filter(|_| i < 9) }).collect();
+    notes::LabelSet { name: name.into(), classes, ..Default::default() }
+}
+
 fn import_note(meta: &detect::Meta, into: &str, open: Option<&str>, set: Option<&notes::LabelSet>) -> Option<String> {
     let mut v = Vec::new();
     if open != Some(into) {
@@ -671,5 +689,7 @@ mod tests {
         assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)), None);
         assert_eq!(import_note(&meta, "Mine", Some("Mine"), Some(&set)), None); // adopted into the open project
         assert_eq!(class_note(&file, &set), None);
+        let made = project_of(&meta, "Poles A");
+        assert_eq!((made.name.as_str(), made.classes.len(), made.classes[1].name.as_str(), made.classes[1].key), ("Poles A", 2, "Bird nest", Some('2')));
     }
 }

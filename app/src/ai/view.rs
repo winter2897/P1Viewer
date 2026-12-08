@@ -156,10 +156,15 @@ impl Studio {
 
     fn find_page(&mut self, ui: &mut Ui, cur: Option<&Path>, folder: &[PathBuf]) {
         if self.project.is_none() {
-            ui::note(ui, ph::INFO, "A model belongs to a project: open or create one in Annotate (N).", DIM);
-            if ui::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Primary, None) {
-                self.events.push(Event::StartLabelling);
-            }
+            ui::note(ui, ph::INFO, "Import a model to detect with it (its project comes with it), or open Annotate to label and train one.", DIM);
+            ui.horizontal(|ui| {
+                if ui::button(ui, ph::FILE_ARROW_UP, "Import model…", Kind::Primary, self.running(J::Pack).map(|_| "Busy…")) {
+                    self.import(ui.ctx());
+                }
+                if ui::button(ui, ph::BOUNDING_BOX, "Open Annotate", Kind::Secondary, None) {
+                    self.events.push(Event::StartLabelling);
+                }
+            });
             return;
         }
         let mut import = false;
