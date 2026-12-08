@@ -215,6 +215,8 @@ impl Studio {
                                 self.events.push(Event::Found);
                             }
                         }
+                        // one image: its suggestions show in the panel; finding none must still say so
+                        Ok(s) if s.starts_with("Found 0 ") => self.events.push(Event::Toast(s.replacen("Found 0 possible defects in 1 image", "No defects found in this image", 1))),
                         Ok(_) => {}
                         Err(e) => self.events.push(Event::Toast(e)),
                     }

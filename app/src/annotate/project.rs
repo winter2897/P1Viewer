@@ -200,7 +200,7 @@ impl Notes {
             if ui.put(kr, egui::TextEdit::singleline(&mut k).frame(egui::Frame::NONE).char_limit(1).margin(egui::Margin::symmetric(0, 4)).align(Align2::CENTER_CENTER).font(semibold(12.0))).on_hover_text(&tip).changed() {
                 key = Some((i, k.chars().next().map(|c| c.to_ascii_uppercase())));
             }
-            if icon_button(ui, Rect::from_center_size(pos2(r.right() - PAD - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, "Delete class (its notes keep the class id)").clicked() {
+            if icon_button(ui, Rect::from_center_size(pos2(r.right() - PAD - 10.0, r.center().y), vec2(24.0, 24.0)), ph::TRASH, "Delete class (its boxes stay on the images, but are no longer trained on)").clicked() {
                 del = Some(i);
             }
         }

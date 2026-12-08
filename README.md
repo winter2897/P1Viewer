@@ -132,6 +132,7 @@ The RAW decoder is a from-scratch pure-Rust implementation (unpacking, sensor ca
 | Phase One **iXM-100** | ✅ Tested on 414 files, no failures |
 | Phase One **iXM-GS120** | 🟡 Expected to work (decoding is driven by the file's own header tags), not yet validated on real files |
 | Other Phase One IIQ (IIQ L / S / L16) | 🟡 Implemented, untested |
+| Sony **ILX-LR1** / **α7R V** (ARW) | 🟡 Decoder checked on α7R V sample files (uncompressed, lossless and lossy compressed) |
 
 Found a file that doesn't open? Please [open an issue](https://github.com/winter2897/P1Viewer/issues) with the camera model and firmware.
 
