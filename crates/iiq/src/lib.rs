@@ -51,7 +51,7 @@ pub struct Meta {
     pub firmware: String,
     pub serial: String,
     pub lens: String,
-    /// Active image area of the RAW (not the embedded preview).
+    /// Active image area of the RAW (not the embedded preview). JPG/TIFF: as displayed, after `orientation`.
     pub width: u32,
     pub height: u32,
     pub iso: Option<u32>,
@@ -60,7 +60,7 @@ pub struct Meta {
     pub f_number: Option<f64>,
     /// Millimetres.
     pub focal_length: Option<f64>,
-    /// EXIF format "YYYY:MM:DD HH:MM:SS".
+    /// EXIF format "YYYY:MM:DD HH:MM:SS", plus the UTC offset ("+07:00") when the camera wrote one.
     pub datetime: Option<String>,
     pub file_size: u64,
     /// Phase One compression code (tag 0x10e). Samples are 6.
@@ -74,6 +74,8 @@ pub struct Meta {
     pub yaw: Option<f64>,
     pub pitch: Option<f64>,
     pub roll: Option<f64>,
+    /// EXIF orientation 1–8 (JPG/TIFF); 0 = not given.
+    pub orientation: u16,
 }
 
 /// Per-user P1Viewer folder, never next to the IIQ files. `cache` = disposable (thumbnails).
@@ -92,6 +94,17 @@ pub fn read_meta(path: impl AsRef<Path>) -> Result<Meta> {
     f.meta()
 }
 
+/// Metadata of any image the viewer opens: IIQ via `read_meta`, JPEG/TIFF via EXIF + XMP
+/// (make/model, size, capture time, GPS, exposure, Phase One attitude), PNG size only.
+pub fn meta_any(path: impl AsRef<Path>) -> Result<Meta> {
+    let p = path.as_ref();
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("iiq")) {
+        return read_meta(p);
+    }
+    // SAFETY: read-only map, as in `Iiq::open`; only the header segments get touched.
+    exif::read(&unsafe { Mmap::map(&File::open(p)?)? })
+}
+
 /// Embedded camera preview (1920x1440 RGB8 on iXM). Fast: no decode.
 pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
     Iiq::open(path.as_ref())?.preview()
@@ -99,6 +112,7 @@ pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
 
 mod any;
 mod develop;
+mod exif;
 mod raw;
 pub use any::{decode_any, dimensions_any, is_iiq, preview_any, EXTENSIONS};
 
@@ -209,17 +223,7 @@ impl Iiq {
         for t in &ifd0 {
             match t.tag {
                 0x10f => m.make = self.str_at(t.at, t.count as usize),
-                0x2bc => {
-                    let x = self.str_at(t.at, t.count as usize);
-                    m.gps_latitude = xmp(&x, "exif:GPSLatitude").and_then(gps_coord);
-                    m.gps_longitude = xmp(&x, "exif:GPSLongitude").and_then(gps_coord);
-                    m.gps_altitude = xmp(&x, "exif:GPSAltitude").and_then(rational).map(|a| {
-                        if xmp(&x, "exif:GPSAltitudeRef") == Some("1") { -a } else { a }
-                    });
-                    m.yaw = xmp(&x, "Camera:Yaw").and_then(|v| v.parse().ok());
-                    m.pitch = xmp(&x, "Camera:Pitch").and_then(|v| v.parse().ok());
-                    m.roll = xmp(&x, "Camera:Roll").and_then(|v| v.parse().ok());
-                }
+                0x2bc => exif::xmp_fill(&mut m, &self.str_at(t.at, t.count as usize)),
                 0x110 => m.model = self.str_at(t.at, t.count as usize),
                 0x8769 => {
                     let (exif, _) = self.ifd(self.val(t)? as usize)?;
@@ -307,10 +311,16 @@ pub fn preview_match(raw: &Image, preview: &Image) -> Result<(f64, f64)> {
     Ok((mad / (n * 3.0), emd))
 }
 
-/// Text of `<key>…</key>` in an XMP packet. // ponytail: element form only, no attribute form.
+/// Text of `<key>…</key>` (IIQ) or ` key="…"` (iXM JPG) in an XMP packet.
 fn xmp<'a>(x: &'a str, key: &str) -> Option<&'a str> {
-    let start = x.find(&format!("<{key}>"))? + key.len() + 2;
-    Some(&x[start..start + x[start..].find('<')?])
+    if let Some(i) = x.find(&format!("<{key}>")) {
+        let s = i + key.len() + 2;
+        return Some(&x[s..s + x[s..].find('<')?]);
+    }
+    let (i, _) = x.match_indices(&format!("{key}=")).find(|(i, _)| x[..*i].ends_with(char::is_whitespace))?;
+    let s = i + key.len() + 1;
+    let q = x[s..].chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    Some(&x[s + 1..s + 1 + x[s + 1..].find(q)?])
 }
 fn rational(v: &str) -> Option<f64> {
     match v.split_once('/') {

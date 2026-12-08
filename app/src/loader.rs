@@ -255,10 +255,7 @@ fn load(p: &Path, full: bool) -> Result<(iiq::Image, iiq::Meta), String> {
     let meta = match (full, is_iiq(p)) {
         (true, _) => iiq::Meta::default(),
         (false, true) => iiq::read_meta(p).map_err(|e| e.to_string())?,
-        (false, false) => {
-            let (width, height) = iiq::dimensions_any(p).map_err(|e| e.to_string())?;
-            iiq::Meta { width, height, file_size: std::fs::metadata(p).map(|m| m.len()).unwrap_or(0), ..Default::default() }
-        }
+        (false, false) => iiq::meta_any(p).map_err(|e| e.to_string())?,
     };
     Ok((img, meta))
 }

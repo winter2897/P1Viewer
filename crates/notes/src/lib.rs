@@ -615,8 +615,7 @@ pub fn collect(files: &[PathBuf], set: Option<&LabelSet>) -> Vec<Row> {
         if notes.is_empty() {
             continue;
         }
-        let is_iiq = f.extension().is_some_and(|e| e.eq_ignore_ascii_case("iiq"));
-        let meta = if is_iiq { iiq::read_meta(f).ok() } else { None }.unwrap_or_else(|| {
+        let meta = iiq::meta_any(f).unwrap_or_else(|_| {
             let (width, height) = iiq::dimensions_any(f).unwrap_or((0, 0));
             iiq::Meta { width, height, ..Default::default() }
         });
@@ -918,6 +917,41 @@ mod tests {
         assert_eq!(ids(Some(&LabelSet { min_score: Some(0.2), ..Default::default() })), vec![1, 2, 3]);
         let csv = to_csv(&collect(std::slice::from_ref(&img), None));
         assert!(csv.lines().nth(1).unwrap().starts_with("export-filter.IIQ,1,pin,\"'=HYPERLINK(\"\"x\"\")\","), "{csv}");
+        save(&img, &[]).unwrap();
+    }
+
+    /// A drone JPG's EXIF reaches the export rows (made-up position and time).
+    #[test]
+    fn export_jpg_exif() {
+        // Little-endian TIFF: IFD0 -> Exif IFD (DateTimeOriginal) + GPS IFD (N 12°30').
+        let mut t = vec![0u8; 144];
+        let mut put = |o: usize, b: &[u8]| t[o..o + b.len()].copy_from_slice(b);
+        let entry = |tag: u16, typ: u16, n: u32, v: u32| [tag.to_le_bytes().as_slice(), &typ.to_le_bytes(), &n.to_le_bytes(), &v.to_le_bytes()].concat();
+        put(0, b"II*\0\x08\0\0\0");
+        put(8, &[2, 0]);
+        put(10, &entry(0x8769, 4, 1, 38));
+        put(22, &entry(0x8825, 4, 1, 56));
+        put(38, &[1, 0]);
+        put(40, &entry(0x9003, 2, 20, 100));
+        put(56, &[2, 0]);
+        put(58, &entry(1, 2, 2, u32::from(b'N')));
+        put(70, &entry(2, 5, 3, 120));
+        put(100, b"2001:02:03 04:05:06\0");
+        for (i, v) in [12u32, 1, 30, 1, 0, 1].iter().enumerate() {
+            put(120 + i * 4, &v.to_le_bytes());
+        }
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpg.extend((t.len() as u16 + 8).to_be_bytes());
+        jpg.extend(b"Exif\0\0");
+        jpg.extend(&t);
+        jpg.extend([0xFF, 0xC0, 0, 8, 8, 0, 20, 0, 30, 3, 0xFF, 0xDA, 0, 2, 0xFF, 0xD9]); // 30 x 20
+        let img = home().join("exif-test.JPG");
+        std::fs::create_dir_all(home()).unwrap();
+        std::fs::write(&img, jpg).unwrap();
+        save(&img, &[Note::new(1, Kind::Rect, [0.1, 0.1, 0.5, 0.5], [0; 4])]).unwrap();
+        let r = &collect(std::slice::from_ref(&img), None)[0];
+        assert_eq!((r.image_width, r.image_height, r.x2_px), (30, 20, Some(15)));
+        assert_eq!((r.latitude, r.captured.as_deref()), (Some(12.5), Some("2001:02:03 04:05:06")));
         save(&img, &[]).unwrap();
     }
 
