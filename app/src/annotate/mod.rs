@@ -33,8 +33,6 @@ const TAG_MIN_W: f32 = 60.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
-/// Find in this folder's estimate: loading the model the first time (the rest is `Studio::find_secs`).
-const FIND_WARMUP: f32 = 20.0;
 
 /// Height of the action bar (hairline, two-line sentence row, model line, margin).
 const BAR_H: f32 = 1.0 + 52.0 + 18.0 + 8.0;
@@ -158,8 +156,6 @@ pub struct Notes {
     hl: Option<u64>,
     /// Space held in Label mode: Some(panned since pressed).
     space: Option<bool>,
-    /// A detection ran this session (the model load is cheaper after the first).
-    warm: bool,
     /// Notes export running on its thread: its result toast.
     exporting: Option<std::sync::mpsc::Receiver<String>>,
     /// Focus the last class's name with its text selected (just added).
@@ -174,7 +170,7 @@ impl Notes {
         let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
         let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, warm: false, exporting: None, focus_class: false, first_sugg: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, exporting: None, focus_class: false, first_sugg: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {

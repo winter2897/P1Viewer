@@ -102,8 +102,10 @@ pub enum Event {
     Toast(String),
     /// An image whose notes a job rewrote on disk: the viewer reloads it.
     Touched(PathBuf),
-    /// A folder Find found something: switch the filter to Suggestions.
-    Found,
+    /// The Find panel opened: it takes the Annotate panel's place.
+    FindOpened,
+    /// The Find panel's "Review": Annotate on, the Suggestions filter.
+    Review,
     /// A dataset import opened this project: the Annotate panel follows.
     OpenProject(String),
     /// An "Open Annotate" button: turn Annotate on.
@@ -112,8 +114,21 @@ pub enum Event {
     Show(PathBuf),
 }
 
+/// What the Studio shows: ✦ opens Find (a side panel: pick a model, run it); the Annotate
+/// panel's Train… opens Train (a sheet: the state card, settings, training sets).
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Find,
+    Train,
+}
+
 pub struct Studio {
     open: bool,
+    page: Page,
+    /// Find's scope: the open image only, else the open folder's images not done yet.
+    one_image: bool,
+    /// The last Find's result line (or why it failed), shown under the Find button.
+    find_end: Option<Result<String, String>>,
     /// For app.rs, in the order they happened (`drain`).
     events: Vec<Event>,
     p: Prefs,
@@ -188,6 +203,9 @@ impl Studio {
         }
         let mut s = Studio {
             open: false,
+            page: Page::Find,
+            one_image: false,
+            find_end: None,
             events: Vec::new(),
             p,
             jobs: HashMap::new(),
@@ -228,14 +246,27 @@ impl Studio {
         s.jobs.insert(J::Hw, spawn(ctx, |tx, _| tx.send(Msg::Hw(train::hardware()))));
         // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
-            s.toggle(ctx);
+            s.open_train(ctx);
             s.details = t == "advanced";
         }
         s
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open
+    /// The Train sheet is up: it is modal, the viewer's keys and bars wait.
+    pub fn modal(&self) -> bool {
+        self.open && self.page == Page::Train
+    }
+
+    /// The Find panel is up (beside the image, where the Annotate panel would be).
+    pub fn find_open(&self) -> bool {
+        self.open && self.page == Page::Find
+    }
+
+    /// Annotate turned on: its panel takes the Find panel's place.
+    pub fn close_find(&mut self) {
+        if self.find_open() {
+            self.open = false;
+        }
     }
 
     /// The events since the last call (toasts, rewritten images, "Show", …), oldest first.
@@ -243,10 +274,24 @@ impl Studio {
         std::mem::take(&mut self.events)
     }
 
-    /// Open or close.
+    /// ✦ / A: open the Find panel, or close what is open.
     pub fn toggle(&mut self, ctx: &egui::Context) {
-        self.open = !self.open;
         if self.open {
+            self.open = false;
+        } else {
+            self.open_find(ctx);
+        }
+    }
+
+    /// Open the Find panel (✦, the Annotate bar's "Find defects…" and its model line).
+    pub fn open_find(&mut self, ctx: &egui::Context) {
+        self.show_page(ctx, Page::Find);
+        self.events.push(Event::FindOpened);
+    }
+
+    fn show_page(&mut self, ctx: &egui::Context, page: Page) {
+        if !self.open || self.page != page {
+            (self.open, self.page) = (true, page);
             self.refresh(ctx);
         }
     }
@@ -317,14 +362,14 @@ impl Studio {
     }
 
     /// The panel's dim model line: "model of 7 Dec 2026, 09:10 · quality 61 / 100 (fair)";
-    /// "Model can't be opened: see AI Studio" when its meta is unreadable; None = no model.
+    /// "Model can't be opened: see Find defects (A)" when its meta is unreadable; None = no model.
     pub fn model_line(&self) -> Option<String> {
         let path = self.active_model()?;
         let row = self.models.iter().find(|m| &m.path == path)?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         Some(match &row.meta {
             Ok(m) => format!("model of {} · quality {}", view::pretty(&name), quality(m.metrics.map50)),
-            Err(_) => "Model can't be opened: see AI Studio".into(),
+            Err(_) => "Model can't be opened: see Find defects (A)".into(),
         })
     }
 
@@ -615,11 +660,9 @@ impl Studio {
         self.state()
     }
 
-    /// Open the Studio (the panel's "Train…"); the Train card is on top.
+    /// Open the Train sheet (the Annotate panel's "Train…" / "Show").
     pub fn open_train(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            self.toggle(ctx);
-        }
+        self.show_page(ctx, Page::Train);
     }
 
     /// Progress 0..1 of the running detection (`suggest` or `find`), if any.

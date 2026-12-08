@@ -121,6 +121,7 @@ impl App {
         self.notes.label = on;
         if on {
             self.filmstrip = true; // the filter bar sits on it
+            self.ai.close_find(); // one panel beside the image at a time
         }
     }
 
@@ -332,7 +333,7 @@ impl App {
         if let Some(f) = pick.filter(|&f| scanned && counts[f as usize] == 0 && f != Filter::All) {
             pick = None;
             self.toast(match f {
-                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in AI Studio (A).",
+                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in Annotate, or import one in Find defects (A).",
                 Filter::Suggest => "No suggestions yet: press Find defects in Annotate (N).",
                 Filter::ToDo => "Every image here is done.",
                 _ => "No image is done yet: press D when an image is finished.",

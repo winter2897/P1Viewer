@@ -206,15 +206,10 @@ impl Studio {
                     self.broken.insert(p, e);
                 }
                 Msg::Detected(n, r) => {
+                    self.find_end = Some(r.clone()); // the Find panel's result line (and its Review button)
                     // One image: the panel shows its suggestions; a folder run reports here.
                     match r {
-                        Ok(s) if n > 1 => {
-                            let found = !s.starts_with("Found 0 "); // ponytail: count via the message, it's ours
-                            self.events.push(Event::Toast(s));
-                            if found {
-                                self.events.push(Event::Found);
-                            }
-                        }
+                        Ok(s) if n > 1 => self.events.push(Event::Toast(s)),
                         // one image: its suggestions show in the panel; finding none must still say so
                         Ok(s) if s.starts_with("Found 0 ") => self.events.push(Event::Toast(s.replacen("Found 0 possible defects in 1 image", "No defects found in this image", 1))),
                         Ok(_) => {}
@@ -372,7 +367,7 @@ impl Studio {
         let show = self.set.as_ref().map_or(notes::DEFAULT_MIN_SCORE, notes::LabelSet::show_min);
         // Find (many files) skips images marked done since it started; Suggest runs on what it's asked.
         let skip_done = (files.len() > 1).then(|| self.project.clone()).flatten();
-        self.find_run = Some((self.rate_key(), files.len()));
+        (self.find_run, self.find_end) = (Some((self.rate_key(), files.len())), None);
         self.jobs.insert(J::Detect, spawn(ctx, move |tx, cancel| {
             let r = run_detect(tx, cancel, &model, &files, show, skip_done.as_deref(), &colors);
             tx.send(Msg::Detected(files.len(), r))

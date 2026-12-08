@@ -239,7 +239,7 @@ fn invalidate_keeps_selection_and_undo() {
 #[test]
 fn classes_and_suggestions() {
     let mut r = rig("/nonexistent/notes-ui-classes.IIQ");
-    r.notes.set = Some(notes::power_pole_template());
+    r.notes.set = Some(notes::LabelSet { min_score: Some(0.5), ..notes::power_pole_template() });
     r.notes.label = true;
     r.frame(vec![]); // loads (empty) notes for the test image
     let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
@@ -282,16 +282,16 @@ fn slider_everywhere_and_done_counts() {
     let mut r = rig("/nonexistent/notes-ui-slider.IIQ");
     let mut set = notes::power_pole_template();
     set.name = "rig-slider".into();
-    set.min_score = Some(0.7);
+    set.min_score = Some(0.8);
     r.notes.set = Some(set);
     r.frame(vec![]);
     let sugg = |id, score| Note { class: Some("bird-nest".into()), status: Status::Suggested { model: "m1".into(), score }, ..Note::new(id, Kind::Rect, [0.1, 0.1, 0.2, 0.2], [0; 4]) };
-    r.notes.list = vec![sugg(1, 0.9), sugg(2, 0.6)];
-    // outside Annotate the project's slider still hides the 60 % one
+    r.notes.list = vec![sugg(1, 0.9), sugg(2, 0.75)];
+    // outside Annotate the project's slider still hides the 75 % one
     r.frame(vec![]);
     assert!(!r.notes.label);
     assert_eq!(r.notes.hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1]);
-    r.notes.set.as_mut().unwrap().min_score = None; // = 50 %
+    r.notes.set.as_mut().unwrap().min_score = None; // = 70 %
     r.frame(vec![]);
     assert_eq!(r.notes.hits.len(), 2);
     r.notes.list.clear();
@@ -327,7 +327,7 @@ fn panel_studio_and_filter_counts_agree() {
     let settle = |ai: &mut crate::ai::Studio, min: f32| {
         for _ in 0..2000 {
             ai.follow(&ctx, Some("rig-index"), min, &files);
-            ai.ui(&ctx, None);
+            ai.ui(&ctx, None, None, &[]);
             if !ai.train_counts().2 {
                 return;
             }
@@ -421,7 +421,7 @@ fn bar_button_per_action() {
     let b = super::panel::bar_button;
     assert_eq!((b(&A::NewProject, false), b(&A::AddClasses, false)), (Some("New project…"), Some("Add classes")));
     assert_eq!((b(&A::InstallAndTrain, false), b(&A::Train, false), b(&A::TrainAgain, false)), (Some("Train…"), Some("Train…"), Some("Train again…")));
-    assert_eq!(b(&A::Find, false), Some("Find defects"));
+    assert_eq!(b(&A::Find, false), Some("Find defects…")); // opens the Find panel
     assert_eq!((b(&A::Stop, false), b(&A::Stop, true)), (Some("Show"), Some("Stop"))); // training / finding
     assert_eq!((b(&A::None, false), b(&A::InstallTools, false), b(&A::ShowImage("x".into()), false)), (None, None, None));
 }

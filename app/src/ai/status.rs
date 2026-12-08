@@ -101,7 +101,7 @@ pub(super) struct Facts<'a> {
 
 const NO_PROJECT: &str = "Create a project with the defect classes to find.";
 const ADD_CLASSES: &str = "Add the defect classes to label.";
-const IMPORT: &str = "Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced).";
+const IMPORT: &str = "Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A).";
 const TIGHT: &str = "This computer has little memory for training: use Nano or Small and batch 1 (Advanced).";
 const SLOW: &str = "Slow on this computer: try This image only, or a smaller model (Nano / Small).";
 /// Find's estimate above this says `SLOW`.
@@ -394,7 +394,7 @@ mod tests {
         // Below the training minimum (installed or not): no Install, no Train; export the set, import the model
         let why = "it has 8 GB of memory, training needs 16 GB";
         let s = ready(Tools::Unsupported(why));
-        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer, then import its model here to find defects (both in AI Studio's Advanced)."), A::None));
+        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A)."), A::None));
         // Just above it: the Nano / Small hint, after the install note
         assert_eq!(status(&Facts { tight: true, ready: vec!["Rust".into()], ..facts(&classes, &h, &img) }).extra.as_deref(), Some("This computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         assert!(status(&Facts { tight: true, ready: vec!["Rust".into()], tools: Tools::Missing, ..facts(&classes, &h, &img) }).extra.unwrap().ends_with("\nThis computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));

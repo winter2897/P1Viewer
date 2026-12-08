@@ -559,7 +559,7 @@ impl App {
         if self.done_modal_keys(ctx) {
             return;
         }
-        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.is_open() {
+        if ctx.egui_wants_keyboard_input() || self.export.is_some() || self.confirm_trash.is_some() || self.ai.modal() {
             return;
         }
         if self.crop.is_some() {
@@ -1054,7 +1054,7 @@ impl App {
                     if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box to add a label, click to add a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::SPARKLE, self.ai.is_open(), "AI Studio (A): train a model, find defects").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.find_open(), "Find defects (A): pick a model and run it on this image or folder").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });
@@ -1458,10 +1458,10 @@ impl eframe::App for App {
                 self.status_bar(ui, img);
                 if self.crop.is_some() {
                     self.crop_bar(ui, img, full);
-                } else if !self.ai.is_open() {
+                } else if !self.ai.modal() {
                     self.bottom_bar(ui, img, full);
                 }
-                if !self.ai.is_open() {
+                if !self.ai.modal() {
                     self.toolbar(ui, full);
                 }
                 if self.show_info {
@@ -1477,7 +1477,8 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
-        self.ai.ui(&ctx, self.dir.as_ref());
+        let cur = self.current().cloned();
+        self.ai.ui(&ctx, self.dir.as_ref(), cur.as_deref(), &self.files);
         // any click / key may have changed the open image's notes (an edit, accept / reject, D): re-read it
         if edited && self.current().cloned().is_some_and(|p| self.ai.update_image(&p)) {
             ctx.request_repaint(); // the panel and the filter bar drew the old counts this frame
@@ -1487,8 +1488,10 @@ impl eframe::App for App {
                 Event::Toast(t) => self.toast(t),
                 Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
-                Event::Found => {
-                    self.flow.filter = Filter::Suggest; // Find in this folder: review what it found (the view stays put)
+                Event::FindOpened => self.set_label(false), // the Find panel sits where the Annotate panel does
+                Event::Review => {
+                    self.set_label(true); // closes the Find panel
+                    self.flow.filter = Filter::Suggest; // the view stays put: the user picks what to zoom to
                 }
                 Event::StartLabelling => {
                     self.set_label(true);
