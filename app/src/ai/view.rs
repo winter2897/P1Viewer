@@ -155,7 +155,7 @@ impl Studio {
 
     // --- Train --------------------------------------------------------------------
 
-    /// The state card: each class's labels in done images against the 100 it needs, the project's
+    /// The state card: each class's labels in done images against the `MIN_PER_CLASS` it needs, the project's
     /// one sentence (`status`, as the Annotate panel says it) and its one button, the running
     /// job, the last run's result, then notes that don't block training.
     fn train_section(&mut self, ui: &mut Ui) -> Option<PathBuf> {
@@ -196,7 +196,7 @@ impl Studio {
         go
     }
 
-    /// One row per class: ✓, colour, name, bar, n / 100 (hover: labels in images not done yet).
+    /// One row per class: ✓, colour, name, bar, n / `MIN_PER_CLASS` (hover: labels in images not done yet).
     /// False when the project has no classes.
     fn class_rows(&self, ui: &mut Ui) -> bool {
         let Some(set) = self.set.as_ref().filter(|s| !s.classes.is_empty()) else { return false };

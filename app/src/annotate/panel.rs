@@ -127,7 +127,7 @@ impl Notes {
     }
 
     /// Classes: the project's classes (dot, name, key, count in this image, labels in done
-    /// images / 100, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
+    /// images / `MIN_PER_CLASS`, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
     /// Click = class of the next box (and of the selected box).
     fn classes_ui(&mut self, ui: &mut Ui, counts: Option<&Counts>) {
         let set = self.set.clone();

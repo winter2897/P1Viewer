@@ -258,7 +258,7 @@ pub fn save(img: &Path, notes: &[Note]) -> io::Result<()> {
 // --- label sets (projects) ----------------------------------------------------
 
 /// Training needs at least this many labels (`Note::is_label`) per selected class.
-pub const MIN_PER_CLASS: usize = 100;
+pub const MIN_PER_CLASS: usize = 50;
 
 /// Confidence threshold of a project that never moved its slider (`LabelSet::show_min`).
 pub const DEFAULT_MIN_SCORE: f32 = 0.5;

@@ -369,9 +369,9 @@ mod tests {
         assert_eq!(row(status(&Facts { classes: &[], ..facts(&classes, &h, &img) })), ("Add the defect classes to label.".into(), A::AddClasses));
         assert_eq!(row(status(&Facts { counting: true, ..facts(&classes, &h, &img) })), ("Counting images…".into(), A::None));
         // Labelling (tools missing: install while you label)
-        h.done.insert("rust".into(), 70);
+        h.done.insert("rust".into(), 20);
         assert_eq!(row(status(&facts(&classes, &h, &img))), ("Label 30 more rust to train.".into(), A::None));
-        assert_eq!(status(&facts(&classes, &h, &img)).extra.as_deref(), Some("A class can be trained once it has 100 labels in images marked done (D)."));
+        assert_eq!(status(&facts(&classes, &h, &img)).extra.as_deref(), Some("A class can be trained once it has 50 labels in images marked done (D)."));
         assert_eq!(status(&Facts { tools: Tools::Missing, ..facts(&classes, &h, &img) }).action, A::InstallTools);
         assert_eq!(row(status(&Facts { tools: Tools::Unsupported("x"), ..facts(&classes, &h, &img) })), ("Label 30 more rust to train.".into(), A::None)); // can't train here: no Install
         // Labels waiting
@@ -447,9 +447,9 @@ mod tests {
         let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
         let mut h = Health::default();
         assert_eq!(label_hint(&[], &h).0, "Add the defect classes to label.");
-        h.done.insert("rust".into(), 70);
+        h.done.insert("rust".into(), 20);
         assert_eq!(label_hint(&[c("nest"), c("rust")], &h).0, "Label 30 more rust to train.");
-        assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 100 more nest to train."); // a tie: the first class, not the one just added
+        assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 50 more nest to train."); // a tie: the first class, not the one just added
         h.open.insert("rust".into(), 5);
         assert_eq!(label_hint(&[c("rust")], &h).0, "Label 25 more rust, then mark their images done to train.");
         h.open.insert("rust".into(), 32);
