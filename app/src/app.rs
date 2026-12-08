@@ -10,7 +10,7 @@ use crate::ai::Event;
 use crate::canvas;
 use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader, Tier};
-use crate::ui::{glass, semibold, BLUE, GLASS};
+use crate::ui::{glass, semibold, BLUE, GLASS, TRASH};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use pipeline::gpu::{ImageId, View};
@@ -27,9 +27,8 @@ const TITLE_H: f32 = 30.0;
 const FILM_H: f32 = 76.0;
 const STATUS_H: f32 = 24.0;
 const SLIDE_SECS: f64 = 3.0;
-/// Shortcut modifier and bin name as the platform spells them.
+/// Shortcut modifier as the platform spells it.
 const CMD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl+" };
-const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 type Hist = [[u32; 256]; 3];
 
@@ -1479,7 +1478,7 @@ impl eframe::App for App {
         }
         self.title_bar(ui, full);
         self.dialogs(&ctx);
-        self.ai.ui(&ctx, self.dir.as_ref(), self.files.get(self.idx));
+        self.ai.ui(&ctx, self.dir.as_ref());
         // any click / key may have changed the open image's notes (an edit, accept / reject, D): re-read it
         if edited && self.current().cloned().is_some_and(|p| self.ai.update_image(&p)) {
             ctx.request_repaint(); // the panel and the filter bar drew the old counts this frame

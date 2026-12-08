@@ -19,6 +19,7 @@ use jobs::{dir_size, spawn, Job, Msg, J};
 pub use index::ProjectIndex;
 pub use status::{Action, Here, Status};
 use status::{health, Facts, Health, Since, Tools};
+use crate::ui::{plural, TRASH};
 use egui::Id;
 use notes::MIN_PER_CLASS;
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,6 @@ const PREFS: &str = "ai.studio";
 const LOG_LINES: usize = 300;
 /// A label box with a side under this many source pixels is flagged in the health check.
 const TINY_PX: f32 = 12.0;
-const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 /// Shown when a model can't be loaded; the raw error goes on hover.
 const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or train again.";
 
@@ -668,11 +668,6 @@ fn result_line(m: &detect::Meta) -> (String, Option<String>) {
     let weakest = m.classes.iter().filter_map(|c| Some((c.name.as_str(), *m.metrics.per_class.get(&c.id)?))).min_by(|a, b| a.1.total_cmp(&b.1));
     let weak = weakest.filter(|_| m.classes.len() > 1).map(|(name, v)| format!("Weakest: {name} {:.0}: label more of it.", v * 100.0));
     (format!("Model ready · quality {}", quality(m.metrics.map50)), weak)
-}
-
-/// "1 label", "3 labels".
-fn plural(n: usize, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
 
 /// The resolution a size trains a tile at: the nearest it supports (no control of its own).

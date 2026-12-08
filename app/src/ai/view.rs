@@ -57,7 +57,7 @@ fn reveal(p: &Path) {
 
 impl Studio {
     /// Draws the studio when open. `dir`: the viewer's folder. "Show" closes it with `Event::Show`.
-    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, _current: Option<&PathBuf>) {
+    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>) {
         self.poll(ctx);
         if !self.open {
             // poll may have changed them (a finished training puts its model in use)

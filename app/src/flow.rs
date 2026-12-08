@@ -76,7 +76,6 @@ pub(super) fn step_in(vis: &[usize], cur: usize, d: isize) -> Option<usize> {
     Some(vis[k.clamp(0, last) as usize])
 }
 
-/// First index of `vis` after `cur` (wrapping) that `todo` accepts.
 /// After D, is the project's changed sentence news? Not while a progress line ticks, and not when
 /// only Find's "not done here" count went down (the D toast already says x / y here).
 fn worth_saying(old: &crate::ai::Status, new: &crate::ai::Status) -> bool {
@@ -84,6 +83,7 @@ fn worth_saying(old: &crate::ai::Status, new: &crate::ai::Status) -> bool {
     new.progress.is_none() && !(old.action == Action::Find && new.action == Action::Find)
 }
 
+/// First index of `vis` after `cur` (wrapping) that `todo` accepts.
 fn next_todo(vis: &[usize], cur: usize, todo: impl Fn(usize) -> bool) -> Option<usize> {
     let k = vis.partition_point(|&i| i <= cur);
     vis[k..].iter().chain(&vis[..k]).copied().find(|&i| i != cur && todo(i))

@@ -12,7 +12,7 @@ mod popover;
 mod project;
 
 use crate::adjust;
-use crate::ui::{glass, hint, icon_button, keycap, pill, section, semibold, slider, BLUE, DIM, GLASS, GREEN, RED, TEXT};
+use crate::ui::{glass, hint, icon_button, keycap, pill, plural, section, semibold, slider, BLUE, DIM, GLASS, GREEN, RED, TEXT};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use notes::{Kind, LabelSet, Note, Status};
@@ -442,11 +442,6 @@ impl Notes {
 
 fn c32([r, g, b, a]: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
-/// "3 images", "1 image".
-fn plural(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn first_line(t: &str) -> Option<String> {
