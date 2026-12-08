@@ -112,6 +112,8 @@ pub enum Event {
     StartLabelling,
     /// "Show": go to this image (the Studio closed itself).
     Show(PathBuf),
+    /// The Find panel's confidence slider: the project's threshold.
+    MinScore(f32),
 }
 
 /// What the Studio shows: ✦ opens Find (a side panel: pick a model, run it); the Annotate

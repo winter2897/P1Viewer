@@ -1478,7 +1478,7 @@ impl eframe::App for App {
         self.title_bar(ui, full);
         self.dialogs(&ctx);
         let cur = self.current().cloned();
-        self.ai.ui(&ctx, self.dir.as_ref(), cur.as_deref(), &self.files);
+        self.ai.ui(&ctx, self.dir.as_ref(), cur.as_deref(), &self.files, if self.show_adjust { adjust::WIDTH + 10.0 } else { 0.0 });
         // any click / key may have changed the open image's notes (an edit, accept / reject, D): re-read it
         if edited && self.current().cloned().is_some_and(|p| self.ai.update_image(&p)) {
             ctx.request_repaint(); // the panel and the filter bar drew the old counts this frame
@@ -1486,6 +1486,7 @@ impl eframe::App for App {
         for e in self.ai.drain() {
             match e {
                 Event::Toast(t) => self.toast(t),
+                Event::MinScore(v) => self.notes.set_min_score(v),
                 Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
                 Event::FindOpened => self.set_label(false), // the Find panel sits where the Annotate panel does

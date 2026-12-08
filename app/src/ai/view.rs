@@ -10,8 +10,6 @@ use egui_phosphor::regular as ph;
 
 /// The sheet's one column (no sidebar: the sheet covers less of the photo).
 const WIDTH: f32 = 620.0;
-/// The Find panel.
-const FIND_W: f32 = 440.0;
 
 fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
@@ -66,7 +64,7 @@ fn reveal(p: &Path) {
 impl Studio {
     /// Draws what is open: the Find panel, or the Train sheet. `dir`: the viewer's folder, `cur`
     /// its open image, `folder` its images. "Show" closes it with `Event::Show`.
-    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, cur: Option<&Path>, folder: &[PathBuf]) {
+    pub fn ui(&mut self, ctx: &egui::Context, dir: Option<&PathBuf>, cur: Option<&Path>, folder: &[PathBuf], right_inset: f32) {
         self.poll(ctx);
         if !self.open {
             // poll may have changed them (a finished training puts its model in use)
@@ -75,7 +73,7 @@ impl Studio {
         }
         self.sync(ctx);
         if self.page == Page::Find {
-            self.find_panel(ctx, cur, folder);
+            self.find_panel(ctx, cur, folder, right_inset);
             self.delete_dialog(ctx);
             ctx.data_mut(|d| d.insert_persisted(Id::unique(PREFS), self.p.clone()));
             return;
@@ -127,15 +125,16 @@ impl Studio {
     /// The Find panel (✦ / A): beside the image, where the Annotate panel would be. The model to
     /// run (the list: Use, export, delete, import), where to run it, then Find with its progress,
     /// time left and Stop, and the last run's result with Review.
-    fn find_panel(&mut self, ctx: &egui::Context, cur: Option<&Path>, folder: &[PathBuf]) {
+    fn find_panel(&mut self, ctx: &egui::Context, cur: Option<&Path>, folder: &[PathBuf], right_inset: f32) {
         let screen = ctx.content_rect();
-        let x = screen.right() - FIND_W - 10.0;
+        // the Annotate panel's width and place (left of Adjustments when that is open)
+        let x = screen.right() - crate::adjust::WIDTH - 10.0 - right_inset;
         // as the Annotate panel: under the centred toolbar when it would cover it
         let y = screen.top() + if x < screen.center().x + 160.0 { 96.0 } else { 46.0 };
         let max_h = (screen.bottom() - 116.0 - y).max(180.0);
         egui::Area::new(Id::unique("ai_find")).fixed_pos(pos2(x, y)).order(egui::Order::Foreground).show(ctx, |ui| {
-            glass(14).inner_margin(egui::Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(FIND_W - 28.0);
+            glass(14).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(crate::adjust::WIDTH - 24.0);
                 ui.set_max_height(max_h);
                 let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 let p = ui.painter();
@@ -188,6 +187,12 @@ impl Studio {
                 ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("Images marked done keep their labels: Find leaves them alone");
                 ui.radio_value(&mut self.one_image, true, RichText::new("This image only").size(12.0).color(TEXT));
             });
+            // the Annotate list's slider: the value lives in the project, the viewer saves it (Event::MinScore)
+            let mut v = self.index.min;
+            ui::slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05..=0.95, notes::DEFAULT_MIN_SCORE, 0.05, true, 4.0, None, |v| format!("≥ {:.0}%", v * 100.0));
+            if v != self.index.min {
+                self.events.push(Event::MinScore(v));
+            }
         });
         ui.add_space(2.0);
         if let Some(p) = finding {

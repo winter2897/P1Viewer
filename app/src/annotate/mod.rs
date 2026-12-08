@@ -365,6 +365,14 @@ impl Notes {
         self.set.as_ref().map_or(notes::DEFAULT_MIN_SCORE, notes::LabelSet::show_min)
     }
 
+    /// The project's confidence threshold (both sliders: this panel's and the Find panel's).
+    pub fn set_min_score(&mut self, v: f32) {
+        if let Some(s) = &mut self.set {
+            s.min_score = Some(v);
+        }
+        self.save_set();
+    }
+
     /// Save the active project, keeping the folders added outside the panel (`notes::add_folder`).
     fn save_set(&mut self) {
         let Some(set) = &mut self.set else { return };

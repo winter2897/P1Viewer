@@ -327,7 +327,7 @@ fn panel_studio_and_filter_counts_agree() {
     let settle = |ai: &mut crate::ai::Studio, min: f32| {
         for _ in 0..2000 {
             ai.follow(&ctx, Some("rig-index"), min, &files);
-            ai.ui(&ctx, None, None, &[]);
+            ai.ui(&ctx, None, None, &[], 0.0);
             if !ai.train_counts().2 {
                 return;
             }

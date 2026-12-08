@@ -352,10 +352,7 @@ impl Notes {
         slider(ui, "Confidence", "Hide suggestions with a lower confidence (saved in the project)", &mut v, 0.05..=0.95, notes::DEFAULT_MIN_SCORE, 0.05, true, PAD, None, |v| format!("≥ {:.0}%", v * 100.0));
         ui.add_space(1.0);
         if v != min {
-            if let Some(s) = &mut self.set {
-                s.min_score = Some(v);
-            }
-            self.save_set();
+            self.set_min_score(v);
         }
         // S next · ↩ accept · ⌫ reject · [Accept all]
         let (r, _) = ui.allocate_exact_size(vec2(PANEL_W, 30.0), Sense::hover());
