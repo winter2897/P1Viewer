@@ -510,14 +510,16 @@ fn project_of(meta: &detect::Meta, name: &str) -> notes::LabelSet {
 fn import_note(meta: &detect::Meta, into: &str, open: Option<&str>, set: Option<&notes::LabelSet>) -> Option<String> {
     let mut v = Vec::new();
     if open != Some(into) {
-        v.push(if into == meta.project { format!("Added to “{into}”, the project it was trained for.") } else { format!("Added to “{into}”.") });
+        v.push(format!("Added to “{into}”."));
     }
     match set {
-        None => v.push("That project doesn't exist here: create it in Annotate (N) to use the model.".into()),
+        None => v.push("Create that project in Annotate to use it.".into()),
         Some(s) => {
-            let unknown: Vec<&str> = meta.classes.iter().filter(|c| s.class(&c.id).is_none()).map(|c| c.name.as_str()).collect();
-            if !unknown.is_empty() {
-                v.push(format!("It finds classes the project doesn't have ({}): add them in Annotate (N) to review those boxes.", unknown.join(", ")));
+            let unknown: Vec<&str> = meta.classes.iter().filter(|c| !c.id.is_empty() && s.class(&c.id).is_none()).map(|c| c.name.as_str()).collect();
+            match unknown.len() {
+                0 => {}
+                1..=3 => v.push(format!("Not in this project: {}.", unknown.join(", "))),
+                n => v.push(format!("{n} model classes aren't in this project.")),
             }
         }
     }
@@ -681,9 +683,9 @@ mod tests {
         let meta = detect::Meta { project: "Poles A".into(), classes: vec![class("rust", "Rust"), class("nest", "Bird nest")], ..Default::default() };
         let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
         let mut set = notes::LabelSet { name: "Poles A".into(), classes: vec![c("rust")], ..Default::default() };
-        assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)).as_deref(), Some("It finds classes the project doesn't have (Bird nest): add them in Annotate (N) to review those boxes."));
-        assert!(import_note(&meta, "Poles A", Some("Other"), Some(&set)).unwrap().starts_with("Added to “Poles A”, the project it was trained for. It finds"));
-        assert!(import_note(&meta, "Poles A", Some("Other"), None).unwrap().ends_with("doesn't exist here: create it in Annotate (N) to use the model."));
+        assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)).as_deref(), Some("Not in this project: Bird nest."));
+        assert!(import_note(&meta, "Poles A", Some("Other"), Some(&set)).unwrap().starts_with("Added to “Poles A”. Not in"));
+        assert!(import_note(&meta, "Poles A", Some("Other"), None).unwrap().ends_with("Create that project in Annotate to use it."));
         let file = notes::LabelSet { classes: vec![c("rust"), c("nest")], ..set.clone() };
         assert!(class_note(&file, &set).unwrap().contains("(nest)"));
         set.classes.push(c("nest"));

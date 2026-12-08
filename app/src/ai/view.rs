@@ -156,7 +156,7 @@ impl Studio {
 
     fn find_page(&mut self, ui: &mut Ui, cur: Option<&Path>, folder: &[PathBuf]) {
         if self.project.is_none() {
-            ui::note(ui, ph::INFO, "Import a model to detect with it (its project comes with it), or open Annotate to label and train one.", DIM);
+            ui::note(ui, ph::INFO, "Import a model, or train one in Annotate.", DIM);
             ui.horizontal(|ui| {
                 if ui::button(ui, ph::FILE_ARROW_UP, "Import model…", Kind::Primary, self.running(J::Pack).map(|_| "Busy…")) {
                     self.import(ui.ctx());
@@ -170,7 +170,6 @@ impl Studio {
         let mut import = false;
         ui::heading(ui, "Model", |ui| {
             import = ui::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…"));
-            ui.label(RichText::new("a .p1model from another computer").size(11.0).color(DIM));
         });
         if import {
             self.import(ui.ctx());
@@ -188,9 +187,9 @@ impl Studio {
         let finding = self.running(J::Detect).map(|j| j.progress);
         ui::group(ui, |ui| {
             ui.add_enabled_ui(finding.is_none(), |ui| {
-                let all = format!("This folder's {} not done yet  ·  ≈ {}", plural(todo.len(), "image"), status::duration(self.find_secs(todo.len())));
-                ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("Images marked done keep their labels: Detect leaves them alone");
-                ui.radio_value(&mut self.one_image, true, RichText::new("This image only").size(12.0).color(TEXT));
+                let all = format!("Folder · {} · ≈ {}", plural(todo.len(), "image"), status::duration(self.find_secs(todo.len())));
+                ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("This folder's images not marked done (done images keep their labels)");
+                ui.radio_value(&mut self.one_image, true, RichText::new("This image").size(12.0).color(TEXT));
             });
             // the Annotate list's slider: the value lives in the project, the viewer saves it (Event::MinScore)
             let mut v = self.index.min;
@@ -492,7 +491,7 @@ impl Studio {
             return;
         }
         if self.models.is_empty() {
-            ui::group(ui, |ui| ui::note(ui, ph::INFO, "No model yet. Label and train one in Annotate (N), or import a .p1model.", DIM));
+            ui::group(ui, |ui| ui::note(ui, ph::INFO, "No model yet: import one, or train one in Annotate.", DIM));
             return;
         }
         let active = self.active_model().cloned();
@@ -502,23 +501,16 @@ impl Studio {
             for m in &self.models {
                 let in_use = active.as_ref() == Some(&m.path);
                 let open = self.model_open.as_ref() == Some(&m.path);
-                let (r, resp) = ui::row(ui, 44.0, open);
-                if resp.clicked() {
+                let (r, resp) = ui::row(ui, 40.0, open);
+                if resp.on_hover_text("Details, export, delete").clicked() {
                     toggle = Some(m.path.clone());
                 }
-                let trash = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), vec2(26.0, 26.0));
-                let exp = trash.translate(vec2(-30.0, 0.0));
-                if self.running(J::Pack).is_none() && ui::icon_button(ui, exp, ph::EXPORT, "Export… (to use on another computer)").clicked() {
-                    export = Some(m.path.clone());
-                }
-                if ui::icon_button(ui, trash, ph::TRASH, "Delete…").clicked() {
-                    del = Some(m.path.clone());
-                }
-                // "In use" tag, or a Use button, right-aligned before the icons.
-                let slot = Rect::from_min_max(pos2(exp.left() - 84.0, r.top()), pos2(exp.left() - 8.0, r.bottom()));
+                // right: a blue check on the model in use, else Use (export / delete: in the details)
+                let slot = Rect::from_min_max(pos2(r.right() - 58.0, r.top()), pos2(r.right() - 6.0, r.bottom()));
                 if in_use {
-                    let g = ui.painter().layout_no_wrap("In use".into(), semibold(10.0), Color32::WHITE);
-                    ui::tag(ui.painter(), pos2(slot.right() - g.size().x - 12.0, slot.center().y), "In use", BLUE);
+                    let at = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(22.0, 22.0));
+                    ui.painter().text(at.center(), Align2::CENTER_CENTER, ph::CHECK_CIRCLE, FontId::proportional(16.0), BLUE);
+                    ui.interact(at, ui.scope_id().with(("ai_in_use", &m.path)), Sense::hover()).on_hover_text("In use");
                 } else if m.meta.is_ok() && !self.broken.contains_key(&m.path) {
                     let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
                     if ui::button(&mut c, "", "Use", Kind::Secondary, None) {
@@ -534,7 +526,7 @@ impl Studio {
                         let n = meta.classes.len();
                         let title = if meta.trained_at.len() >= 16 { pretty(&stamp(&meta.trained_at)) } else { stem(&m.path) };
                         let tip = format!("{QUALITY_TIP}\n\nmAP50 {:.3}  ·  mAP50-95 {:.3}", meta.metrics.map50, meta.metrics.map50_95);
-                        (title, format!("quality {}  ·  {}", quality(meta.metrics.map50), plural_class(n)), DIM, tip)
+                        (title, format!("quality {} · {}", quality(meta.metrics.map50), plural_class(n)), DIM, tip)
                     }
                     (Ok(meta), Some(e)) => (pretty(&stamp(&meta.trained_at)), BROKEN.to_string(), RED, e.clone()),
                     (Err(e), _) => (stem(&m.path), BROKEN.to_string(), RED, e.clone()),
@@ -547,6 +539,16 @@ impl Studio {
                     if let Ok(meta) = &m.meta {
                         per_class(ui, meta);
                     }
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        if ui::button(ui, ph::EXPORT, "Export…", Kind::Secondary, self.running(J::Pack).map(|_| "Busy…")) {
+                            export = Some(m.path.clone());
+                        }
+                        if ui::button(ui, ph::TRASH, "Delete…", Kind::Secondary, None) {
+                            del = Some(m.path.clone());
+                        }
+                    });
+                    ui.add_space(6.0);
                 }
             }
         });
@@ -932,12 +934,14 @@ fn per_class(ui: &mut Ui, meta: &detect::Meta) {
         let v = meta.metrics.per_class.get(&c.id).copied();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let p = ui.painter();
-        ui::dot(p, pos2(r.left() + 46.0, r.center().y), c.color);
-        let name_w = (r.width() * 0.3).clamp(90.0, 170.0);
-        ui::text(p, pos2(r.left() + 58.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.0), TEXT, name_w - 8.0);
-        p.text(pos2(r.right() - 16.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), quality), ui::mono(11.5), TEXT);
-        let bar = Rect::from_min_max(pos2(r.left() + 58.0 + name_w, r.center().y - 2.0), pos2(r.right() - 150.0, r.center().y + 2.0));
-        ui::bar(p, bar, v.unwrap_or(0.0), BLUE);
+        ui::dot(p, pos2(r.left() + 30.0, r.center().y), c.color);
+        let name_w = (r.width() * 0.4).clamp(70.0, 170.0);
+        ui::text(p, pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, &c.name, FontId::proportional(12.0), TEXT, name_w - 8.0);
+        p.text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, v.map_or("—".into(), quality), ui::mono(11.5), TEXT);
+        let bar = Rect::from_min_max(pos2(r.left() + 40.0 + name_w, r.center().y - 2.0), pos2(r.right() - 40.0, r.center().y + 2.0));
+        if bar.width() > 16.0 {
+            ui::bar(p, bar, v.unwrap_or(0.0), BLUE);
+        }
     }
     let from = match meta.start_from.as_str() {
         "" | "coco" => "RF-DETR base (COCO)".to_string(),
@@ -945,7 +949,7 @@ fn per_class(ui: &mut Ui, meta: &detect::Meta) {
     };
     let ds = meta.dataset["version"].as_str().map_or(String::new(), |v| format!("  ·  training set {}", pretty(v)));
     ui.horizontal(|ui| {
-        ui.add_space(40.0);
+        ui.add_space(26.0);
         ui.add(egui::Label::new(RichText::new(format!("{} model  ·  tile {} px  ·  started from {from}{ds}", train::size_name(&meta.arch), meta.tile)).size(10.5).color(FAINT)).wrap()).on_hover_text(QUALITY_TIP);
     });
     ui.add_space(6.0);
