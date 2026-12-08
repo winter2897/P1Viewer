@@ -30,6 +30,8 @@ const PREFS: &str = "notes.prefs";
 const DRAG_MIN: f32 = 6.0;
 /// A box narrower than this on screen shows its tag only when hovered or selected.
 const TAG_MIN_W: f32 = 60.0;
+/// More classes than this: the panel lists those in use, the rest behind "+N more".
+const FOLD_CLASSES: usize = 8;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
@@ -152,6 +154,8 @@ pub struct Notes {
     undo: Vec<Vec<Note>>,
     redo: Vec<Vec<Note>>,
     saved: Vec<Note>,
+    /// "+N more" opened: every class listed.
+    all_classes: bool,
     /// Labels-list row under the pointer: its box is highlighted.
     hl: Option<u64>,
     /// Space held in Label mode: Some(panned since pressed).
@@ -170,7 +174,7 @@ impl Notes {
         let old = |d: &mut egui::util::IdTypeMap| d.get_persisted::<(bool, bool, [u8; 4])>(Id::unique(PREFS)).map(|(s, _, c)| (s, c));
         let (show, color) = ctx.data_mut(|d| d.get_persisted::<(bool, [u8; 4])>(Id::unique(PREFS)).or_else(|| old(d))).unwrap_or((true, notes::PALETTE[7].1)); // white: red is the first class colour
         let set = notes::active_project().and_then(|n| notes::load_project(&n).ok());
-        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), hl: None, space: None, exporting: None, focus_class: false, first_sugg: false }
+        Notes { label: false, show, color, path: None, list: Vec::new(), sel: None, edit: None, press: None, frame: None, hits: Vec::new(), toast: None, set, labels: false, dialog: None, jump: None, panel_left: None, actions: Vec::new(), cur: None, note: false, undo: Vec::new(), redo: Vec::new(), saved: Vec::new(), all_classes: false, hl: None, space: None, exporting: None, focus_class: false, first_sugg: false }
     }
 
     fn persist(&self, ctx: &egui::Context) {

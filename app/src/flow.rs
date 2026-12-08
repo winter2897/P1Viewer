@@ -423,11 +423,11 @@ mod tests {
     fn done_toast_news() {
         use crate::ai::{Action, Status};
         let st = |s: &str, action| Status { sentence: s.into(), action, ..Default::default() };
-        let find = st("Model ready: detect in the 3 images not done here (≈ 1 min).", Action::Find);
+        let find = st("Ready · 3 images to detect · ≈ 1 min", Action::Find);
         assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Ready to train Rust.", Action::Train)));
         assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Mark 4 more images done to train.", Action::None)));
         assert!(super::worth_saying(&find, &st("Every image here is done. Open the next flight.", Action::None)));
-        assert!(!super::worth_saying(&find, &st("Model ready: detect in the 2 images not done here (≈ 1 min).", Action::Find)));
+        assert!(!super::worth_saying(&find, &st("Ready · 2 images to detect · ≈ 1 min", Action::Find)));
         assert!(!super::worth_saying(&find, &Status { progress: Some(0.1), ..st("Training… round 1 of 50.", Action::Stop) }));
     }
 }

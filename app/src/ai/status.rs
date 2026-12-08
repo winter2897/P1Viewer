@@ -179,8 +179,8 @@ pub(super) fn status(f: &Facts) -> Status {
             };
             let st = match f.here {
                 Some(h) if h.todo == 0 => say("Every image here is done. Open the next flight.".into(), Action::None),
-                Some(h) => say(format!("Model ready: detect in the {} not done here (≈ {}).", plural(h.todo, "image"), duration(h.secs)), Action::Find),
-                None => say("Model ready: detect in the images not done here.".into(), Action::Find),
+                Some(h) => say(format!("Ready · {} to detect · ≈ {}", plural(h.todo, "image"), duration(h.secs)), Action::Find),
+                None => say("Ready to detect".into(), Action::Find),
             };
             Status { extra, ..st }
         }
@@ -406,8 +406,8 @@ mod tests {
         // Model, nothing new / enough new / folder all done
         let model = |since, here| status(&Facts { ready: vec!["Rust".into()], since: Some(since), here, ..facts(&classes, &h, &img) });
         let here = Some(Here { todo: 312, secs: 780.0 });
-        assert_eq!(row(model(Since::default(), here)), ("Model ready: detect in the 312 images not done here (≈ 13 min).".into(), A::Find));
-        assert_eq!(row(model(Since::default(), None)), ("Model ready: detect in the images not done here.".into(), A::Find));
+        assert_eq!(row(model(Since::default(), here)), ("Ready · 312 images to detect · ≈ 13 min".into(), A::Find));
+        assert_eq!(row(model(Since::default(), None)), ("Ready to detect".into(), A::Find));
         assert_eq!(model(Since { labels: 400, new: 3, ..Default::default() }, here).extra.as_deref(), Some("3 new labels since your model."));
         assert_eq!(row(model(Since { labels: 200, new: 48, ..Default::default() }, here)), ("48 new labels since your model.".into(), A::TrainAgain));
         assert_eq!(row(model(Since { labels: 400, images: 100, new_images: 20, ..Default::default() }, here)), ("20 new done images since your model.".into(), A::TrainAgain));
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!((s.action, s.extra.as_deref()), (A::Find, Some("48 new labels since your model.")));
         // Find over ~2 h: a quiet hint, Find stays
         let s = model(Since { labels: 400, new: 3, ..Default::default() }, Some(Here { todo: 4000, secs: 9620.0 }));
-        assert_eq!((s.sentence.as_str(), s.action), ("Model ready: detect in the 4000 images not done here (≈ 2 h 41 min).", A::Find));
+        assert_eq!((s.sentence.as_str(), s.action), ("Ready · 4000 images to detect · ≈ 2 h 41 min", A::Find));
         assert_eq!(s.extra.as_deref(), Some("3 new labels since your model.\nSlow on this computer: try This image only, or a smaller model (Nano / Small)."));
         assert_eq!(model(Since::default(), Some(Here { todo: 4000, secs: 9620.0 })).extra.as_deref(), Some(SLOW));
         assert_eq!(duration(40.2), "41 s");

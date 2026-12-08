@@ -143,7 +143,14 @@ impl Notes {
         match (&set, counts) {
             (Some(s), _) if s.classes.is_empty() => hint(ui, "No classes yet: add the classes to label.", PAD),
             (Some(set), Some([ready, open])) => {
-                for c in &set.classes {
+                // ponytail: many classes (an imported COCO model has 80): only those in use here, the rest behind "+N more"
+                let used = |c: &notes::Class| {
+                    cur.as_ref() == Some(&c.id) || ready.get(&c.id).is_some_and(|&n| n > 0) || open.get(&c.id).is_some_and(|&n| n > 0) || self.list.iter().any(|n| n.class.as_deref() == Some(c.id.as_str()) && self.shown(n))
+                };
+                let fold = set.classes.len() > FOLD_CLASSES && !self.all_classes;
+                let hidden = if fold { set.classes.iter().filter(|c| !used(c)).count() } else { 0 };
+                let rows: Vec<&notes::Class> = set.classes.iter().filter(|c| !fold || used(c)).collect();
+                for c in rows {
                     let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
                     let (n, more) = (ready.get(&c.id).copied().unwrap_or(0), open.get(&c.id).copied().unwrap_or(0));
                     let done = n >= notes::MIN_PER_CLASS;
@@ -186,6 +193,15 @@ impl Notes {
                         if let Some(id) = sel {
                             self.assign(id, Some(c.id.clone()));
                         }
+                    }
+                }
+                if set.classes.len() > FOLD_CLASSES {
+                    let t = if fold { format!("+{hidden} more") } else { "Show fewer".into() };
+                    let (row, resp) = ui.allocate_exact_size(vec2(PANEL_W, 24.0), Sense::click());
+                    let c = if resp.hovered() { TEXT } else { DIM };
+                    ui.painter().text(pos2(row.left() + PAD + 8.0, row.center().y), Align2::LEFT_CENTER, t, FontId::proportional(11.5), c);
+                    if resp.on_hover_text(if fold { "Classes with no labels or suggestions yet" } else { "Hide classes with no labels or suggestions" }).clicked() {
+                        self.all_classes = !self.all_classes;
                     }
                 }
             }
