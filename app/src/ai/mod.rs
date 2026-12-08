@@ -334,9 +334,9 @@ impl Studio {
     pub fn follow(&mut self, ctx: &egui::Context, project: Option<&str>, min: f32, folder: &[PathBuf]) {
         if self.asked.as_deref() != project {
             self.asked = project.map(str::to_owned);
-            if self.project.as_deref() != project {
-                self.reload(ctx);
-            }
+            // Full refresh (tools, models, training sets), not just the project: the panel's
+            // Train / Find buttons need them before the Studio was ever opened.
+            self.refresh(ctx);
         }
         if self.index.min != min || self.folder != folder {
             (self.index.min, self.folder) = (min, folder.to_vec());
