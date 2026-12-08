@@ -126,13 +126,13 @@ impl Notes {
         }
     }
 
-    /// Classes: the project's classes (dot, name, key, count in this image, ready = labels in done
+    /// Classes: the project's classes (dot, name, key, count in this image, labels in done
     /// images / 100, thin bar), then the built-in "Note" (plain notes, never trained on), dimmed.
     /// Click = class of the next box (and of the selected box).
     fn classes_ui(&mut self, ui: &mut Ui, counts: Option<&Counts>) {
         let set = self.set.clone();
         let bar = section(ui, "Classes");
-        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this image · ready / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
+        ui.painter().text(pos2(bar.right() - PAD, bar.center().y), Align2::RIGHT_CENTER, format!("this image · done / {}", notes::MIN_PER_CLASS), FontId::proportional(10.5), DIM);
         let cur = self.cur_class();
         let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
         match (&set, counts) {
@@ -176,7 +176,7 @@ impl Notes {
                     }
                     let key = c.key.map(|k| format!(" · key {k}")).unwrap_or_default();
                     let more = if more > 0 { format!("\n+{more} in images not done yet") } else { String::new() };
-                    if resp.on_hover_text(format!("{n} / {} ready: labels in done images{more}\n{here} in this image{key}", notes::MIN_PER_CLASS)).clicked() {
+                    if resp.on_hover_text(format!("{n} / {} labels in images marked done (needed to train){more}\n{here} in this image{key}", notes::MIN_PER_CLASS)).clicked() {
                         self.choose(Some(c.id.clone()));
                         if let Some(id) = sel {
                             self.assign(id, Some(c.id.clone()));

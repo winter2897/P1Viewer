@@ -494,7 +494,8 @@ impl Studio {
         } else if self.set.is_none() || self.scanned.is_none() {
             Some("Counting images…".into())
         } else if self.ready().is_empty() {
-            Some(format!("No class has {MIN_PER_CLASS} labels in done images yet"))
+            // the same words as the Train card and the Annotate panel (how many are still missing)
+            Some(status::label_hint(self.set.as_ref().map_or(&[], |s| s.classes.as_slice()), &self.health).0)
         } else if self.health.more > 0 {
             Some(format!("Mark {} done first", plural(self.health.more, "more image")))
         } else {
