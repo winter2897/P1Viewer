@@ -155,7 +155,7 @@ impl Notes {
         let (mut changed, mut del, mut key) = (false, None, None);
         let last = set.classes.len().wrapping_sub(1);
         if set.classes.is_empty() {
-            hint(ui, "No classes yet. Add the defect types this customer wants found.", PAD);
+            hint(ui, "No classes yet. Add what this project should detect.", PAD);
         }
         let tip = format!("Shortcut key: 0–9 or a letter (not {})", RESERVED.chars().map(String::from).collect::<Vec<_>>().join(" "));
         for (i, c) in set.classes.iter_mut().enumerate() {

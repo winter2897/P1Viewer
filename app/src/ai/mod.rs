@@ -285,7 +285,7 @@ impl Studio {
         }
     }
 
-    /// Open the Find panel (✦, the Annotate bar's "Find defects…" and its model line).
+    /// Open the Find panel (✦, the Annotate bar's "Detect…" and its model line).
     pub fn open_find(&mut self, ctx: &egui::Context) {
         self.show_page(ctx, Page::Find);
         self.events.push(Event::FindOpened);
@@ -364,14 +364,14 @@ impl Studio {
     }
 
     /// The panel's dim model line: "model of 7 Dec 2026, 09:10 · quality 61 / 100 (fair)";
-    /// "Model can't be opened: see Find defects (A)" when its meta is unreadable; None = no model.
+    /// "Model can't be opened: see Detect (A)" when its meta is unreadable; None = no model.
     pub fn model_line(&self) -> Option<String> {
         let path = self.active_model()?;
         let row = self.models.iter().find(|m| &m.path == path)?;
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         Some(match &row.meta {
             Ok(m) => format!("model of {} · quality {}", view::pretty(&name), quality(m.metrics.map50)),
-            Err(_) => "Model can't be opened: see Find defects (A)".into(),
+            Err(_) => "Model can't be opened: see Detect (A)".into(),
         })
     }
 
@@ -615,7 +615,7 @@ impl Studio {
     /// Why `suggest` / `find` can't run now.
     fn detect_blocked(&self) -> Option<&'static str> {
         if self.running(J::Detect).is_some() {
-            Some("Already finding defects")
+            Some("Already detecting")
         } else if self.active_model().is_none() {
             Some("No trained model yet")
         } else {
@@ -705,7 +705,7 @@ fn quality(map50: f32) -> String {
 }
 
 /// Hover text wherever a quality is shown.
-const QUALITY_TIP: &str = "Quality = mAP50 × 100, measured on the images kept aside to test the model. It is high when the model finds the defects with well-placed boxes and few false alarms. It is not the share of defects found. Higher is better.";
+const QUALITY_TIP: &str = "Quality = mAP50 × 100, measured on the images kept aside to test the model. It is high when the model finds the objects with well-placed boxes and few false alarms. It is not the share of objects found. Higher is better.";
 
 /// The Train card after a run: "Model ready · quality 61 / 100 (fair)" and, with several
 /// classes, "Weakest: Rust 40: label more of it."

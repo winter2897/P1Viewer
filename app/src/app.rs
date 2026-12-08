@@ -1054,7 +1054,7 @@ impl App {
                     if tool(ui, ph::BOUNDING_BOX, self.notes.label, "Annotate (N): drag a box to add a label, click to add a note").clicked() {
                         self.set_label(!self.notes.label);
                     }
-                    if tool(ui, ph::SPARKLE, self.ai.find_open(), "Find defects (A): pick a model and run it on this image or folder").clicked() {
+                    if tool(ui, ph::SPARKLE, self.ai.find_open(), "Detect (A): pick a model and run it on this image or folder").clicked() {
                         self.ai.toggle(&ctx);
                     }
                 });

@@ -273,7 +273,7 @@ impl Notes {
             let action = ptr.and_then(|p| self.actions.iter().find(|a| a.1.contains(p) || a.2.contains(p)).map(|a| a.1.contains(p)));
             let text = match action {
                 Some(true) => "Accept as a label · Enter".to_string(),
-                Some(false) => format!("Reject: not a defect · {del}"),
+                Some(false) => format!("Reject: wrong detection · {del}"),
                 None => self.list.iter().find(|n| n.id == id).map(|n| n.text.trim().to_string()).unwrap_or_default(),
             };
             if !text.is_empty() && (action.is_some() || self.edit.as_ref().is_none_or(|e| e.id != id)) {

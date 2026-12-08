@@ -333,8 +333,8 @@ impl App {
         if let Some(f) = pick.filter(|&f| scanned && counts[f as usize] == 0 && f != Filter::All) {
             pick = None;
             self.toast(match f {
-                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in Annotate, or import one in Find defects (A).",
-                Filter::Suggest => "No suggestions yet: press Find defects in Annotate (N).",
+                Filter::Suggest if self.ai.model().is_none() => "No suggestions: no model yet. Train one in Annotate, or import one in Detect (A).",
+                Filter::Suggest => "No suggestions yet: press Detect in Annotate (N).",
                 Filter::ToDo => "Every image here is done.",
                 _ => "No image is done yet: press D when an image is finished.",
             });
@@ -422,11 +422,11 @@ mod tests {
     fn done_toast_news() {
         use crate::ai::{Action, Status};
         let st = |s: &str, action| Status { sentence: s.into(), action, ..Default::default() };
-        let find = st("Model ready: find defects in the 3 images not done here (≈ 1 min).", Action::Find);
+        let find = st("Model ready: detect in the 3 images not done here (≈ 1 min).", Action::Find);
         assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Ready to train Rust.", Action::Train)));
         assert!(super::worth_saying(&st("Mark 5 more images done to train.", Action::None), &st("Mark 4 more images done to train.", Action::None)));
         assert!(super::worth_saying(&find, &st("Every image here is done. Open the next flight.", Action::None)));
-        assert!(!super::worth_saying(&find, &st("Model ready: find defects in the 2 images not done here (≈ 1 min).", Action::Find)));
+        assert!(!super::worth_saying(&find, &st("Model ready: detect in the 2 images not done here (≈ 1 min).", Action::Find)));
         assert!(!super::worth_saying(&find, &Status { progress: Some(0.1), ..st("Training… round 1 of 50.", Action::Stop) }));
     }
 }

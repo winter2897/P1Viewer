@@ -421,7 +421,7 @@ fn bar_button_per_action() {
     let b = super::panel::bar_button;
     assert_eq!((b(&A::NewProject, false), b(&A::AddClasses, false)), (Some("New project…"), Some("Add classes")));
     assert_eq!((b(&A::InstallAndTrain, false), b(&A::Train, false), b(&A::TrainAgain, false)), (Some("Train…"), Some("Train…"), Some("Train again…")));
-    assert_eq!(b(&A::Find, false), Some("Find defects…")); // opens the Find panel
+    assert_eq!(b(&A::Find, false), Some("Detect…")); // opens the Find panel
     assert_eq!((b(&A::Stop, false), b(&A::Stop, true)), (Some("Show"), Some("Stop"))); // training / finding
     assert_eq!((b(&A::None, false), b(&A::InstallTools, false), b(&A::ShowImage("x".into()), false)), (None, None, None));
 }

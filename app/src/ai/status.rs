@@ -32,7 +32,7 @@ pub struct Status {
 /// | `InstallAndTrain` | Train…                | Install tools & train                    |
 /// | `Train`           | Train…                | Train                                    |
 /// | `TrainAgain`      | Train again…          | Train                                    |
-/// | `Find`            | Find defects          | none                                     |
+/// | `Find`            | Detect…               | none                                     |
 /// | `Stop`            | Show (training) / Stop (finding) | progress + Stop               |
 /// | `None`            | none                  | none                                     |
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,9 +99,9 @@ pub(super) struct Facts<'a> {
     pub here: Option<Here>,
 }
 
-const NO_PROJECT: &str = "Create a project with the defect classes to find.";
-const ADD_CLASSES: &str = "Add the defect classes to label.";
-const IMPORT: &str = "Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A).";
+const NO_PROJECT: &str = "Create a project with the classes to detect.";
+const ADD_CLASSES: &str = "Add the classes to label.";
+const IMPORT: &str = "Export a training set to train on another computer (Advanced, below), then import its model in Detect (A).";
 const TIGHT: &str = "This computer has little memory for training: use Nano or Small and batch 1 (Advanced).";
 const SLOW: &str = "Slow on this computer: try This image only, or a smaller model (Nano / Small).";
 /// Find's estimate above this says `SLOW`.
@@ -119,7 +119,7 @@ pub(super) fn status(f: &Facts) -> Status {
     }
     if let Some((p, left)) = f.finding {
         let left = left.map_or(String::new(), |s| format!(" · ≈ {} left", duration(s)));
-        return Status { progress: Some(p), ..say(format!("Finding defects… {:.0}%{left}", p * 100.0), Action::Stop) };
+        return Status { progress: Some(p), ..say(format!("Detecting… {:.0}%{left}", p * 100.0), Action::Stop) };
     }
     if f.classes.is_empty() {
         return say(ADD_CLASSES.into(), Action::AddClasses);
@@ -179,8 +179,8 @@ pub(super) fn status(f: &Facts) -> Status {
             };
             let st = match f.here {
                 Some(h) if h.todo == 0 => say("Every image here is done. Open the next flight.".into(), Action::None),
-                Some(h) => say(format!("Model ready: find defects in the {} not done here (≈ {}).", plural(h.todo, "image"), duration(h.secs)), Action::Find),
-                None => say("Model ready: find defects in the images not done here.".into(), Action::Find),
+                Some(h) => say(format!("Model ready: detect in the {} not done here (≈ {}).", plural(h.todo, "image"), duration(h.secs)), Action::Find),
+                None => say("Model ready: detect in the images not done here.".into(), Action::Find),
             };
             Status { extra, ..st }
         }
@@ -367,7 +367,7 @@ mod tests {
         }
         // No project / no classes / counting
         assert_eq!(row(status(&Facts { project: false, ..facts(&classes, &h, &img) })), (NO_PROJECT.into(), A::NewProject));
-        assert_eq!(row(status(&Facts { classes: &[], ..facts(&classes, &h, &img) })), ("Add the defect classes to label.".into(), A::AddClasses));
+        assert_eq!(row(status(&Facts { classes: &[], ..facts(&classes, &h, &img) })), ("Add the classes to label.".into(), A::AddClasses));
         assert_eq!(row(status(&Facts { counting: true, ..facts(&classes, &h, &img) })), ("Counting images…".into(), A::None));
         // Labelling (tools missing: install while you label)
         h.done.insert("rust".into(), 20);
@@ -394,20 +394,20 @@ mod tests {
         // Below the training minimum (installed or not): no Install, no Train; export the set, import the model
         let why = "it has 8 GB of memory, training needs 16 GB";
         let s = ready(Tools::Unsupported(why));
-        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer (Advanced, below), then import its model in Find defects (A)."), A::None));
+        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("Export a training set to train on another computer (Advanced, below), then import its model in Detect (A)."), A::None));
         // Just above it: the Nano / Small hint, after the install note
         assert_eq!(status(&Facts { tight: true, ready: vec!["Rust".into()], ..facts(&classes, &h, &img) }).extra.as_deref(), Some("This computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         assert!(status(&Facts { tight: true, ready: vec!["Rust".into()], tools: Tools::Missing, ..facts(&classes, &h, &img) }).extra.unwrap().ends_with("\nThis computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         // Training / finding
         let s = status(&Facts { training: Some((0.24, 12, 50)), ..facts(&classes, &h, &img) });
         assert_eq!((s.sentence.as_str(), s.action, s.progress), ("Training… round 12 of 50.", A::Stop, Some(0.24)));
-        assert_eq!(row(status(&Facts { finding: Some((0.4, None)), ..facts(&classes, &h, &img) })), ("Finding defects… 40%".into(), A::Stop));
-        assert_eq!(status(&Facts { finding: Some((0.4, Some(290.0))), ..facts(&classes, &h, &img) }).sentence, "Finding defects… 40% · ≈ 5 min left");
+        assert_eq!(row(status(&Facts { finding: Some((0.4, None)), ..facts(&classes, &h, &img) })), ("Detecting… 40%".into(), A::Stop));
+        assert_eq!(status(&Facts { finding: Some((0.4, Some(290.0))), ..facts(&classes, &h, &img) }).sentence, "Detecting… 40% · ≈ 5 min left");
         // Model, nothing new / enough new / folder all done
         let model = |since, here| status(&Facts { ready: vec!["Rust".into()], since: Some(since), here, ..facts(&classes, &h, &img) });
         let here = Some(Here { todo: 312, secs: 780.0 });
-        assert_eq!(row(model(Since::default(), here)), ("Model ready: find defects in the 312 images not done here (≈ 13 min).".into(), A::Find));
-        assert_eq!(row(model(Since::default(), None)), ("Model ready: find defects in the images not done here.".into(), A::Find));
+        assert_eq!(row(model(Since::default(), here)), ("Model ready: detect in the 312 images not done here (≈ 13 min).".into(), A::Find));
+        assert_eq!(row(model(Since::default(), None)), ("Model ready: detect in the images not done here.".into(), A::Find));
         assert_eq!(model(Since { labels: 400, new: 3, ..Default::default() }, here).extra.as_deref(), Some("3 new labels since your model."));
         assert_eq!(row(model(Since { labels: 200, new: 48, ..Default::default() }, here)), ("48 new labels since your model.".into(), A::TrainAgain));
         assert_eq!(row(model(Since { labels: 400, images: 100, new_images: 20, ..Default::default() }, here)), ("20 new done images since your model.".into(), A::TrainAgain));
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!((s.action, s.extra.as_deref()), (A::Find, Some("48 new labels since your model.")));
         // Find over ~2 h: a quiet hint, Find stays
         let s = model(Since { labels: 400, new: 3, ..Default::default() }, Some(Here { todo: 4000, secs: 9620.0 }));
-        assert_eq!((s.sentence.as_str(), s.action), ("Model ready: find defects in the 4000 images not done here (≈ 2 h 41 min).", A::Find));
+        assert_eq!((s.sentence.as_str(), s.action), ("Model ready: detect in the 4000 images not done here (≈ 2 h 41 min).", A::Find));
         assert_eq!(s.extra.as_deref(), Some("3 new labels since your model.\nSlow on this computer: try This image only, or a smaller model (Nano / Small)."));
         assert_eq!(model(Since::default(), Some(Here { todo: 4000, secs: 9620.0 })).extra.as_deref(), Some(SLOW));
         assert_eq!(duration(40.2), "41 s");
@@ -447,7 +447,7 @@ mod tests {
     fn label_hints() {
         let c = |id: &str| notes::Class { id: id.into(), name: id.into(), color: [0; 4], key: None };
         let mut h = Health::default();
-        assert_eq!(label_hint(&[], &h).0, "Add the defect classes to label.");
+        assert_eq!(label_hint(&[], &h).0, "Add the classes to label.");
         h.done.insert("rust".into(), 20);
         assert_eq!(label_hint(&[c("nest"), c("rust")], &h).0, "Label 30 more rust to train.");
         assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 50 more nest to train."); // a tie: the first class, not the one just added

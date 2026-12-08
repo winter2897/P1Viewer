@@ -211,7 +211,7 @@ impl Studio {
                     match r {
                         Ok(s) if n > 1 => self.events.push(Event::Toast(s)),
                         // one image: its suggestions show in the panel; finding none must still say so
-                        Ok(s) if s.starts_with("Found 0 ") => self.events.push(Event::Toast(s.replacen("Found 0 possible defects in 1 image", "No defects found in this image", 1))),
+                        Ok(s) if s.starts_with("Found 0 ") => self.events.push(Event::Toast(s.replacen("Found 0 possible detections in 1 image", "Nothing detected in this image", 1))),
                         Ok(_) => {}
                         Err(e) => self.events.push(Event::Toast(e)),
                     }
@@ -575,7 +575,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
             mp = img.width as f32 * img.height as f32 / 1e6;
             let t2 = tx.clone();
             let name2 = name.clone();
-            m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: finding defects")), cancel).map_err(|e| e.to_string())
+            m.detect(&img, keep_min(show), &move |p| t2.progress((i as f32 + p) / n, format!("{name2}: detecting")), cancel).map_err(|e| e.to_string())
         });
         match dets {
             Ok(dets) => {
@@ -595,7 +595,7 @@ fn run_detect(tx: &Tx, cancel: &AtomicBool, model: &Path, files: &[PathBuf], sho
     }
     let skipped = if failed > 0 { format!(", {failed} images couldn't be read") } else { String::new() };
     let below = if hidden > 0 { format!(" (+{hidden} below {:.0} % confidence)", show * 100.0) } else { String::new() };
-    Ok(format!("Found {total} possible defect{} in {} image{}{below}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
+    Ok(format!("Found {total} possible detection{} in {} image{}{below}{skipped}", if total == 1 { "" } else { "s" }, files.len(), if files.len() == 1 { "" } else { "s" }))
 }
 
 /// Replace the image's `Suggested` notes with `dets`; Manual and Rejected notes stay. A detection

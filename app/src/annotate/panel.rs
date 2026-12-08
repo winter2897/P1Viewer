@@ -141,7 +141,7 @@ impl Notes {
         let cur = self.cur_class();
         let sel = self.sel.filter(|id| self.list.iter().any(|n| n.id == *id && n.kind == Kind::Rect && score(n).is_none()));
         match (&set, counts) {
-            (Some(s), _) if s.classes.is_empty() => hint(ui, "No classes yet: add the defect types to label.", PAD),
+            (Some(s), _) if s.classes.is_empty() => hint(ui, "No classes yet: add the classes to label.", PAD),
             (Some(set), Some([ready, open])) => {
                 for c in &set.classes {
                     let here = self.list.iter().filter(|n| n.is_label() && n.class.as_deref() == Some(c.id.as_str())).count();
@@ -284,7 +284,7 @@ impl Notes {
             if split {
                 let (main, caret) = split_pill(ui, br, b);
                 let mut find = false;
-                on_top(egui::Popup::menu(&caret).show(|ui| find = ui.button("Find defects…").on_hover_text("With the model you have now").clicked()));
+                on_top(egui::Popup::menu(&caret).show(|ui| find = ui.button("Detect…").on_hover_text("With the model you have now").clicked()));
                 if main.clicked() {
                     ai.open_train(&ctx);
                 } else if find {
@@ -306,7 +306,7 @@ impl Notes {
             let mut job = egui::text::LayoutJob::simple_singleline(ai.model_line().unwrap_or_else(|| "no model yet".into()), FontId::proportional(11.0), col);
             job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 2.0 * PAD);
             ui.painter().galley(pos2(r.left() + PAD, r.top()), ui.painter().layout_job(job), col);
-            if resp.on_hover_text("Models and Find defects (A)").clicked() {
+            if resp.on_hover_text("Models and Detect (A)").clicked() {
                 ai.open_find(&ctx);
             }
         }
@@ -471,7 +471,7 @@ pub(super) fn bar_button(a: &crate::ai::Action, finding: bool) -> Option<&'stati
         A::AddClasses => "Add classes",
         A::Train | A::InstallAndTrain => "Train…",
         A::TrainAgain => "Train again…",
-        A::Find => "Find defects…",
+        A::Find => "Detect…",
         A::Stop if finding => "Stop",
         A::Stop => "Show",
         A::None | A::ShowImage(_) | A::InstallTools => return None,
@@ -479,7 +479,7 @@ pub(super) fn bar_button(a: &crate::ai::Action, finding: bool) -> Option<&'stati
 }
 
 /// Hover reason on rename / delete while `Studio::busy`.
-const BUSY: &str = "Wait for training or Find defects to finish";
+const BUSY: &str = "Wait for training or Detect to finish";
 
 /// `pill` in blue with a ▾ part on the right (a split button): (main, caret) responses.
 fn split_pill(ui: &mut Ui, r: Rect, t: &str) -> (egui::Response, egui::Response) {

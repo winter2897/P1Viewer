@@ -139,7 +139,7 @@ impl Studio {
                 let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 let p = ui.painter();
                 p.text(pos2(hr.left() + 8.0, hr.center().y), Align2::CENTER_CENTER, ph::SPARKLE, FontId::proportional(15.0), BLUE);
-                let title = self.project.as_ref().map_or("Find defects".to_string(), |p| format!("Find defects · {p}"));
+                let title = self.project.as_ref().map_or("Detect".to_string(), |p| format!("Detect · {p}"));
                 ui::text(p, pos2(hr.left() + 22.0, hr.center().y), Align2::LEFT_CENTER, &title, semibold(13.0), Color32::WHITE, hr.width() - 56.0);
                 if ui::icon_button(ui, Rect::from_center_size(pos2(hr.right() - 10.0, hr.center().y), vec2(24.0, 24.0)), ph::X, "Close (A)").clicked() {
                     self.open = false;
@@ -179,12 +179,12 @@ impl Studio {
         }
         // where to run it
         let todo: Vec<PathBuf> = folder.iter().filter(|f| !self.index.get(f).is_some_and(|s| s.done)).cloned().collect();
-        ui::heading(ui, "Find in", |_| {});
+        ui::heading(ui, "Run on", |_| {});
         let finding = self.running(J::Detect).map(|j| j.progress);
         ui::group(ui, |ui| {
             ui.add_enabled_ui(finding.is_none(), |ui| {
                 let all = format!("This folder's {} not done yet  ·  ≈ {}", plural(todo.len(), "image"), status::duration(self.find_secs(todo.len())));
-                ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("Images marked done keep their labels: Find leaves them alone");
+                ui.radio_value(&mut self.one_image, false, RichText::new(all).size(12.0).color(TEXT)).on_hover_text("Images marked done keep their labels: Detect leaves them alone");
                 ui.radio_value(&mut self.one_image, true, RichText::new("This image only").size(12.0).color(TEXT));
             });
             // the Annotate list's slider: the value lives in the project, the viewer saves it (Event::MinScore)
@@ -196,7 +196,7 @@ impl Studio {
         });
         ui.add_space(2.0);
         if let Some(p) = finding {
-            // "Finding defects… 54 % · ≈ 3 min left", the same sentence the Annotate bar shows
+            // "Detecting… 54 % · ≈ 3 min left", the same sentence the Annotate bar shows
             let st = self.state();
             if progress(ui, &st.sentence, p, "Stop") {
                 self.cancel(J::Detect);
@@ -206,7 +206,7 @@ impl Studio {
         }
         let files = if self.one_image { cur.map(|c| vec![c.to_path_buf()]).unwrap_or_default() } else { todo };
         let blocked = if files.is_empty() { Some(if self.one_image { "Open an image first" } else { "No images left to check in this folder" }) } else { None };
-        if ui::big_button(ui, ph::SPARKLE, "Find defects", blocked) {
+        if ui::big_button(ui, ph::SPARKLE, "Detect", blocked) {
             let r = if self.one_image { self.suggest(ui.ctx(), &files[0]) } else { self.find(ui.ctx(), files) };
             if let Err(e) = r {
                 self.find_end = Some(Err(format!("{e}.")));
@@ -817,7 +817,7 @@ impl Studio {
         let (title, body) = if p == train::env_dir() {
             (
                 format!("Remove the training tools ({})?", size(self.env_bytes.unwrap_or(0))),
-                format!("They go to the {TRASH}. Projects, labels, training sets and models stay, and Find keeps working. Training needs them installed again (≈ 1 GB download)."),
+                format!("They go to the {TRASH}. Projects, labels, training sets and models stay, and Detect keeps working. Training needs them installed again (≈ 1 GB download)."),
             )
         } else if p.is_dir() {
             (format!("Delete training set “{}”?", pretty(&name_of(&p))), format!("It goes to the {TRASH}. Models trained from it keep working."))
