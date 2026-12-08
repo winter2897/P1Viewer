@@ -1,0 +1,13 @@
+[package]
+name = "arw"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+iiq.workspace = true # Image / Error / Cfa + the develop pipeline
+memmap2.workspace = true
+rayon.workspace = true
+image.workspace = true # embedded JPEG preview
+
+[dev-dependencies]
+rawler = "0.8" # parity check of the raw CFA values only (tests::rawler_parity)

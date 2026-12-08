@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/iiq", "crates/pipeline", "crates/notes", "crates/dataset", "crates/detect", "crates/train", "app"]
+members = ["crates/iiq", "crates/arw", "crates/pipeline", "crates/notes", "crates/dataset", "crates/detect", "crates/train", "app"]
 
 # Shared versions: members use `x.workspace = true` so egui/wgpu never diverge.
 [workspace.dependencies]

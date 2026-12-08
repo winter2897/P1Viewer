@@ -94,7 +94,8 @@ pub fn read_preview(path: impl AsRef<Path>) -> Result<Image> {
     Iiq::open(path.as_ref())?.preview()
 }
 
-mod develop;
+pub mod develop; // pub: arw crate develops its CFA through the same pipeline
+pub use raw::Cfa;
 mod raw;
 
 /// Full-resolution RAW of the active area: calibrated, as-shot WB, RCD demosaic,
