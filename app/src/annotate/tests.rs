@@ -385,6 +385,14 @@ fn add_class_types_its_name_and_enter_only_commits() {
     r.frame_ui(vec![Event::Text("Nest".into())], ui); // the name lost focus: typed nowhere
     let names: Vec<String> = r.notes.set.as_ref().unwrap().classes.iter().map(|c| c.name.clone()).collect();
     assert_eq!(names, ["Rust"]); // Enter never leaves an empty "New class" behind
+    // a name left blank gets a placeholder
+    r.notes.set.as_mut().unwrap().classes[0].name.clear();
+    r.notes.focus_class = true;
+    r.frame_ui(vec![], ui);
+    r.frame_ui(vec![], ui);
+    r.frame_ui(vec![enter(true)], ui);
+    r.frame_ui(vec![enter(false)], ui);
+    assert_eq!(r.notes.set.as_ref().unwrap().classes[0].name, "Unnamed class");
     let _ = std::fs::remove_file(notes::project_path("rig-addclass"));
 }
 

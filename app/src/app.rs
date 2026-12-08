@@ -1428,8 +1428,11 @@ impl eframe::App for App {
         if let Some(t0) = self.slideshow {
             let now = ctx.input(|i| i.time);
             if now - t0 >= SLIDE_SECS {
-                let i = if self.idx + 1 >= self.files.len() { 0 } else { self.idx + 1 };
-                self.go(i);
+                // through the images the Annotate filter shows, like the arrows and the filmstrip
+                let vis = self.visible();
+                if let Some(i) = vis.iter().copied().find(|&i| i > self.idx).or(vis.first().copied()) {
+                    self.go(i);
+                }
                 self.slideshow = Some(now);
             }
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(SLIDE_SECS - (now - self.slideshow.unwrap_or(now)).min(SLIDE_SECS)));

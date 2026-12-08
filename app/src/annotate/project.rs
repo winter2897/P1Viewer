@@ -186,6 +186,11 @@ impl Notes {
             ui.painter().rect_filled(name, 6.0, Color32::from_black_alpha(60));
             let te = ui.put(name, egui::TextEdit::singleline(&mut c.name).frame(egui::Frame::NONE).margin(egui::Margin::symmetric(8, 4)).align(Align2::LEFT_CENTER).font(FontId::proportional(12.0)));
             changed |= te.changed();
+            if te.lost_focus() && c.name.trim().is_empty() {
+                // a blank name reads as a bug everywhere it is shown ("Label 50 more  to train")
+                c.name = "Unnamed class".into();
+                changed = true;
+            }
             if i == last && std::mem::take(&mut self.focus_class) {
                 // just added: typing replaces "New class"
                 let mut st = egui::text_edit::TextEditState::load(ui.ctx(), te.id).unwrap_or_default();
