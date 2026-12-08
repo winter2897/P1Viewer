@@ -312,7 +312,8 @@ impl App {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (f, n) in Filter::ALL.into_iter().zip(counts) {
             let t = if scanned { format!("{}  {n}", f.label()) } else { f.label() };
-            if ui.add(egui::Button::selectable(self.flow.filter == f, egui::RichText::new(t).size(11.5)).corner_radius(6)).clicked() {
+            // framed when off too: they read as buttons (the way back to All)
+            if ui.add(egui::Button::selectable(self.flow.filter == f, egui::RichText::new(t).size(11.5)).frame_when_inactive(true).corner_radius(6)).clicked() {
                 pick = Some(f);
             }
         }

@@ -211,6 +211,7 @@ impl Studio {
         let files = if self.one_image { cur.map(|c| vec![c.to_path_buf()]).unwrap_or_default() } else { todo };
         let blocked = if files.is_empty() { Some(if self.one_image { "Open an image first" } else { "No images left to check in this folder" }) } else { None };
         if ui::big_button(ui, ph::SPARKLE, "Detect", blocked) {
+            self.ran_folder = !self.one_image;
             let r = if self.one_image { self.suggest(ui.ctx(), &files[0]) } else { self.find(ui.ctx(), files) };
             if let Err(e) = r {
                 self.find_end = Some(Err(format!("{e}.")));
@@ -221,7 +222,7 @@ impl Studio {
                 ui::note(ui, ph::CHECK_CIRCLE, &s, GREEN);
                 // ponytail: count via the message, it's ours (`run_detect`)
                 if !s.starts_with("Found 0 ") && ui::button(ui, ph::CHECKS, "Review", Kind::Primary, None) {
-                    self.events.push(Event::Review);
+                    self.events.push(Event::Review(self.ran_folder));
                 }
             }
             Some(Err(e)) => ui::note(ui, ph::X_CIRCLE, &e, RED),

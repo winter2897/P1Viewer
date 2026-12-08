@@ -104,8 +104,8 @@ pub enum Event {
     Touched(PathBuf),
     /// The Find panel opened: it takes the Annotate panel's place.
     FindOpened,
-    /// The Find panel's "Review": Annotate on, the Suggestions filter.
-    Review,
+    /// The Detect panel's "Review": Annotate on; true (a folder run) = the Suggestions filter too.
+    Review(bool),
     /// A dataset import opened this project: the Annotate panel follows.
     OpenProject(String),
     /// An "Open Annotate" button: turn Annotate on.
@@ -129,6 +129,8 @@ pub struct Studio {
     page: Page,
     /// Find's scope: the open image only, else the open folder's images not done yet.
     one_image: bool,
+    /// The last run was on the whole folder: its Review filters to the suggestions.
+    ran_folder: bool,
     /// The last Find's result line (or why it failed), shown under the Find button.
     find_end: Option<Result<String, String>>,
     /// For app.rs, in the order they happened (`drain`).
@@ -207,6 +209,7 @@ impl Studio {
             open: false,
             page: Page::Find,
             one_image: false,
+            ran_folder: false,
             find_end: None,
             events: Vec::new(),
             p,

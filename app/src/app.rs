@@ -1490,9 +1490,10 @@ impl eframe::App for App {
                 Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
                 Event::FindOpened => self.set_label(false), // the Find panel sits where the Annotate panel does
-                Event::Review => {
-                    self.set_label(true); // closes the Find panel
-                    self.flow.filter = Filter::Suggest; // the view stays put: the user picks what to zoom to
+                Event::Review(folder) => {
+                    self.set_label(true); // closes the Detect panel; the view stays put: the user picks what to zoom to
+                    // one image: stay on the folder (a filter of one image hides the rest)
+                    self.flow.filter = if folder { Filter::Suggest } else { Filter::All };
                 }
                 Event::StartLabelling => {
                     self.set_label(true);
