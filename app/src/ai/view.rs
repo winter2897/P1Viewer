@@ -450,7 +450,14 @@ impl Studio {
             return;
         }
         let busy = self.running(J::Train).is_some();
-        self.settings(ui, busy);
+        let summary = self.hw.as_ref().map_or("Checking this computer…", |h| h.summary.as_str()).to_string();
+        ui::heading(ui, "Training", |ui| {
+            ui.label(RichText::new(summary).size(11.0).color(DIM)); // what `train::hardware` found
+        });
+        match self.hw.as_ref().and_then(|h| h.why.clone()) {
+            Some(why) => ui::note(ui, ph::INFO, &format!("This computer can't train: {why}. Import a model trained on another computer below."), DIM),
+            None => self.settings(ui, busy),
+        }
         if self.project.is_some() {
             self.versions_list(ui, busy);
             self.folders_list(ui, dir);
@@ -472,11 +479,10 @@ impl Studio {
         }
     }
 
-    /// Rounds, Model size, Tile, Batch, Start from (global, not per project).
+    /// Rounds, Model size, Tile, Batch, Start from (global, not per project), under `advanced`'s "Training" heading.
     fn settings(&mut self, ui: &mut Ui, busy: bool) {
         let tile = self.p.tile;
         let size = train::size_name(&self.p.arch).to_string();
-        ui::heading(ui, "Training", |_| {});
         ui::group(ui, |ui| {
             ui::narrow(ui, 460.0, |ui| {
                 let mut e = self.p.epochs as f32;
@@ -574,6 +580,7 @@ impl Studio {
             }
             ui.spacing_mut().item_spacing.y = 2.0;
             let (mut del, mut export, mut pick) = (None, None, None);
+            let cant = self.hw.as_ref().is_none_or(|h| h.why.is_some());
             for (i, v) in self.versions.iter().enumerate() {
                 let name = name_of(&v.path);
                 let models = self.models.iter().filter(|m| m.meta.as_ref().is_ok_and(|m| m.dataset["version"] == name.as_str())).count();
@@ -593,7 +600,8 @@ impl Studio {
                 let slot = Rect::from_min_max(pos2(exp.left() - 150.0, r.top()), pos2(exp.left() - 8.0, r.bottom()));
                 let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(egui::Layout::right_to_left(egui::Align::Center)));
                 let label = if chosen { "Undo" } else { "Train on this once" };
-                if ui::button(&mut c, "", label, Kind::Secondary, busy.then_some("Wait for training to finish")) {
+                let blocked = if busy { Some("Wait for training to finish") } else { cant.then_some("This computer can't train") };
+                if ui::button(&mut c, "", label, Kind::Secondary, blocked) {
                     pick = Some(v.path.clone());
                 }
                 let p = ui.painter();

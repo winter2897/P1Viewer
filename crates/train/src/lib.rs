@@ -230,6 +230,95 @@ fn cuda_version(smi: &str) -> Option<(u32, u32)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+/// Whether this computer can train (`hardware`). Finding defects, labelling and Import work on any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hardware {
+    /// Why it can't train, to follow "This computer can't train: " (None = it can).
+    pub why: Option<String>,
+    /// Above the minimum, below the recommendation: train Nano / Small at batch 1.
+    pub tight: bool,
+    /// What was detected: "Apple M4 Max · 64 GB", "NVIDIA GeForce RTX 3060 · 12 GB · CUDA 13.2".
+    pub summary: String,
+}
+
+/// Training minimum (GB): Mac unified memory, NVIDIA graphics memory; below the recommendation = `tight`.
+/// ponytail: estimates. Only measured on an M4 Max (Medium at 576 px, batch 2 ≈ 5 GB); the NVIDIA
+/// numbers are guesses from that. Retune after a run on a real 6 / 8 GB card.
+const MAC_GB: (u64, u64) = (16, 32);
+const VRAM_GB: (u64, u64) = (6, 8);
+/// CUDA 13 dropped GPUs older than Turing (RTX 20 / GTX 16 series).
+const CC_MIN: (u32, u32) = (7, 5);
+
+/// Checks the training minimum (a few ms: `sysctl` on a Mac, `nvidia-smi` elsewhere; no Python).
+/// Call it off the UI thread.
+pub fn hardware() -> Hardware {
+    let out = |c: &mut Command| c.output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let mut h = if cfg!(target_os = "macos") {
+        // without -n: "key: value" lines, and an Intel Mac just lacks the arm64 key
+        mac_hardware(&out(command("sysctl").args(["hw.optional.arm64", "hw.memsize", "machdep.cpu.brand_string"])).unwrap_or_default())
+    } else {
+        let query = out(command("nvidia-smi").args(["--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"]));
+        let header = out(&mut command("nvidia-smi"));
+        nvidia_hardware(query.as_deref(), header.as_deref())
+    };
+    if h.why.is_none() && UV_ASSET.0.is_empty() {
+        h.why = Some("training runs on macOS with Apple Silicon or on Windows x64".into()); // no uv build here: install_env can't run
+    }
+    h
+}
+
+/// `sysctl hw.optional.arm64 hw.memsize machdep.cpu.brand_string`.
+fn mac_hardware(sysctl: &str) -> Hardware {
+    let get = |k: &str| sysctl.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(':')).map(str::trim);
+    let arm = get("hw.optional.arm64") == Some("1");
+    let gb = get("hw.memsize").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >> 30;
+    let chip = get("machdep.cpu.brand_string").unwrap_or("Mac");
+    let why = if !arm {
+        Some("it needs a Mac with Apple Silicon (M1 or newer)".to_string())
+    } else if gb < MAC_GB.0 {
+        Some(format!("it has {gb} GB of memory, training needs {} GB", MAC_GB.0))
+    } else {
+        None
+    };
+    Hardware { tight: why.is_none() && gb < MAC_GB.1, why, summary: format!("{chip} · {gb} GB") }
+}
+
+/// `nvidia-smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits` and plain
+/// `nvidia-smi` (its header has the driver's CUDA version); None = no nvidia-smi or it failed.
+fn nvidia_hardware(query: Option<&str>, header: Option<&str>) -> Hardware {
+    let no = |why: &str, summary: String| Hardware { why: Some(why.into()), tight: false, summary };
+    let Some(header) = header else { return no("it needs an NVIDIA graphics card (RTX 20 / GTX 16 series or newer)", "no NVIDIA graphics card".into()) };
+    let cuda = cuda_version(header);
+    let cuda_s = cuda.map_or("CUDA ?".into(), |(a, b)| format!("CUDA {a}.{b}"));
+    // name, MiB, "7.5"; a driver too old for `compute_cap` fails the query: CUDA tells then
+    let gpus: Vec<_> = query
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let cc = f.get(2).and_then(|c| c.split_once('.')).and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)));
+            Some((*f.first().filter(|n| !n.is_empty())?, f.get(1)?.parse::<u64>().ok()?, cc))
+        })
+        .collect();
+    // ponytail: judge the best card (most memory); train.py lets torch pick, which on a
+    // two-card machine may be the other one. Pin CUDA_VISIBLE_DEVICES if that ever matters.
+    let old_driver = cuda.is_none_or(|v| v < CUDA_MIN);
+    let driver = format!("its NVIDIA driver is too old ({cuda_s}): update it to one with CUDA {}.{} or newer, then restart P1Viewer", CUDA_MIN.0, CUDA_MIN.1);
+    let Some(&(name, mib, cc)) = gpus.iter().max_by_key(|g| g.1) else { return no(&driver, format!("NVIDIA ? · {cuda_s}")) };
+    let gb = (mib + 512) / 1024; // a "6 GB" card reports a little under 6144 MiB on some drivers
+    let summary = format!("{name} · {gb} GB · {cuda_s}");
+    let why = if cc.is_some_and(|cc| cc < CC_MIN) {
+        Some(format!("its {name} is too old, training needs an RTX 20 / GTX 16 series card or newer"))
+    } else if gb < VRAM_GB.0 {
+        Some(format!("its {name} has {gb} GB of graphics memory, training needs {} GB", VRAM_GB.0))
+    } else if old_driver {
+        Some(driver)
+    } else {
+        None
+    };
+    Hardware { tight: why.is_none() && gb < VRAM_GB.1, why, summary }
+}
+
 pub struct Run {
     rx: Receiver<Event>,
     stdin: Mutex<Option<ChildStdin>>,

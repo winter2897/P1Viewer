@@ -59,8 +59,10 @@ pub struct Here {
 
 /// The training tools, as far as `status` cares.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Tools {
+pub(super) enum Tools<'a> {
     Checking,
+    /// This computer is below the training minimum (`train::Hardware::why`), installed or not.
+    Unsupported(&'a str),
     Missing,
     /// `then_train`: "Install tools & train" was clicked.
     Installing { then_train: bool },
@@ -79,7 +81,9 @@ pub(super) struct Facts<'a> {
     /// Training: (progress, round, rounds); round 0 = before the first round ends.
     pub training: Option<(f32, u32, u32)>,
     pub finding: Option<f32>,
-    pub tools: Tools,
+    pub tools: Tools<'a>,
+    /// Above the training minimum, below the recommendation, and Advanced isn't on Nano / Small at batch 1.
+    pub tight: bool,
     /// "Train on this once" chose this training set (its date).
     pub train_on: Option<String>,
     /// Why Advanced's "Start from" can't be used.
@@ -96,6 +100,11 @@ pub(super) struct Facts<'a> {
 
 const NO_PROJECT: &str = "Create a project with the defect classes to find.";
 const ADD_CLASSES: &str = "Add the defect classes to label.";
+const IMPORT: &str = "You can still find defects with a model trained on another computer (Import… in AI Studio's Advanced).";
+const TIGHT: &str = "This computer has little memory for training: use Nano or Small and batch 1 (Advanced).";
+const SLOW: &str = "Slow on this computer: try This image only, or a smaller model (Nano / Small).";
+/// Find's estimate above this says `SLOW`.
+const SLOW_SECS: f32 = 2.0 * 3600.0;
 
 /// The one rule behind every row of §3.3.
 pub(super) fn status(f: &Facts) -> Status {
@@ -120,6 +129,7 @@ pub(super) fn status(f: &Facts) -> Status {
     // the three that train: start point and tools may still block them
     let train = |s: String, again: bool| {
         let (action, extra) = match f.tools {
+            Tools::Unsupported(why) => return Status { extra: Some(IMPORT.into()), ..say(format!("This computer can't train: {why}."), Action::None) },
             _ if f.start_err.is_some() => return say(format!("Start from: {}", f.start_err.as_deref().unwrap_or_default()), Action::None),
             Tools::Checking => (Action::None, Some("Checking the training tools…".to_string())),
             Tools::Installing { then_train: true } => (Action::None, Some("Training starts when the training tools are installed.".into())),
@@ -127,12 +137,22 @@ pub(super) fn status(f: &Facts) -> Status {
             Tools::Missing => (Action::InstallAndTrain, Some(format!("The training tools install first ({}).", train::INSTALL_SIZE))),
             Tools::Ready => (if again { Action::TrainAgain } else { Action::Train }, None),
         };
+        let extra = match extra {
+            _ if !f.tight => extra,
+            Some(e) => Some(format!("{e}\n{TIGHT}")),
+            None => Some(TIGHT.into()),
+        };
         Status { extra, ..say(s, action) }
     };
     if let Some(v) = &f.train_on {
         return train(format!("Training set of {v} (chosen in Advanced)."), f.since.is_some());
     }
-    match decide(true, None, f.ready.clone(), f.health.more, f.since) {
+    let next = match decide(true, None, f.ready.clone(), f.health.more, f.since) {
+        // retraining can't happen here: the model in use keeps finding defects
+        NextStep::Retrain { .. } if matches!(f.tools, Tools::Unsupported(_)) => NextStep::Find,
+        n => n,
+    };
+    match next {
         NextStep::Label => match label_hint(f.classes, f.health) {
             (s, true) => say(s, show()),
             (s, false) => say(s, if f.tools == Tools::Missing { Action::InstallTools } else { Action::None }),
@@ -148,6 +168,11 @@ pub(super) fn status(f: &Facts) -> Status {
                 _ if f.up_to_date => Some("Up to date: your model already learned from these done images with these settings.".to_string()),
                 Some(s) if s.new > 0 => Some(format!("{} since your model.", plural(s.new, "new label"))),
                 _ => None,
+            };
+            let slow = f.here.is_some_and(|h| h.secs > SLOW_SECS).then_some(SLOW);
+            let extra = match (extra, slow) {
+                (Some(e), Some(s)) => Some(format!("{e}\n{s}")),
+                (e, s) => e.or(s.map(Into::into)),
             };
             let st = match f.here {
                 Some(h) if h.todo == 0 => say("Every image here is done. Open the next flight.".into(), Action::None),
@@ -311,7 +336,7 @@ mod tests {
         let img = PathBuf::from("/x/a.IIQ");
         let row = |s: Status| (s.sentence, s.action);
         fn facts<'a>(classes: &'a [notes::Class], health: &'a Health, img: &Path) -> Facts<'a> {
-            Facts { project: true, classes, health, counting: false, ready: vec![], training: None, finding: None, tools: Tools::Ready, train_on: None, start_err: None, since: None, up_to_date: false, show: Some(img.to_path_buf()), here: None }
+            Facts { project: true, classes, health, counting: false, ready: vec![], training: None, finding: None, tools: Tools::Ready, tight: false, train_on: None, start_err: None, since: None, up_to_date: false, show: Some(img.to_path_buf()), here: None }
         }
         // No project / no classes / counting
         assert_eq!(row(status(&Facts { project: false, ..facts(&classes, &h, &img) })), (NO_PROJECT.into(), A::NewProject));
@@ -321,6 +346,7 @@ mod tests {
         h.done.insert("rust".into(), 70);
         assert_eq!(row(status(&facts(&classes, &h, &img))), ("Label 30 more rust to train.".into(), A::None));
         assert_eq!(status(&Facts { tools: Tools::Missing, ..facts(&classes, &h, &img) }).action, A::InstallTools);
+        assert_eq!(row(status(&Facts { tools: Tools::Unsupported("x"), ..facts(&classes, &h, &img) })), ("Label 30 more rust to train.".into(), A::None)); // can't train here: no Install
         // Labels waiting
         h.open.insert("rust".into(), 32);
         assert_eq!(row(status(&facts(&classes, &h, &img))), ("Mark images done: 32 labels of rust wait in images not done yet.".into(), A::ShowImage(img.clone())));
@@ -337,6 +363,13 @@ mod tests {
         assert_eq!(ready(Tools::Installing { then_train: true }).extra.as_deref(), Some("Training starts when the training tools are installed."));
         assert_eq!(row(status(&Facts { ready: vec!["Rust".into()], start_err: Some("No model in use yet.".into()), ..facts(&classes, &h, &img) })), ("Start from: No model in use yet.".into(), A::None));
         assert_eq!(row(status(&Facts { train_on: Some("7 Dec, 09:10".into()), ..facts(&classes, &h, &img) })), ("Training set of 7 Dec, 09:10 (chosen in Advanced).".into(), A::Train));
+        // Below the training minimum (installed or not): no Install, no Train, Import instead
+        let why = "it has 8 GB of memory, training needs 16 GB";
+        let s = ready(Tools::Unsupported(why));
+        assert_eq!((s.sentence.as_str(), s.extra.as_deref(), s.action), ("This computer can't train: it has 8 GB of memory, training needs 16 GB.", Some("You can still find defects with a model trained on another computer (Import… in AI Studio's Advanced)."), A::None));
+        // Just above it: the Nano / Small hint, after the install note
+        assert_eq!(status(&Facts { tight: true, ready: vec!["Rust".into()], ..facts(&classes, &h, &img) }).extra.as_deref(), Some("This computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
+        assert!(status(&Facts { tight: true, ready: vec!["Rust".into()], tools: Tools::Missing, ..facts(&classes, &h, &img) }).extra.unwrap().ends_with("\nThis computer has little memory for training: use Nano or Small and batch 1 (Advanced)."));
         // Training / finding
         let s = status(&Facts { training: Some((0.24, 12, 50)), ..facts(&classes, &h, &img) });
         assert_eq!((s.sentence.as_str(), s.action, s.progress), ("Training… round 12 of 50.", A::Stop, Some(0.24)));
@@ -350,6 +383,14 @@ mod tests {
         assert_eq!(row(model(Since { labels: 200, new: 48, ..Default::default() }, here)), ("48 new labels since your model.".into(), A::TrainAgain));
         assert_eq!(row(model(Since { labels: 400, images: 100, new_images: 20, ..Default::default() }, here)), ("20 new done images since your model.".into(), A::TrainAgain));
         assert_eq!(row(model(Since::default(), Some(Here { todo: 0, secs: 20.0 }))), ("Every image here is done. Open the next flight.".into(), A::None));
+        // Can't train here: enough new labels still leave Find as the step
+        let s = status(&Facts { ready: vec!["Rust".into()], since: Some(Since { labels: 200, new: 48, ..Default::default() }), here, tools: Tools::Unsupported("x"), ..facts(&classes, &h, &img) });
+        assert_eq!((s.action, s.extra.as_deref()), (A::Find, Some("48 new labels since your model.")));
+        // Find over ~2 h: a quiet hint, Find stays
+        let s = model(Since { labels: 400, new: 3, ..Default::default() }, Some(Here { todo: 4000, secs: 9620.0 }));
+        assert_eq!((s.sentence.as_str(), s.action), ("Model ready: find defects in the 4000 images not done here (≈ 2 h 41 min).", A::Find));
+        assert_eq!(s.extra.as_deref(), Some("3 new labels since your model.\nSlow on this computer: try This image only, or a smaller model (Nano / Small)."));
+        assert_eq!(model(Since::default(), Some(Here { todo: 4000, secs: 9620.0 })).extra.as_deref(), Some(SLOW));
         assert_eq!(duration(40.2), "41 s");
         assert_eq!(duration(3900.0), "1 h 5 min");
     }

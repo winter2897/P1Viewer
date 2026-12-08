@@ -35,6 +35,31 @@ fn helpers() {
     assert_eq!(dir_name(""), "default");
 }
 
+#[test]
+fn hardware_parsing() {
+    let why = |h: Hardware| (h.why, h.tight, h.summary);
+    let mac = |arm: &str, gb: u64| mac_hardware(&format!("{arm}hw.memsize: {}\nmachdep.cpu.brand_string: Apple M4 Max\n", gb << 30));
+    assert_eq!(why(mac("hw.optional.arm64: 1\n", 64)), (None, false, "Apple M4 Max · 64 GB".into()));
+    assert_eq!(why(mac("hw.optional.arm64: 1\n", 16)), (None, true, "Apple M4 Max · 16 GB".into()));
+    assert_eq!(mac("hw.optional.arm64: 1\n", 8).why.as_deref(), Some("it has 8 GB of memory, training needs 16 GB"));
+    assert_eq!(mac("", 64).why.as_deref(), Some("it needs a Mac with Apple Silicon (M1 or newer)")); // Intel: no arm64 key
+    assert!(mac_hardware("").why.is_some());
+
+    let head = |cuda: &str| format!("| NVIDIA-SMI 595.10   Driver Version: 595.10   CUDA Version: {cuda}     |\n");
+    let nv = |q: &str, cuda: &str| nvidia_hardware(Some(q), Some(&head(cuda)));
+    assert_eq!(why(nv("NVIDIA GeForce RTX 3060, 12288, 8.6\n", "13.2")), (None, false, "NVIDIA GeForce RTX 3060 · 12 GB · CUDA 13.2".into()));
+    assert_eq!(why(nv("NVIDIA GeForce RTX 2060, 6144, 7.5\n", "13.4")), (None, true, "NVIDIA GeForce RTX 2060 · 6 GB · CUDA 13.4".into()));
+    assert!(nv("NVIDIA GeForce GTX 1660 Ti, 5936, 7.5", "13.2").why.is_none()); // reports a bit under 6 GB
+    assert_eq!(nv("NVIDIA GeForce GTX 1080, 8192, 6.1", "13.2").why.as_deref(), Some("its NVIDIA GeForce GTX 1080 is too old, training needs an RTX 20 / GTX 16 series card or newer"));
+    assert_eq!(nv("NVIDIA GeForce GTX 1650, 4096, 7.5", "13.2").why.as_deref(), Some("its NVIDIA GeForce GTX 1650 has 4 GB of graphics memory, training needs 6 GB"));
+    assert_eq!(nv("NVIDIA GeForce RTX 3060, 12288, 8.6", "12.8").why.as_deref(), Some("its NVIDIA driver is too old (CUDA 12.8): update it to one with CUDA 13.2 or newer, then restart P1Viewer"));
+    // two cards: the larger one counts
+    assert!(nv("NVIDIA T400, 2048, 7.5\nNVIDIA RTX A4000, 16376, 8.6\n", "13.2").why.is_none());
+    // a driver too old for the compute_cap field: the query fails, the header still has CUDA
+    assert_eq!(nvidia_hardware(None, Some(&head("11.4"))).why.as_deref(), Some("its NVIDIA driver is too old (CUDA 11.4): update it to one with CUDA 13.2 or newer, then restart P1Viewer"));
+    assert_eq!(nvidia_hardware(None, None).why.as_deref(), Some("it needs an NVIDIA graphics card (RTX 20 / GTX 16 series or newer)"));
+}
+
 fn dataset_json() -> Value {
     json!({"format": 1,
            "opts": {"tile": 1120, "overlap": 0.2, "classes": ["broken-insulator", "rust"]},

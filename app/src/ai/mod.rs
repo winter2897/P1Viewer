@@ -133,6 +133,8 @@ pub struct Studio {
     tiny: HashMap<PathBuf, usize>,
     health: Health,
     env: Option<train::EnvState>,
+    /// `train::hardware`, checked once at startup (None = still checking).
+    hw: Option<train::Hardware>,
     /// Size of the training tools folder (`train::env_dir`), 0 = not installed.
     env_bytes: Option<u64>,
     versions: Vec<dataset::Version>,
@@ -194,6 +196,7 @@ impl Studio {
             tiny: HashMap::new(),
             health: Health::default(),
             env: None,
+            hw: None,
             env_bytes: None,
             versions: Vec::new(),
             train_on: None,
@@ -213,6 +216,7 @@ impl Studio {
             adopt: None,
             here: None,
         };
+        s.jobs.insert(J::Hw, spawn(ctx, |tx, _| tx.send(Msg::Hw(train::hardware()))));
         // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
         if let Ok(t) = std::env::var("P1_AI_STUDIO") {
             s.toggle(ctx);
@@ -450,6 +454,9 @@ impl Studio {
     /// & train"): a chosen training set, or ready classes with enough done images, a usable start
     /// point and something new to learn.
     fn can_train(&self) -> bool {
+        if self.hw.as_ref().is_none_or(|h| h.why.is_some()) {
+            return false; // below the training minimum, or not checked yet
+        }
         let fresh = !self.ready().is_empty() && self.health.more == 0 && self.start_point().is_ok() && !self.up_to_date();
         self.set.is_some() && self.scanned.is_some() && (self.train_on_version().is_some() || fresh)
     }
@@ -470,12 +477,14 @@ impl Studio {
             ready: self.ready().iter().map(|c| c.name.clone()).collect(),
             training: self.running(J::Train).map(|j| (j.progress, self.curve.last().map_or(0, |c| c.0), self.epochs)),
             finding: self.running(J::Detect).map(|j| j.progress),
-            tools: match &self.env {
-                _ if installing => Tools::Installing { then_train: self.train_after },
-                None => Tools::Checking,
-                Some(train::EnvState::Missing) => Tools::Missing,
-                Some(_) => Tools::Ready,
+            tools: match (self.hw.as_ref().map(|h| h.why.as_deref()), &self.env) {
+                (Some(Some(why)), _) => Tools::Unsupported(why),
+                (Some(_), _) if installing => Tools::Installing { then_train: self.train_after },
+                (None, _) | (_, None) => Tools::Checking,
+                (_, Some(train::EnvState::Missing)) => Tools::Missing,
+                _ => Tools::Ready,
             },
+            tight: self.hw.as_ref().is_some_and(|h| h.tight) && !(matches!(self.p.arch.as_str(), "rfdetr-n" | "rfdetr-s") && self.p.batch == 1),
             train_on: self.train_on_version().map(|v| view::pretty(&name_of(&v.path))),
             start_err: self.start_point().err(),
             since: self.since_model(),

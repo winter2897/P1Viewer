@@ -15,6 +15,8 @@ use std::time::Duration;
 pub(super) enum J {
     Scan,
     Env,
+    /// `train::hardware`, once at startup.
+    Hw,
     Train,
     /// Installing the training tools (its own button: needs no labels).
     Install,
@@ -30,6 +32,7 @@ pub(super) enum Msg {
     /// (generation, the index it read, tiny boxes per image, `Health::fp`)
     Scan(u64, ProjectIndex, HashMap<PathBuf, usize>, String),
     Env(train::EnvState),
+    Hw(train::Hardware),
     Versions(Vec<dataset::Version>),
     Train(train::Event),
     Models(Vec<ModelRow>),
@@ -176,6 +179,7 @@ impl Studio {
                     }
                 },
                 Msg::Models(v) => self.models = v,
+                Msg::Hw(h) => self.hw = Some(h),
                 Msg::Progress(..) => unreachable!("handled per job"),
                 Msg::Provider(p) => self.provider = Some(p),
                 Msg::Saved(p) => {
@@ -266,7 +270,7 @@ impl Studio {
     /// The Train button: reuse the newest dataset version when the done images and their labels
     /// haven't changed since (else cut a new one), then train.
     pub(super) fn start_train(&mut self, ctx: &egui::Context) {
-        let Some(set) = self.set.clone() else { return };
+        let Some(set) = self.set.clone().filter(|_| self.hw.as_ref().is_some_and(|h| h.why.is_none())) else { return }; // below the training minimum
         let opts = dataset_opts(self.p.tile, self.ready().iter().map(|c| c.id.clone()).collect());
         let (arch, res) = (self.p.arch.clone(), resolution(&self.p.arch, self.p.tile));
         let start = self.start_point().ok().flatten(); // the Train button is blocked on Err
