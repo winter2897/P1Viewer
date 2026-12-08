@@ -52,6 +52,9 @@ struct Prefs {
     /// 1 = the 640 px default tile applied (prefs from before kept the old 1120 default).
     #[serde(default)]
     tile_v: u32,
+    /// Find's speed measured on this computer, seconds per megapixel, by model size and tile
+    /// ("rfdetr-n/640", `rate_key`).
+    find_rate: BTreeMap<String, f32>,
 }
 
 /// Weights a training run starts from (Advanced).
@@ -69,7 +72,7 @@ enum Start {
 impl Default for Prefs {
     fn default() -> Self {
         let t = train::TrainOpts::default();
-        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, active_model: BTreeMap::new(), start: Start::Coco, tile_v: 1 }
+        Prefs { folders: Vec::new(), arch: t.arch, tile: dataset::Opts::default().tile, epochs: t.epochs, batch: t.batch, active_model: BTreeMap::new(), start: Start::Coco, tile_v: 1, find_rate: BTreeMap::new() }
     }
 }
 
@@ -167,6 +170,10 @@ pub struct Studio {
     adopt: Option<(PathBuf, String, bool)>,
     /// The open folder, as the Annotate panel last gave it to `status`.
     here: Option<Here>,
+    /// Megapixels of the open folder's first image (Find's estimate).
+    sample_mp: Option<f32>,
+    /// The running detection: its model's `rate_key` and how many images it was given.
+    find_run: Option<(Option<String>, usize)>,
 }
 
 impl Studio {
@@ -215,6 +222,8 @@ impl Studio {
             msg: None,
             adopt: None,
             here: None,
+            sample_mp: None,
+            find_run: None,
         };
         s.jobs.insert(J::Hw, spawn(ctx, |tx, _| tx.send(Msg::Hw(train::hardware()))));
         // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
@@ -299,7 +308,7 @@ impl Studio {
 
     /// A training run or a detection is working (project rename / delete must wait).
     pub fn busy(&self) -> bool {
-        self.jobs.contains_key(&J::Train) || self.jobs.contains_key(&J::Detect) || self.jobs.contains_key(&J::Pack)
+        [J::Train, J::Detect, J::Pack, J::Cut].iter().any(|j| self.jobs.contains_key(j))
     }
 
     /// The model Suggest and Find run (`active_model`), for the Annotate panel.
@@ -317,6 +326,20 @@ impl Studio {
             Ok(m) => format!("model of {} · quality {}", view::pretty(&name), quality(m.metrics.map50)),
             Err(_) => "Model can't be opened: see AI Studio".into(),
         })
+    }
+
+    /// Find's estimate for `todo` images of the open folder with the model in use, at the speed
+    /// measured on this computer (`Prefs::find_rate`) or a default scaled by the image size.
+    pub fn find_secs(&self, todo: usize) -> f32 {
+        let rate = self.rate_key().and_then(|k| self.p.find_rate.get(&k).copied());
+        status::find_estimate(rate, self.sample_mp, todo)
+    }
+
+    /// `Prefs::find_rate`'s key for the model in use: its size and tile.
+    fn rate_key(&self) -> Option<String> {
+        let m = self.active_model()?;
+        let meta = self.models.iter().find(|r| &r.path == m)?.meta.as_ref().ok()?;
+        Some(format!("{}/{}", meta.arch, meta.tile))
     }
 
     /// Stop a running Find / Suggest (the panel's Stop).
@@ -353,6 +376,9 @@ impl Studio {
             self.refresh(ctx);
         }
         if self.index.min != min || self.folder != folder {
+            if self.folder.first() != folder.first() {
+                self.sample_mp = folder.first().and_then(|f| jobs::dims(f)).map(|(w, h)| w as f32 * h as f32 / 1e6);
+            }
             (self.index.min, self.folder) = (min, folder.to_vec());
             self.gen += 1;
         }
@@ -454,11 +480,26 @@ impl Studio {
     /// & train"): a chosen training set, or ready classes with enough done images, a usable start
     /// point and something new to learn.
     fn can_train(&self) -> bool {
-        if self.hw.as_ref().is_none_or(|h| h.why.is_some()) {
-            return false; // below the training minimum, or not checked yet
+        if self.hw.as_ref().is_none_or(|h| h.why.is_some()) || self.running(J::Cut).is_some() {
+            return false; // below the training minimum, not checked yet, or a training set is being made
         }
         let fresh = !self.ready().is_empty() && self.health.more == 0 && self.start_point().is_ok() && !self.up_to_date();
         self.set.is_some() && self.scanned.is_some() && (self.train_on_version().is_some() || fresh)
+    }
+
+    /// Why "Export training set…" can't run now (it needs what Train needs, except the GPU).
+    fn cut_blocked(&self) -> Option<String> {
+        if self.running(J::Train).is_some() {
+            Some("Wait for training to finish".into())
+        } else if self.set.is_none() || self.scanned.is_none() {
+            Some("Counting images…".into())
+        } else if self.ready().is_empty() {
+            Some(format!("No class has {MIN_PER_CLASS} labels in done images yet"))
+        } else if self.health.more > 0 {
+            Some(format!("Mark {} done first", plural(self.health.more, "more image")))
+        } else {
+            None
+        }
     }
 
     fn train_on_version(&self) -> Option<&dataset::Version> {
@@ -476,7 +517,11 @@ impl Studio {
             counting: self.scanned.is_none(),
             ready: self.ready().iter().map(|c| c.name.clone()).collect(),
             training: self.running(J::Train).map(|j| (j.progress, self.curve.last().map_or(0, |c| c.0), self.epochs)),
-            finding: self.running(J::Detect).map(|j| j.progress),
+            finding: self.running(J::Detect).map(|j| {
+                let n = self.find_run.as_ref().map_or(1, |r| r.1);
+                let rate = self.find_run.as_ref().and_then(|r| self.p.find_rate.get(r.0.as_ref()?).copied());
+                (j.progress, (n > 1).then(|| status::find_estimate(rate, self.sample_mp, n) * (1.0 - j.progress)))
+            }),
             tools: match (self.hw.as_ref().map(|h| h.why.as_deref()), &self.env) {
                 (Some(Some(why)), _) => Tools::Unsupported(why),
                 (Some(_), _) if installing => Tools::Installing { then_train: self.train_after },

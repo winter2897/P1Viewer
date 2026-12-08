@@ -31,8 +31,8 @@ const DRAG_MIN: f32 = 6.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
-/// Find in this folder's estimate: seconds per image, plus loading the model the first time.
-const FIND_SECS: (f32, f32) = (2.4, 20.0);
+/// Find in this folder's estimate: loading the model the first time (the rest is `Studio::find_secs`).
+const FIND_WARMUP: f32 = 20.0;
 
 /// Height of the action bar (hairline, two-line sentence row, model line, margin).
 const BAR_H: f32 = 1.0 + 52.0 + 18.0 + 8.0;
