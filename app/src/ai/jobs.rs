@@ -323,8 +323,8 @@ impl Studio {
                     Ok(e) => {
                         match &e {
                             train::Event::Epoch { epoch, epochs, .. } => tx.progress(*epoch as f32 / (*epochs).max(1) as f32, format!("Training · round {epoch} of {epochs}")),
-                            // train.py's "loading … COCO weights": the first run of a model size downloads ~100–400 MB
-                            train::Event::Log(m) if m.contains("COCO weights") => tx.progress(0.0, "Downloading the base model (once per model size, a few minutes)…"),
+                            // train.py's "loading … COCO weights": only the first run of a model size downloads them (~100–400 MB)
+                            train::Event::Log(m) if m.contains("COCO weights") => tx.progress(0.0, "Loading the base model (the first run of a model size downloads it: a few minutes)…"),
                             _ => {}
                         }
                         let end = matches!(e, train::Event::Done { .. } | train::Event::Failed(_));

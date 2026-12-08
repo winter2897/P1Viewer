@@ -297,6 +297,7 @@ pub(super) fn label_hint(classes: &[notes::Class], h: &Health) -> (String, bool)
     match get(&h.open, &c.id) {
         o if o >= need => (format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name), true),
         o if o > 0 => (format!("Label {} more {}, then mark their images done to train.", need - o, c.name), false),
+        _ if h.more > 0 => (format!("Label {need} more {} and mark {} done to train.", c.name, plural(h.more, "more image")), false),
         _ => (format!("Label {need} more {} to train.", c.name), false),
     }
 }
@@ -450,6 +451,9 @@ mod tests {
         h.done.insert("rust".into(), 20);
         assert_eq!(label_hint(&[c("nest"), c("rust")], &h).0, "Label 30 more rust to train.");
         assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 50 more nest to train."); // a tie: the first class, not the one just added
+        h.more = 2; // too few done images: said now, not only once the labels are there
+        assert_eq!(label_hint(&[c("rust")], &h).0, "Label 30 more rust and mark 2 more images done to train.");
+        h.more = 0;
         h.open.insert("rust".into(), 5);
         assert_eq!(label_hint(&[c("rust")], &h).0, "Label 25 more rust, then mark their images done to train.");
         h.open.insert("rust".into(), 32);

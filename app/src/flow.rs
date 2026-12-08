@@ -251,7 +251,10 @@ impl App {
         if s && self.current().is_some_and(|p| ::notes::pending(&::notes::load(p), self.notes.min_score()).0 == 0) {
             k(Modifiers::NONE, Key::S);
             match next_todo(&self.visible(), self.idx, |i| self.state(i).suggested > 0) {
-                Some(i) => self.go(i),
+                Some(i) => {
+                    self.go(i);
+                    self.notes.select_first_suggestion(); // S asked for the next suggestion: centre on it
+                }
                 None => self.toast("No more suggestions here."),
             }
         }
@@ -340,10 +343,8 @@ impl App {
             let vis = self.visible();
             if !vis.contains(&self.idx) {
                 if let Some(i) = step_in(&vis, self.idx, 1) {
-                    self.go(i); // lands via the `arrived` hook in the canvas
+                    self.go(i);
                 }
-            } else if f == Filter::Suggest {
-                self.notes.select_first_suggestion(); // switched to Suggestions, staying on this image
             }
         }
     }

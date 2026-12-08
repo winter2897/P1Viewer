@@ -781,10 +781,6 @@ impl App {
         self.painted = None;
         if self.arrived.is_none() {
             self.arrived = Some((ui.input(|i| i.time), std::time::Instant::now()));
-            // first frame on a new image (S jump, filter switch, Review / picked, arrows)
-            if self.notes.label && self.flow.filter == Filter::Suggest {
-                self.notes.select_first_suggestion();
-            }
         }
         if let Some(c) = self.cache.get_mut(&path) {
             self.tick += 1;
@@ -1492,8 +1488,7 @@ impl eframe::App for App {
                 Event::Touched(p) => self.notes.invalidate(&p), // the index re-read it already
                 Event::OpenProject(p) => self.notes.open_project(&p),
                 Event::Found => {
-                    self.flow.filter = Filter::Suggest; // Find in this folder: review what it found
-                    self.notes.select_first_suggestion(); // Find finished, staying on this image
+                    self.flow.filter = Filter::Suggest; // Find in this folder: review what it found (the view stays put)
                 }
                 Event::StartLabelling => {
                     self.set_label(true);

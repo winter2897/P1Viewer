@@ -15,14 +15,20 @@ fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// "20261207-0941" (or "-2") -> "7 Dec 2026, 09:41"; anything else unchanged.
+/// A training set's or model's name, "20261207-0941" (or "-2", UTC) -> "7 Dec 2026, 16:41" on
+/// this computer's clock; anything else unchanged.
 pub(super) fn pretty(name: &str) -> String {
-    const M: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let Some(s) = name.get(..13).filter(|s| s.bytes().enumerate().all(|(i, c)| if i == 8 { c == b'-' } else { c.is_ascii_digit() })) else {
-        return name.to_string();
-    };
-    let month = s[4..6].parse::<usize>().ok().and_then(|m| M.get(m.wrapping_sub(1))).copied().unwrap_or("?");
-    format!("{} {month} {}, {}:{}", s[6..8].trim_start_matches('0'), &s[..4], &s[9..11], &s[11..13])
+    pretty_in(name, &chrono::Local)
+}
+
+fn pretty_in<Tz: chrono::TimeZone>(name: &str, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    match name.get(..13).and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y%m%d-%H%M").ok()) {
+        Some(t) => tz.from_utc_datetime(&t).format("%-d %b %Y, %H:%M").to_string(),
+        None => name.to_string(),
+    }
 }
 
 fn size(b: u64) -> String {
@@ -118,6 +124,7 @@ impl Studio {
         let mut go = None;
         egui::ScrollArea::vertical().id_salt("ai_page").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            ui.set_max_width(ui.available_width() - 10.0); // the scroll bar floats over the right edge
             go = self.train_section(ui);
             self.models_section(ui);
             self.advanced(ui, dir);
@@ -825,4 +832,17 @@ fn per_class(ui: &mut Ui, meta: &detect::Meta) {
     });
     ui.add_space(6.0);
     ui.spacing_mut().item_spacing.y = 2.0;
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_show_local_time() {
+        use super::pretty_in;
+        // names are UTC; the list shows this computer's clock (here UTC+7: past midnight, the next day)
+        let ict = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+        assert_eq!(pretty_in("20261207-0941", &chrono::Utc), "7 Dec 2026, 09:41");
+        assert_eq!(pretty_in("20261207-1745-2", &ict), "8 Dec 2026, 00:45");
+        assert_eq!(pretty_in("my model", &ict), "my model");
+    }
 }

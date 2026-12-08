@@ -11,6 +11,7 @@ path = "src/main.rs"
 winresource = "0.1"   # used by build.rs only when targeting Windows
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] } # local time for model / training set names (already in the lock file via rawler)
 iiq.workspace = true
 pipeline.workspace = true
 notes = { path = "../crates/notes" }

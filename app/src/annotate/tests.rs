@@ -198,6 +198,25 @@ fn place_type_move_delete() {
 }
 
 #[test]
+fn a_pin_nobody_wrote_on_is_not_kept() {
+    let img = std::path::Path::new("/nonexistent/notes-ui-blank-pin.IIQ");
+    let mut r = rig("/nonexistent/notes-ui-blank-pin.IIQ");
+    (r.notes.set, r.notes.label) = (None, true);
+    r.notes.list.clear();
+    r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0)); // click -> pin, popover open
+    assert!(r.notes.list.len() == 1 && r.notes.edit.is_some());
+    assert!(notes::load(img).is_empty()); // nothing written yet
+    r.key(Key::Escape); // closed without a word: gone, and no undo step brings it back
+    assert!(r.notes.list.is_empty() && r.notes.undo.is_empty() && notes::load(img).is_empty());
+    r.drag(pos2(400.0, 300.0), pos2(400.0, 300.0));
+    r.frame(vec![Event::Text("crack".into())]);
+    r.key(Key::Escape);
+    assert_eq!(notes::load(img).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["crack"]); // a written note stays
+    r.notes.list.clear();
+    r.notes.save(); // removes the test's notes file
+}
+
+#[test]
 fn invalidate_keeps_selection_and_undo() {
     // detection rewrote the open image: reload in place, keep what the user had open
     let img = "/nonexistent/notes-invalidate-test.IIQ";
@@ -442,6 +461,12 @@ fn select_first_suggestion() {
     r.frame(vec![]);
     assert_eq!(r.notes.sel, Some(3)); // 2 is under the confidence
     assert!(r.notes.jump.is_some() && !r.notes.first_sugg);
+    // without that request an image just opens: nothing selected, the view left alone
+    (r.notes.sel, r.notes.jump, r.notes.path) = (None, None, None);
+    r.frame(vec![]);
+    assert_eq!((r.notes.sel, r.notes.jump), (None, None));
+    r.drag(pos2(80.0, 90.0), pos2(80.0, 90.0)); // click a suggestion's edge (they share 0.1..0.2 of 800x600): zoom to it
+    assert!(matches!(r.notes.sel, Some(3 | 4)) && r.notes.jump.is_some(), "{:?} {:?}", r.notes.sel, r.notes.jump);
     r.notes.list.clear();
     r.notes.save(); // removes the test's notes file
 }

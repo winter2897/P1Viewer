@@ -28,6 +28,8 @@ const POPOVER_W: f32 = 264.0;
 const PREFS: &str = "notes.prefs";
 /// Screen points: press-drag shorter than this places a Pin instead of a Rect.
 const DRAG_MIN: f32 = 6.0;
+/// A box narrower than this on screen shows its tag only when hovered or selected.
+const TAG_MIN_W: f32 = 60.0;
 const HIT: f32 = 7.0;
 /// Letters the viewer already uses (app.rs keys, N = Annotate, D = done, H = hide, S = next suggestion): not class shortcuts.
 const RESERVED: &str = "ADEFGHINRS";
@@ -231,7 +233,12 @@ impl Notes {
         if self.path.as_deref() != Some(p) {
             return;
         }
+        // a pin still waiting for its text isn't on disk (`write`): keep it while its popover is open
+        let open = self.edit.as_ref().and_then(|e| self.list.iter().find(|n| n.id == e.id && blank(n)).cloned());
         self.list = notes::load(p);
+        if let Some(n) = open.filter(|n| self.list.iter().all(|d| d.id != n.id)) {
+            self.list.push(n);
+        }
         self.saved = self.list.clone();
         let has = |id: u64| self.list.iter().any(|n| n.id == id);
         let (sel, edit) = (self.sel.is_some_and(has), self.edit.as_ref().is_some_and(|e| has(e.id)));
@@ -262,7 +269,8 @@ impl Notes {
     }
 
     /// On the next frame, select (and centre on) the first shown suggestion of the image then
-    /// open: app.rs calls this when it lands on an image in the Suggestions filter.
+    /// open: S asks for it when it moves on to the next image. Just opening an image keeps the
+    /// whole image in view; the user picks what to zoom to (a box, a row, S).
     pub fn select_first_suggestion(&mut self) {
         self.first_sugg = true;
     }
@@ -276,9 +284,11 @@ impl Notes {
         self.write();
     }
 
+    /// A pin nobody wrote anything on is never written; closing its popover drops it (`close_edit`).
     fn write(&mut self) {
         let Some(p) = self.path.clone() else { return };
-        if let Err(e) = notes::save(&p, &self.list) {
+        let keep: Vec<Note> = self.list.iter().filter(|n| !blank(n)).cloned().collect();
+        if let Err(e) = notes::save(&p, &keep) {
             self.toast = Some(format!("Could not save notes: {e}"));
         }
     }
@@ -302,8 +312,16 @@ impl Notes {
     /// become one undo step, and nothing is selected, so a class key picks the class of the next box.
     fn close_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
-        self.undo.truncate(e.hist + 1);
         self.sel = None;
+        if self.list.iter().any(|n| n.id == e.id && blank(n)) {
+            // a click that pinned a note, then nothing typed: as if it never happened
+            self.list.retain(|n| n.id != e.id);
+            self.saved.retain(|n| n.id != e.id);
+            self.undo.truncate(e.hist);
+            self.write(); // a pin whose text was cleared was on disk
+            return;
+        }
+        self.undo.truncate(e.hist + 1);
     }
 
     /// Open the popover on `id`.
@@ -438,6 +456,11 @@ impl Notes {
         self.jump = self.list.iter().find(|n| n.id == id).and_then(|n| self.focus_view(n));
         true
     }
+}
+
+/// A pin with no text and no class says nothing.
+fn blank(n: &Note) -> bool {
+    n.kind == Kind::Pin && n.class.is_none() && n.text.trim().is_empty()
 }
 
 fn c32([r, g, b, a]: [u8; 4]) -> Color32 {
