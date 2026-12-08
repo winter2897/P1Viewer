@@ -108,7 +108,7 @@ impl Notes {
             }
             ui.separator();
             ui.menu_button("Export report", |ui| {
-                for (label, ext) in [("Excel (.xlsx)…", "xlsx"), ("CSV…", "csv"), ("JSON…", "json")] {
+                for (label, ext) in [("XLSX", "xlsx"), ("CSV", "csv"), ("JSON", "json")] {
                     if ui.button(label).clicked() {
                         export = Some(ext);
                     }
