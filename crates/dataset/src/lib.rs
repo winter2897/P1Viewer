@@ -29,7 +29,7 @@ pub const MAX_OVERSAMPLE: u32 = 4;
 /// Full-res images decoded at once. One 100 MP U16 image is ~600 MB and `decode_raw`
 /// is already rayon-parallel inside, so more buys little and costs RAM.
 pub const DECODERS: usize = 2;
-const SEED: u64 = 0x5031_5649_4557_4552; // "P1VIEWER"
+const SEED: u64 = 0x5031_5649_4557_4552; // "P1VIEWER" (kept: changing it reshuffles every split)
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -297,7 +297,7 @@ fn run(items: &[(PathBuf, Labels)], set: &LabelSet, opts: &Opts, out: &Path, fin
             stats.negatives += r.anns.is_empty() as usize;
         }
         stats.tiles[si] = images.len();
-        let coco = json!({"info": {"description": "P1Viewer export"}, "licenses": [], "categories": categories, "images": images, "annotations": anns});
+        let coco = json!({"info": {"description": "Rawsight export"}, "licenses": [], "categories": categories, "images": images, "annotations": anns});
         std::fs::write(out.join(name).join("_annotations.coco.json"), serde_json::to_vec(&coco)?)?;
     }
     let meta = json!({"format": 1, "opts": opts, "stats": stats, "label_set": set, "fingerprint": fingerprint});
@@ -550,7 +550,7 @@ fn zip_err(e: zip::result::ZipError) -> io::Error {
     io::Error::other(e)
 }
 
-/// Pack a version folder into one file (`.p1dataset`, a zip with the folder at its root),
+/// Pack a version folder into one file (`.rsdataset`, a zip with the folder at its root),
 /// leaving its training runs out.
 pub fn pack(version: &Path, out: &Path) -> io::Result<()> {
     let name = version.file_name().ok_or_else(|| io::Error::other("no folder name"))?.to_string_lossy().into_owned();
@@ -592,7 +592,7 @@ fn safe_name(name: &str) -> bool {
 /// Unpack a `pack`ed file into `root_of(its project)/<version>`. Returns the project's label set
 /// and the new folder. AlreadyExists when that version is here already.
 pub fn unpack(file: &Path, root_of: &dyn Fn(&str) -> PathBuf) -> io::Result<(LabelSet, PathBuf)> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a P1Viewer dataset");
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a Rawsight dataset");
     let mut z = zip::ZipArchive::new(std::fs::File::open(file)?).map_err(|_| bad())?;
     let top = z.file_names().find_map(|n| n.strip_suffix("/dataset.json")).filter(|t| !t.is_empty() && !t.starts_with('.') && !t.contains(['/', '\\'])).ok_or_else(bad)?.to_string();
     let meta: serde_json::Value = serde_json::from_reader(z.by_name(&format!("{top}/dataset.json")).map_err(zip_err)?)?;

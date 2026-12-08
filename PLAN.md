@@ -1,4 +1,4 @@
-# P1Viewer — Plan
+# Rawsight — Plan
 
 Image viewer cho file IIQ của camera Phase One iXM (GS120 / iXM-100), chạy native trên macOS Apple Silicon.
 
@@ -28,7 +28,7 @@ GS120 (theo datasheet): 12768 × 9564 (≈122 MP), global shutter, IIQ ~95 MB/fi
 | Song song | `rayon` | Decode 2 nửa sensor + demosaic theo strip trên 14 core M4 Max |
 | Demosaic / màu | Compute shader wgpu (fallback CPU) | Đẩy phần nặng nhất sang GPU |
 | Export | `image` crate (JPEG/PNG/TIFF 8/16-bit) | Đã đủ, không cần thêm lib |
-| Đóng gói | `cargo-bundle` → `P1Viewer.app` + DMG, ký ad-hoc | Cài bằng kéo-thả, mở `.iiq` từ Finder |
+| Đóng gói | `cargo-bundle` → `Rawsight.app` + DMG, ký ad-hoc | Cài bằng kéo-thả, mở `.iiq` từ Finder |
 
 Loại bỏ: Electron/Tauri (nặng RAM), Python (chậm), Swift thuần (được, nhưng anh yêu cầu Rust và decoder IIQ có sẵn bên Rust/C).
 
@@ -37,7 +37,7 @@ Loại bỏ: Electron/Tauri (nặng RAM), Python (chậm), Swift thuần (đư�
 1. **Duyệt ảnh tức thì**: hiển thị preview 1920×1440 nhúng sẵn (memcpy từ mmap, < 20 ms/ảnh). Bấm → tới ảnh sau là thấy ngay.
 2. **RAW full-res chỉ khi cần**: khi zoom > mức "fit" hoặc bấm 1:1, decode RAW ở background thread, hiện spinner nhỏ, xong thì thay texture.
 3. **Prefetch**: preview của ±5 ảnh lân cận đọc trước; RAW của ảnh kế tiếp decode trước nếu đang ở chế độ zoom.
-4. **Cache LRU có giới hạn RAM** (mặc định 2–3 ảnh full-res ≈ 400 MB/ảnh RGBA8) + cache thumbnail ra đĩa (`~/Library/Caches/P1Viewer`) để mở lại folder 400 ảnh không phải đọc lại.
+4. **Cache LRU có giới hạn RAM** (mặc định 2–3 ảnh full-res ≈ 400 MB/ảnh RGBA8) + cache thumbnail ra đĩa (`~/Library/Caches/Rawsight`) để mở lại folder 400 ảnh không phải đọc lại.
 5. **GPU texture + mipmap**: 11664 / 12768 px vẫn < giới hạn 16384 của Metal → 1 texture, zoom/pan 60 fps.
 
 Mục tiêu đo được:
@@ -140,7 +140,7 @@ Quyết định đã chốt với anh:
 | `app/src/ai/` (+ móc nhỏ trong `app/src/app.rs`) | ai-studio | cửa sổ AI Studio 5 tab, nối các crate trên, chạy nền, tiến độ |
 | `Cargo.toml` gốc, `PLAN.md` | CTO | — |
 
-Mỗi phiên chỉ sửa thư mục của mình; muốn đổi contract dưới đây → thêm (không đổi/xoá) và ghi trong báo cáo. Thư mục dữ liệu: `iiq::user_dir(false)` (`~/Library/Application Support/P1Viewer` · `%APPDATA%\P1Viewer`). Test dùng HOME/APPDATA tạm, không đụng dữ liệu thật của anh.
+Mỗi phiên chỉ sửa thư mục của mình; muốn đổi contract dưới đây → thêm (không đổi/xoá) và ghi trong báo cáo. Thư mục dữ liệu: `iiq::user_dir(false)` (`~/Library/Application Support/Rawsight` · `%APPDATA%\Rawsight`). Test dùng HOME/APPDATA tạm, không đụng dữ liệu thật của anh.
 
 ### 9.2 Contracts
 
@@ -198,7 +198,7 @@ Cắt ô như dataset (cùng `tile`/`overlap` trong meta), gộp khung giữa c�
 
 ## 10. Gán nhãn kiểu Roboflow, bản tinh gọn (chốt 2026-12-07)
 
-Anh: "chỉ lấy phần tinh gọn… user friendly nhất", giữ style P1Viewer (nền tối kính mờ, icon Phosphor, font hệ thống, màu nhấn xanh/vàng của app). Tham khảo: trình gán nhãn app.roboflow.com + docs.roboflow.com (bố cục: ảnh ở giữa, cột công cụ, bảng Classes/Layers, thanh zoom, Mark Null, Label Assist, Health Check, Versions).
+Anh: "chỉ lấy phần tinh gọn… user friendly nhất", giữ style Rawsight (nền tối kính mờ, icon Phosphor, font hệ thống, màu nhấn xanh/vàng của app). Tham khảo: trình gán nhãn app.roboflow.com + docs.roboflow.com (bố cục: ảnh ở giữa, cột công cụ, bảng Classes/Layers, thanh zoom, Mark Null, Label Assist, Health Check, Versions).
 
 **Lấy:** chế độ gán nhãn riêng · vẽ box là có loại ngay (nhớ loại vừa dùng) · Undo/Redo · kéo cạnh + góc · giữ Space để kéo ảnh · ẩn/hiện nhãn (H) · trạng thái ảnh Xong/Không có gì · lọc dải ảnh + tiến độ · AI gợi ý ngay trên ảnh đang gán + thanh ngưỡng tin cậy · Health Check · dataset version (tự tạo, xem, xoá).
 **Không lấy:** giao việc/nhóm/người duyệt, polygon/mask/SAM, tag, bình luận, thước đo, chép nhãn ảnh trước, chọn nhiều box, nhiều định dạng export, tuỳ chỉnh augmentation/tiền xử lý, chia split bằng tay.
@@ -290,3 +290,10 @@ Mỗi phiên: test bằng HOME tạm, chụp màn hình rồi tự soát, commit
 - Panel rộng bằng Annotate / Adjustments (`adjust::WIDTH`), cùng chỗ; đứng bên trái Adjustments khi Adjustments mở.
 - Training mở từ Annotate (nút Train, hoặc "Training…" trong menu dự án).
 - Lời trong app chung cho mọi trường hợp phát hiện (lỗi, vật thể, người…), không gói trong "defect": Detect, Detecting…, possible detections, classes.
+
+## 13. Đổi tên: P1Viewer → Rawsight (chốt 2026-12-08)
+
+- Tên app **Rawsight**, repo `winter2897/rawsight`, crate `rawsight`, bundle id `io.github.winter2897.rawsight`. Bỏ "P1" vì app không còn chỉ cho Phase One (đã có Sony LR1) và "P1" gắn với thương hiệu Phase One.
+- Thư mục dữ liệu `…/P1Viewer` tự chuyển sang `…/Rawsight` ở lần mở đầu (`iiq::migrate_user_dirs`, đầu `main`, trước khi eframe ghi app.ron); môi trường train được nối lại đường dẫn (`train::relink`), không phải cài lại.
+- File model / training set: `.rsmodel` / `.rsdataset`; file `.p1model` / `.p1dataset` cũ vẫn mở được.
+- Biến môi trường dev: `P1_*` → `RAWSIGHT_*`. Hạt giống chia dataset giữ nguyên (đổi sẽ xáo lại mọi split).

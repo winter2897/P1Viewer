@@ -1,4 +1,4 @@
-"""RF-DETR training driven by P1Viewer (crates/train). Contract: PLAN.md §9.2.
+"""RF-DETR training driven by Rawsight (crates/train). Contract: PLAN.md §9.2.
 
     train.py --probe                       print {"torch", "device"}; fetches pretrained weights (RF_HOME)
     train.py <dataset> <out> '<opts json>' train; opts: arch, epochs, batch, resolution, device, resume, pretrain

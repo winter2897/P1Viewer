@@ -32,7 +32,7 @@ const LOG_LINES: usize = 300;
 /// A label box with a side under this many source pixels is flagged in the health check.
 const TINY_PX: f32 = 12.0;
 /// Shown when a model can't be loaded; the raw error goes on hover.
-const BROKEN: &str = "This model file is damaged or from a newer P1Viewer. Import it again or train again.";
+const BROKEN: &str = "This model file is damaged or from a newer Rawsight. Import it again or train again.";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,7 +45,7 @@ struct Prefs {
     tile: u32,
     epochs: u32,
     batch: u32,
-    /// project -> the .p1model in use
+    /// project -> the .rsmodel in use
     active_model: BTreeMap<String, PathBuf>,
     /// Advanced's "Start from".
     start: Start,
@@ -65,7 +65,7 @@ enum Start {
     Coco,
     /// The project's model in use (its `weights.pth`).
     InUse,
-    /// A `.p1model` (its size, and whether it carries weights, read when picked) or an RF-DETR `.pth`.
+    /// A `.rsmodel` (its size, and whether it carries weights, read when picked) or an RF-DETR `.pth`.
     File { path: PathBuf, arch: Option<String> },
 }
 
@@ -249,8 +249,8 @@ impl Studio {
             find_run: None,
         };
         s.jobs.insert(J::Hw, spawn(ctx, |tx, _| tx.send(Msg::Hw(train::hardware()))));
-        // Dev / screenshot aid: `P1_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
-        if let Ok(t) = std::env::var("P1_AI_STUDIO") {
+        // Dev / screenshot aid: `RAWSIGHT_AI_STUDIO=1` opens the Studio at launch, `=advanced` with Advanced open.
+        if let Ok(t) = std::env::var("RAWSIGHT_AI_STUDIO") {
             s.open_train(ctx);
             s.details = t == "advanced";
         }
@@ -490,7 +490,7 @@ impl Studio {
                 let row = self.active_model().and_then(|m| self.models.iter().find(|r| &r.path == m)).ok_or("No model in use yet.")?;
                 let arch = row.meta.as_ref().map(|m| m.arch.clone()).map_err(|_| BROKEN.to_string())?;
                 if !row.weights {
-                    Err("The model in use was saved without training weights (older P1Viewer): start from RF-DETR base.".into())
+                    Err("The model in use was saved without training weights (older Rawsight): start from RF-DETR base.".into())
                 } else if arch != self.p.arch {
                     Err(format!("The model in use is {}: set Model size to {} to start from it.", size(&arch), size(&arch)))
                 } else {
@@ -505,17 +505,17 @@ impl Studio {
         }
     }
 
-    /// Advanced's "Model file…": a `.p1model` with weights (its size is kept), or an RF-DETR `.pth`.
+    /// Advanced's "Model file…": a `.rsmodel` with weights (its size is kept), or an RF-DETR `.pth`.
     fn pick_start(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("P1Viewer model or RF-DETR weights", &["p1model", "pth"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Rawsight model or RF-DETR weights", &["rsmodel", "p1model", "pth"]).pick_file() else { return };
         if path.extension().is_some_and(|e| e == "pth") {
             self.p.start = Start::File { path, arch: None };
             return;
         }
         match detect::read_meta(&path) {
-            Ok(_) if !train::has_weights(&path) => self.msg = Some((format!("{} was saved without training weights (older P1Viewer), so training can't start from it.", name_of(&path)), String::new())),
+            Ok(_) if !train::has_weights(&path) => self.msg = Some((format!("{} was saved without training weights (older Rawsight), so training can't start from it.", name_of(&path)), String::new())),
             Ok(m) => self.p.start = Start::File { path, arch: Some(m.arch) },
-            Err(e) => self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
+            Err(e) => self.msg = Some(("This file isn't a Rawsight model, or it is damaged.".into(), e.to_string())),
         }
     }
 

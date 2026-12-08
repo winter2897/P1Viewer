@@ -275,7 +275,7 @@ pub fn export(img: &iiq::Image, adj: &Adjustments, path: &Path, fmt: ExportForma
     };
     let out = to_dynamic(out);
     let name = path.file_name().ok_or("export path has no file name")?.to_string_lossy();
-    let tmp = path.with_file_name(format!(".{name}.p1v-tmp"));
+    let tmp = path.with_file_name(format!(".{name}.rawsight-tmp"));
     let write = || -> Result<(), Box<dyn std::error::Error>> {
         let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
         match fmt {

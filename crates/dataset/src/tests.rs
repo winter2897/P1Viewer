@@ -318,7 +318,7 @@ fn pack_unpack() {
         std::fs::create_dir_all(v.join(f).parent().unwrap()).unwrap();
         std::fs::write(v.join(f), b).unwrap();
     }
-    let file = d.join("x.p1dataset");
+    let file = d.join("x.rsdataset");
     pack(&v, &file).unwrap();
     let root = d.join("b");
     let (set, out) = unpack(&file, &|p| root.join(p)).unwrap();
@@ -376,7 +376,7 @@ fn zip_of(entries: &[(&str, &str)], file: &Path) {
     z.finish().unwrap();
 }
 
-/// Crafted `.p1dataset` files can't write outside their version folder (review C1, I1).
+/// Crafted `.rsdataset` files can't write outside their version folder (review C1, I1).
 #[test]
 fn unpack_rejects_escapes() {
     let d = tmp("escape");
@@ -384,11 +384,11 @@ fn unpack_rejects_escapes() {
     let root = d.join("datasets");
     let meta = |name: &str| format!(r#"{{"label_set": {{"name": {name:?}, "classes": []}}}}"#);
     for bad in ["../x", "..", ".", "", "a/b", "a\\b", "x..y"] {
-        let f = d.join("bad.p1dataset");
+        let f = d.join("bad.rsdataset");
         zip_of(&[("v/dataset.json", &meta(bad))], &f);
         assert_eq!(unpack(&f, &|p| root.join(p)).unwrap_err().kind(), io::ErrorKind::InvalidData, "{bad:?}");
     }
-    let f = d.join("sib.p1dataset");
+    let f = d.join("sib.rsdataset");
     zip_of(&[("v/dataset.json", &meta("Poles")), ("v/../sib/x", "owned"), ("v/train/a.jpg", "jpg")], &f);
     let (_, out) = unpack(&f, &|p| root.join(p)).unwrap();
     assert_eq!(std::fs::read_to_string(out.join("train/a.jpg")).unwrap(), "jpg");
@@ -396,7 +396,7 @@ fn unpack_rejects_escapes() {
     assert!(!root.parent().unwrap().join("x").exists());
 
     // A failed pack leaves no `.part` behind.
-    let o = d.join("fail.p1dataset");
+    let o = d.join("fail.rsdataset");
     assert!(pack(&d.join("missing/v1"), &o).is_err());
     assert!(!o.with_extension("part").exists() && !o.exists());
     std::fs::remove_dir_all(&d).unwrap();

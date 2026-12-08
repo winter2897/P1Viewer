@@ -1,22 +1,22 @@
-; Inno Setup 6.3+ script for P1Viewer (x64).
-; Build: iscc /DMyAppVersion=0.1.0 packaging\windows\P1Viewer.iss
-;   expects target\release\P1Viewer.exe; writes target\installer\P1Viewer-<version>-Setup.exe
+; Inno Setup 6.3+ script for Rawsight (x64).
+; Build: iscc /DMyAppVersion=0.1.0 packaging\windows\Rawsight.iss
+;   expects target\release\Rawsight.exe; writes target\installer\Rawsight-<version>-Setup.exe
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.0.0"
 #endif
-#define MyAppName "P1Viewer"
-#define MyAppExe "P1Viewer.exe"
-#define ProgId "P1Viewer.iiq"
+#define MyAppName "Rawsight"
+#define MyAppExe "Rawsight.exe"
+#define ProgId "Rawsight.iiq"
 
 [Setup]
 AppId={{67686B1E-2712-45DC-B33A-29BDCBEBB9FA}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} {#MyAppVersion}
-AppPublisher=P1Viewer
-AppPublisherURL=https://github.com/winter2897/P1Viewer
-AppSupportURL=https://github.com/winter2897/P1Viewer/issues
+AppPublisher=Rawsight
+AppPublisherURL=https://github.com/winter2897/rawsight
+AppSupportURL=https://github.com/winter2897/rawsight/issues
 VersionInfoVersion={#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
@@ -28,7 +28,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 LicenseFile=..\..\LICENSE
-SetupIconFile=P1Viewer.ico
+SetupIconFile=Rawsight.ico
 UninstallDisplayIcon={app}\{#MyAppExe}
 OutputDir=..\..\target\installer
 OutputBaseFilename={#MyAppName}-{#MyAppVersion}-Setup
@@ -55,7 +55,7 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
 
 [Registry]
-; "Open with P1Viewer" for .iiq / .arw without taking over the default handler.
+; "Open with Rawsight" for .iiq / .arw without taking over the default handler.
 ; Extensions are case-insensitive in the registry, so this also covers .IIQ / .ARW.
 Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueData: "RAW image"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#MyAppExe},0"

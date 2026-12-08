@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/logo.png" width="128" height="128" alt="P1Viewer logo">
+<img src="docs/logo.png" width="128" height="128" alt="Rawsight logo">
 
-# P1Viewer
+# Rawsight
 
 **A fast, native macOS & Windows viewer for RAW aerial images.**
 
@@ -18,22 +18,22 @@ adjust non-destructively on the GPU, label what you look for and let a model you
 
 <br>
 
-<img src="docs/screenshots/hero.jpg" alt="P1Viewer main window" width="100%">
+<img src="docs/screenshots/hero.jpg" alt="Rawsight main window" width="100%">
 
 </div>
 
 ---
 
-## Why P1Viewer
+## Why Rawsight
 
 Phase One iXM cameras produce ~100 MB IIQ files that macOS cannot open: Finder, Preview and Quick Look don't decode them. Desktop RAW editors can, but they're heavy when all you need is to **look through a flight's worth of frames and flag problems**.
 
-P1Viewer is built for exactly that:
+Rawsight is built for exactly that:
 
-- **Instant browsing.** Each IIQ embeds a camera-rendered preview; P1Viewer memory-maps it and shows it in about 1–2 ms. Arrow through 400 frames without waiting. Pause on a frame and a sharper half-resolution RAW replaces the preview a moment later.
+- **Instant browsing.** Each IIQ embeds a camera-rendered preview; Rawsight memory-maps it and shows it in about 1–2 ms. Arrow through 400 frames without waiting. Pause on a frame and a sharper half-resolution RAW replaces the preview a moment later.
 - **Full RAW quality, without the wait.** While you look at a frame, its 102-megapixel RAW is decoded in the background, so zooming to 100 % is instant. In *inspection mode* the next frame is pre-decoded too: step through a flight at 100 %, keeping the same zoom and position. The RAW is rendered to match the camera's own look, so nothing jumps.
 - **Annotate.** Draw boxes of your own classes (defects, objects, people…) or pin a note on anything. Mark a frame done with <kbd>D</kbd>. Export a report of a folder to XLSX / CSV / JSON, with pixel coordinates and the frame's GPS & attitude.
-- **Detect.** Train an RF-DETR model on your labelled frames, on this computer, then run it over a whole flight. Its boxes come back as suggestions to accept or reject; train again with what you reviewed. Models move between computers as one `.p1model` file.
+- **Detect.** Train an RF-DETR model on your labelled frames, on this computer, then run it over a whole flight. Its boxes come back as suggestions to accept or reject; train again with what you reviewed. Models move between computers as one `.rsmodel` file.
 - **Native and light.** One small Rust binary drawing with Metal. Idle CPU ≈ 0 %. No Electron, no web view, no subscriptions.
 
 ## Features
@@ -157,22 +157,22 @@ The RAW decoder is a from-scratch pure-Rust implementation (unpacking, sensor ca
 | Other Phase One IIQ (IIQ L / S / L16) | 🟡 Implemented, untested |
 | Sony **ILX-LR1** (ARW) | ✅ Supported (uncompressed, lossless and lossy compressed) |
 
-Found a file that doesn't open? Please [open an issue](https://github.com/winter2897/P1Viewer/issues) with the camera model and firmware.
+Found a file that doesn't open? Please [open an issue](https://github.com/winter2897/rawsight/issues) with the camera model and firmware.
 
 ## Install
 
 ### macOS
 
-1. Download `P1Viewer.dmg` from [Releases](https://github.com/winter2897/P1Viewer/releases), or [build it yourself](#build-from-source).
-2. Open the DMG and drag **P1Viewer** into **Applications**.
+1. Download `Rawsight.dmg` from [Releases](https://github.com/winter2897/rawsight/releases), or [build it yourself](#build-from-source).
+2. Open the DMG and drag **Rawsight** into **Applications**.
 3. First launch: the app is ad-hoc signed, so **right-click → Open** once and confirm.
-4. Optional: to make P1Viewer the default for IIQ files, select any `.IIQ` in Finder → **Get Info** → **Open with: P1Viewer** → **Change All…**
+4. Optional: to make Rawsight the default for IIQ files, select any `.IIQ` in Finder → **Get Info** → **Open with: Rawsight** → **Change All…**
 
 Requires macOS 13.4 or later on Apple Silicon.
 
 ### Windows
 
-1. Download `P1Viewer-<version>-Setup.exe` (installer: Start-menu entry, *Open with* for `.IIQ`) or the portable `P1Viewer-<version>-windows-x64.zip` from [Releases](https://github.com/winter2897/P1Viewer/releases).
+1. Download `Rawsight-<version>-Setup.exe` (installer: Start-menu entry, *Open with* for `.IIQ`) or the portable `Rawsight-<version>-windows-x64.zip` from [Releases](https://github.com/winter2897/rawsight/releases).
 2. The build is unsigned, so SmartScreen may warn on first run: **More info → Run anyway**.
 
 Requires Windows 10 or 11 (x64) with a DirectX 12 or Vulkan capable GPU.
@@ -193,17 +193,17 @@ Requires Windows 10 or 11 (x64) with a DirectX 12 or Vulkan capable GPU.
 
 ## Your data
 
-P1Viewer never writes next to your images. Everything it stores lives in your user Library:
+Rawsight never writes next to your images. Everything it stores lives in your user Library:
 
 | What | Where |
 |---|---|
-| Adjustments (per image) | `~/Library/Application Support/P1Viewer/sidecars/` |
-| Labels and notes (per image) | `~/Library/Application Support/P1Viewer/notes/` |
-| Projects (classes) | `~/Library/Application Support/P1Viewer/projects/` |
-| Training sets and models | `~/Library/Application Support/P1Viewer/datasets/`, `models/` |
-| Training tools (removable in the app) | `~/Library/Application Support/P1Viewer/ai-env/` |
-| Presets | `~/Library/Application Support/P1Viewer/presets/` |
-| Thumbnail cache (safe to delete) | `~/Library/Caches/P1Viewer/` |
+| Adjustments (per image) | `~/Library/Application Support/Rawsight/sidecars/` |
+| Labels and notes (per image) | `~/Library/Application Support/Rawsight/notes/` |
+| Projects (classes) | `~/Library/Application Support/Rawsight/projects/` |
+| Training sets and models | `~/Library/Application Support/Rawsight/datasets/`, `models/` |
+| Training tools (removable in the app) | `~/Library/Application Support/Rawsight/ai-env/` |
+| Presets | `~/Library/Application Support/Rawsight/presets/` |
+| Thumbnail cache (safe to delete) | `~/Library/Caches/Rawsight/` |
 
 *Move to Trash* uses the macOS Trash, so it can be undone from Finder.
 
@@ -213,19 +213,19 @@ P1Viewer never writes next to your images. Everything it stores lives in your us
 # Rust 1.95 or newer
 rustup update stable
 
-git clone https://github.com/winter2897/P1Viewer.git
-cd P1Viewer
+git clone https://github.com/winter2897/rawsight.git
+cd Rawsight
 
-cargo run --release -p p1viewer -- /path/to/folder-or-file.IIQ   # run directly
-./packaging/build_app.sh                                          # → target/P1Viewer.app
-./packaging/make_dmg.sh                                           # → target/P1Viewer.dmg
+cargo run --release -p rawsight -- /path/to/folder-or-file.IIQ   # run directly
+./packaging/build_app.sh                                          # → target/Rawsight.app
+./packaging/make_dmg.sh                                           # → target/Rawsight.dmg
 cargo test --workspace                                            # tests
 ```
 
 ## Architecture
 
 ```text
-P1Viewer
+Rawsight
 ├── crates/iiq        IIQ reader: header & EXIF/XMP metadata, embedded preview (mmap),
 │                     pure-Rust RAW decoder (calibration, RCD demosaic, colour)
 ├── crates/pipeline   Non-destructive adjustments: one definition, two implementations
@@ -233,7 +233,7 @@ P1Viewer
 │                     curves, .cube LUTs, crop/geometry, presets, histogram
 ├── crates/notes      Annotation model, projects, storage and XLSX/CSV/JSON export
 ├── crates/dataset    Training sets: tiles cut from done frames, versioned
-├── crates/train      Training tools install, RF-DETR training, .p1model packages
+├── crates/train      Training tools install, RF-DETR training, .rsmodel packages
 ├── crates/detect     Inference with ONNX Runtime, tiled over the full RAW
 ├── app               eframe/egui UI: glass chrome, browsing, cache & prefetch, panels
 └── packaging         Info.plist, app icon, .app and .dmg scripts
@@ -253,6 +253,6 @@ P1Viewer
 
 ## License
 
-P1Viewer is released under the [GNU General Public License v3.0](LICENSE).
+Rawsight is released under the [GNU General Public License v3.0](LICENSE).
 
-<sub>Phase One, IIQ and iXM are trademarks of Phase One A/S. P1Viewer is an independent project and is not affiliated with or endorsed by Phase One.</sub>
+<sub>Phase One, IIQ and iXM are trademarks of Phase One A/S. Rawsight is an independent project and is not affiliated with or endorsed by Phase One.</sub>

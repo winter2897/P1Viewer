@@ -78,15 +78,37 @@ pub struct Meta {
     pub orientation: u16,
 }
 
-/// Per-user P1Viewer folder, never next to the IIQ files. `cache` = disposable (thumbnails).
-/// macOS: `~/Library/{Caches,Application Support}/P1Viewer`; Windows: `%LOCALAPPDATA%` / `%APPDATA%\P1Viewer`.
+/// Per-user Rawsight folder, never next to the IIQ files. `cache` = disposable (thumbnails).
+/// macOS: `~/Library/{Caches,Application Support}/Rawsight`; Windows: `%LOCALAPPDATA%` / `%APPDATA%\Rawsight`.
 pub fn user_dir(cache: bool) -> std::path::PathBuf {
     use std::path::PathBuf;
     #[cfg(windows)]
     let base = std::env::var_os(if cache { "LOCALAPPDATA" } else { "APPDATA" }).map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     #[cfg(not(windows))]
     let base = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/tmp".into()).join(if cache { "Library/Caches" } else { "Library/Application Support" });
-    base.join("P1Viewer")
+    base.join("Rawsight")
+}
+
+/// The app was called P1Viewer until 2026-12: move what its folders hold into the Rawsight ones
+/// (entries not there yet), then drop the old folder once empty. Call before anything writes
+/// there (eframe saves its `app.ron` in the same folder).
+pub fn migrate_user_dirs() {
+    for cache in [false, true] {
+        let new = user_dir(cache);
+        move_into(&new.with_file_name("P1Viewer"), &new);
+    }
+}
+
+fn move_into(old: &Path, new: &Path) {
+    let Ok(entries) = std::fs::read_dir(old) else { return };
+    let _ = std::fs::create_dir_all(new);
+    for e in entries.flatten() {
+        let to = new.join(e.file_name());
+        if !to.exists() {
+            let _ = std::fs::rename(e.path(), to);
+        }
+    }
+    let _ = std::fs::remove_dir(old); // only when empty
 }
 
 pub fn read_meta(path: impl AsRef<Path>) -> Result<Meta> {
@@ -350,6 +372,22 @@ fn oob() -> Error {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn old_folder_moves_into_the_new_one() {
+        let d = std::env::temp_dir().join(format!("rawsight-move-{}", std::process::id()));
+        let (old, new) = (d.join("P1Viewer"), d.join("Rawsight"));
+        std::fs::create_dir_all(old.join("notes")).unwrap();
+        std::fs::write(old.join("app.ron"), "old").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("app.ron"), "new").unwrap(); // already there: kept
+        super::move_into(&old, &new);
+        assert!(new.join("notes").is_dir());
+        assert_eq!(std::fs::read_to_string(new.join("app.ron")).unwrap(), "new");
+        assert!(old.join("app.ron").exists()); // what couldn't move stays, so nothing is lost
+        super::move_into(&d.join("missing"), &new); // no old folder: nothing happens
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// Runs against the real samples when present (skips silently on other machines).
     #[test]
     fn sample_meta_and_preview() {

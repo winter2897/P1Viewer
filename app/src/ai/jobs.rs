@@ -375,22 +375,22 @@ impl Studio {
         }));
     }
 
-    /// Advanced's one "Import…": a `.p1dataset` (training set) or a `.p1model`, by extension.
+    /// Advanced's one "Import…": a `.rsdataset` (training set) or a `.rsmodel`, by extension.
     pub(super) fn import(&mut self, ctx: &egui::Context) {
-        let Some(f) = rfd::FileDialog::new().add_filter("P1Viewer model or training set", &["p1model", "p1dataset"]).pick_file() else { return };
-        match f.extension().is_some_and(|e| e.eq_ignore_ascii_case("p1dataset")) {
+        let Some(f) = rfd::FileDialog::new().add_filter("Rawsight model or training set", &[train::MODEL_EXTS, train::DATASET_EXTS].concat()).pick_file() else { return };
+        match !train::is_model(&f) {
             true => self.import_version(ctx, f),
             false => self.import_model(ctx, f),
         }
     }
 
-    /// Copy a .p1model into the project it was trained for (`train::import_model`) and say so
+    /// Copy a .rsmodel into the project it was trained for (`train::import_model`) and say so
     /// when that isn't the open one, or when it finds classes that project doesn't have. A model
     /// of another project whose class ids all exist in the open one waits in `adopt` instead.
     pub(super) fn import_model(&mut self, ctx: &egui::Context, src: PathBuf) {
         let meta = match detect::read_meta(&src) {
             Ok(m) => m,
-            Err(e) => return self.msg = Some(("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
+            Err(e) => return self.msg = Some(("This file isn't a Rawsight model, or it is damaged.".into(), e.to_string())),
         };
         if let (Some(open), Some(set)) = (&self.project, &self.set) {
             if &meta.project != open && !meta.classes.is_empty() && meta.classes.iter().all(|c| set.class(&c.id).is_some()) {
@@ -427,7 +427,7 @@ impl Studio {
                     }
                     tx.send(Msg::Packed(Ok(format!("Model added to “{into}”")), None));
                 }
-                Err(e) => tx.send(Msg::Banner("This file isn't a P1Viewer model, or it is damaged.".into(), e.to_string())),
+                Err(e) => tx.send(Msg::Banner("This file isn't a Rawsight model, or it is damaged.".into(), e.to_string())),
             }
         }));
     }
@@ -442,10 +442,10 @@ impl Studio {
         }));
     }
 
-    /// Save a dataset version as one `.p1dataset` file, to train on another computer.
+    /// Save a dataset version as one `.rsdataset` file, to train on another computer.
     pub(super) fn export_version(&mut self, ctx: &egui::Context, v: &Path) {
-        let name = format!("{} {}.p1dataset", self.project.as_deref().map(train::dir_name).unwrap_or_default(), name_of(v));
-        let Some(out) = rfd::FileDialog::new().add_filter("P1Viewer dataset", &["p1dataset"]).set_file_name(name).save_file() else { return };
+        let name = format!("{} {}.rsdataset", self.project.as_deref().map(train::dir_name).unwrap_or_default(), name_of(v));
+        let Some(out) = rfd::FileDialog::new().add_filter("Rawsight training set", &["rsdataset"]).set_file_name(name).save_file() else { return };
         let v = v.to_path_buf();
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {
             tx.progress(0.0, "Exporting the training set…");
@@ -454,7 +454,7 @@ impl Studio {
         }));
     }
 
-    /// Add a `.p1dataset` to its project (created from the file's classes if missing), open that
+    /// Add a `.rsdataset` to its project (created from the file's classes if missing), open that
     /// project and choose the version for Train.
     pub(super) fn import_version(&mut self, ctx: &egui::Context, file: PathBuf) {
         self.jobs.insert(J::Pack, spawn(ctx, move |tx, _| {

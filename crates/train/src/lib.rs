@@ -90,7 +90,7 @@ pub struct TrainOpts {
     /// One of `resolutions(arch)`. Use the dataset tile size (no downscale).
     pub resolution: u32,
     pub device: Option<String>,
-    /// Weights to start from: a `.p1model` of the same size (its `weights.pth`) or an RF-DETR
+    /// Weights to start from: a `.rsmodel` of the same size (its `weights.pth`) or an RF-DETR
     /// `.pth`; None = RF-DETR's COCO weights. A matching resume checkpoint wins over it.
     pub start: Option<PathBuf>,
 }
@@ -105,7 +105,7 @@ impl Default for TrainOpts {
 pub enum Event {
     Log(String),
     Epoch { epoch: u32, epochs: u32, loss: f32, map50: Option<f32>, map50_95: Option<f32> },
-    Done { model: PathBuf /* .p1model */ },
+    Done { model: PathBuf /* .rsmodel */ },
     Failed(String),
 }
 
@@ -122,6 +122,7 @@ pub fn env_state() -> EnvState {
         return EnvState::Installing;
     }
     let env = env_dir();
+    relink(&env);
     let state: Value = fs::read(env.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     if state["req"] != sha256_hex(REQUIREMENTS.as_bytes()) || !venv_python(&env).exists() {
         return EnvState::Missing; // also after an app update that changed the pinned requirements
@@ -303,7 +304,7 @@ fn nvidia_hardware(query: Option<&str>, header: Option<&str>) -> Hardware {
     // ponytail: judge the best card (most memory); train.py lets torch pick, which on a
     // two-card machine may be the other one. Pin CUDA_VISIBLE_DEVICES if that ever matters.
     let old_driver = cuda.is_none_or(|v| v < CUDA_MIN);
-    let driver = format!("its NVIDIA driver is too old ({cuda_s}): update it to one with CUDA {}.{} or newer, then restart P1Viewer", CUDA_MIN.0, CUDA_MIN.1);
+    let driver = format!("its NVIDIA driver is too old ({cuda_s}): update it to one with CUDA {}.{} or newer, then restart Rawsight", CUDA_MIN.0, CUDA_MIN.1);
     let Some(&(name, mib, cc)) = gpus.iter().max_by_key(|g| g.1) else { return no(&driver, format!("NVIDIA ? · {cuda_s}")) };
     let gb = (mib + 512) / 1024; // a "6 GB" card reports a little under 6144 MiB on some drivers
     let summary = format!("{name} · {gb} GB · {cuda_s}");
@@ -338,7 +339,7 @@ impl Run {
 }
 
 /// Train on a `dataset::export` folder. `out_dir` keeps checkpoints and `train.log`; if it holds
-/// `last.ckpt` from a cancelled run, training resumes from it. Ends with `Done` (the `.p1model` in
+/// `last.ckpt` from a cancelled run, training resumes from it. Ends with `Done` (the `.rsmodel` in
 /// `models_dir()/<project>/`) or `Failed`.
 pub fn start(dataset: &Path, opts: &TrainOpts, out_dir: &Path) -> io::Result<Run> {
     if !matches!(env_state(), EnvState::Ready { .. }) {
@@ -414,16 +415,16 @@ fn start_in(env: &Path, models: &Path, dataset: &Path, opts: &TrainOpts, out: &P
     Ok(Run { rx, stdin: Mutex::new(stdin) })
 }
 
-/// The run's best weights (train.py evaluates and exports them), kept in the `.p1model`.
+/// The run's best weights (train.py evaluates and exports them), kept in the `.rsmodel`.
 const BEST: &str = "checkpoint_best_total.pth";
-/// `.p1model` entry with the PyTorch weights (a start point for later training; detection ignores it).
+/// `.rsmodel` entry with the PyTorch weights (a start point for later training; detection ignores it).
 const WEIGHTS: &str = "weights.pth";
 
-/// Weights file for `opts.start` (a `.p1model`'s are extracted into `out`) and a line for the log.
+/// Weights file for `opts.start` (a `.rsmodel`'s are extracted into `out`) and a line for the log.
 /// Refuses another size, or a model saved without weights.
 fn start_weights(start: &Path, opts: &TrainOpts, ds: &Value, out: &Path) -> io::Result<(Option<PathBuf>, Option<String>)> {
     let name = start.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if start.extension() != Some(OsStr::new("p1model")) {
+    if !is_model(start) {
         return Ok((Some(start.to_path_buf()), Some(format!("Starting from {name}"))));
     }
     let meta = read_meta(start)?;
@@ -442,9 +443,9 @@ fn start_weights(start: &Path, opts: &TrainOpts, ds: &Value, out: &Path) -> io::
     Ok((Some(dst), Some(note)))
 }
 
-/// The `.p1model` carries training weights (`start` can use it).
-pub fn has_weights(p1model: &Path) -> bool {
-    fs::File::open(p1model).ok().and_then(|f| zip::ZipArchive::new(f).ok()).is_some_and(|z| z.index_for_name(WEIGHTS).is_some())
+/// The `.rsmodel` carries training weights (`start` can use it).
+pub fn has_weights(file: &Path) -> bool {
+    fs::File::open(file).ok().and_then(|f| zip::ZipArchive::new(f).ok()).is_some_and(|z| z.index_for_name(WEIGHTS).is_some())
 }
 
 /// `out_dir` holds a stopped run's `last.ckpt` made with exactly `opts`: `start` continues it.
@@ -484,7 +485,7 @@ fn parse_line(line: &str) -> Option<Line> {
     })
 }
 
-/// Write `<models>/<project>/<yyyymmdd-hhmm>.p1model` (UTC) from a finished run. `ds` is the
+/// Write `<models>/<project>/<yyyymmdd-hhmm>.rsmodel` (UTC) from a finished run. `ds` is the
 /// dataset's `dataset.json` plus `version` (its folder name), kept as `meta.dataset.version`.
 fn package(models: &Path, ds: &Value, onnx: &Path, weights: Option<&Path>, metrics: &Value, resolution: u32, opts: &TrainOpts) -> io::Result<PathBuf> {
     let set = &ds["label_set"];
@@ -521,11 +522,11 @@ fn package(models: &Path, ds: &Value, onnx: &Path, weights: Option<&Path>, metri
         "dataset": {"tiles": ds["stats"]["tiles"], "per_class": ds["stats"]["per_class"], "version": ds["version"]}, "app_version": APP_VERSION.lock().unwrap().clone(),
     });
     let path = unique(&models.join(dir_name(project)), &format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}"));
-    write_p1model(&path, onnx, weights, &meta)?;
+    write_model(&path, onnx, weights, &meta)?;
     Ok(path)
 }
 
-/// After a successful run the weights live in the `.p1model`: drop the ~1.5 GB of checkpoints,
+/// After a successful run the weights live in the `.rsmodel`: drop the ~1.5 GB of checkpoints,
 /// keep `train.log`, `metrics.csv`, `metrics.json`.
 fn clean_run(out: &Path) {
     for e in fs::read_dir(out).into_iter().flatten().flatten() {
@@ -538,11 +539,11 @@ fn clean_run(out: &Path) {
     }
 }
 
-/// `.p1model` = zip of `meta.json` + `model.onnx` (+ `weights.pth`, the PyTorch weights to start
+/// `.rsmodel` = zip of `meta.json` + `model.onnx` (+ `weights.pth`, the PyTorch weights to start
 /// later training from), written via a temp file so a crash never leaves half a model.
-pub fn write_p1model(path: &Path, onnx: &Path, weights: Option<&Path>, meta: &Value) -> io::Result<()> {
+pub fn write_model(path: &Path, onnx: &Path, weights: Option<&Path>, meta: &Value) -> io::Result<()> {
     fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    let tmp = path.with_extension("p1model.part");
+    let tmp = path.with_extension("rsmodel.part");
     let mut z = zip::ZipWriter::new(fs::File::create(&tmp)?);
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).large_file(true);
     z.start_file("meta.json", o).map_err(io::Error::other)?;
@@ -557,19 +558,19 @@ pub fn write_p1model(path: &Path, onnx: &Path, weights: Option<&Path>, meta: &Va
     fs::rename(&tmp, path)
 }
 
-/// `meta.json` of a `.p1model`.
-pub fn read_meta(p1model: &Path) -> io::Result<Value> {
-    let mut z = zip::ZipArchive::new(fs::File::open(p1model)?).map_err(io::Error::other)?;
+/// `meta.json` of a `.rsmodel`.
+pub fn read_meta(file: &Path) -> io::Result<Value> {
+    let mut z = zip::ZipArchive::new(fs::File::open(file)?).map_err(io::Error::other)?;
     let mut s = String::new();
     z.by_name("meta.json").map_err(io::Error::other)?.read_to_string(&mut s)?;
     let meta: Value = serde_json::from_str(&s)?;
     if meta["format"] != 1 || z.by_name("model.onnx").is_err() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a P1Viewer model", p1model.display())));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{}: not a Rawsight model", file.display())));
     }
     Ok(meta)
 }
 
-/// Copy a `.p1model` (e.g. trained on another machine) into `models_dir()/<project>/`: the
+/// Copy a `.rsmodel` (e.g. trained on another machine) into `models_dir()/<project>/`: the
 /// project it was trained for, or `to` (another project with the same class ids).
 pub fn import_model(path: &Path, to: Option<&str>) -> io::Result<PathBuf> {
     import_into(&models_dir(), path, to)
@@ -594,7 +595,7 @@ fn list_in(models: &Path, project: &str) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| p.extension() == Some(OsStr::new("p1model")))
+        .filter(|p| is_model(p))
         .collect();
     v.sort_by(|a, b| b.cmp(a)); // names are timestamps
     v
@@ -607,12 +608,12 @@ pub fn dir_name(project: &str) -> String {
     if s.is_empty() { "default".into() } else { s.into() }
 }
 
-/// `<dir>/<stem>.p1model`, or `<stem>-2…` if taken.
+/// `<dir>/<stem>.rsmodel`, or `<stem>-2…` if taken.
 fn unique(dir: &Path, stem: &str) -> PathBuf {
-    let mut p = dir.join(format!("{stem}.p1model"));
+    let mut p = dir.join(format!("{stem}.rsmodel"));
     let mut n = 2;
     while p.exists() {
-        p = dir.join(format!("{stem}-{n}.p1model"));
+        p = dir.join(format!("{stem}-{n}.rsmodel"));
         n += 1;
     }
     p
@@ -640,6 +641,52 @@ fn sha256_hex(b: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
+
+/// The env was moved (the app's folder was renamed from P1Viewer): point it at itself again.
+/// uv's Python alias (`python/cpython-3.12-…` on macOS / Linux), `venv/bin/python` and
+/// `venv/pyvenv.cfg` hold absolute paths into the old place.
+pub fn relink(env: &Path) {
+    let moved = |p: &str| p.split_once("/ai-env/").or_else(|| p.split_once("\\ai-env\\")).map(|(_, rest)| env.join(rest)).filter(|n| n.exists());
+    #[cfg(unix)]
+    {
+        let fix = |link: &Path| {
+            if let (Ok(t), false) = (fs::read_link(link), link.exists()) {
+                if let Some(n) = moved(&t.to_string_lossy()) {
+                    let _ = fs::remove_file(link);
+                    let _ = std::os::unix::fs::symlink(n, link);
+                }
+            }
+        };
+        // the alias first: the venv's paths go through it
+        for e in fs::read_dir(env.join("python")).into_iter().flatten().flatten() {
+            fix(&e.path());
+        }
+        fix(&env.join("venv/bin/python"));
+    }
+    let cfg = env.join("venv/pyvenv.cfg");
+    if let Ok(s) = fs::read_to_string(&cfg) {
+        let fixed: String = s
+            .lines()
+            .map(|l| match l.split_once(" = ") {
+                Some(("home", h)) if !Path::new(h).exists() => moved(h).map_or(l.to_string(), |n| format!("home = {}", n.display())),
+                _ => l.to_string(),
+            })
+            .map(|l| l + "\n")
+            .collect();
+        if fixed != s {
+            let _ = fs::write(&cfg, fixed);
+        }
+    }
+}
+
+/// A model file: `.rsmodel`, or `.p1model` from before the app was renamed.
+pub fn is_model(p: &Path) -> bool {
+    p.extension().is_some_and(|e| MODEL_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Model and training-set file extensions (new first; the old names still open).
+pub const MODEL_EXTS: [&str; 2] = ["rsmodel", "p1model"];
+pub const DATASET_EXTS: [&str; 2] = ["rsdataset", "p1dataset"];
 
 fn venv_python(env: &Path) -> PathBuf {
     env.join(if cfg!(windows) { "venv/Scripts/python.exe" } else { "venv/bin/python" })

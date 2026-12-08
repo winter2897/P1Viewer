@@ -170,7 +170,7 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
         }
         Job::Raw(p, tier) => {
             let t0 = std::time::Instant::now();
-            if timing() && is_iiq(&p) && std::env::var_os("P1_PAGEIN").is_none_or(|v| v != "0") {
+            if timing() && is_iiq(&p) && std::env::var_os("RAWSIGHT_PAGEIN").is_none_or(|v| v != "0") {
                 page_in(&p);
             }
             let t_read = t0.elapsed();
@@ -217,10 +217,10 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
     }
 }
 
-/// `P1_TIMING=1`: log RAW read/decode/upload/first-paint times to stderr.
+/// `RAWSIGHT_TIMING=1`: log RAW read/decode/upload/first-paint times to stderr.
 pub fn timing() -> bool {
     static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var_os("P1_TIMING").is_some_and(|v| v != "0"))
+    *T.get_or_init(|| std::env::var_os("RAWSIGHT_TIMING").is_some_and(|v| v != "0"))
 }
 
 /// Timing only: read the file sequentially so "read" (page-in) and "decode" are measured apart.

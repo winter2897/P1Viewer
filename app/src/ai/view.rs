@@ -594,7 +594,7 @@ impl Studio {
         ui::heading(ui, "Move to another computer", |ui| {
             let blocked = if busy { Some("Wait for training to finish") } else { self.running(J::Pack).map(|_| "Busy…") };
             import = ui::button(ui, ph::FILE_ARROW_UP, "Import…", Kind::Secondary, blocked);
-            ui.label(RichText::new("a model (.p1model) or a training set (.p1dataset)").size(11.0).color(DIM));
+            ui.label(RichText::new("a model (.rsmodel) or a training set (.rsdataset)").size(11.0).color(DIM));
         });
         if import {
             self.import(ui.ctx());
@@ -689,7 +689,7 @@ impl Studio {
             if let Some(e) = &in_use_err {
                 r.response.on_disabled_hover_text(e);
             }
-            pick = ui.button("Model file…").on_hover_text(".p1model of the same size, or an RF-DETR .pth").clicked();
+            pick = ui.button("Model file…").on_hover_text(".rsmodel of the same size, or an RF-DETR .pth").clicked();
         });
         if pick {
             self.pick_start();

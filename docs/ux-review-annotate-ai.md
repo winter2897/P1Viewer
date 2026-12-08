@@ -1,9 +1,9 @@
-# P1Viewer — Annotate + AI Studio UX review (first-time, non-ML inspector)
+# Rawsight — Annotate + AI Studio UX review (first-time, non-ML inspector)
 
 Build: `main` @ 6a38ebc, release, scratch copy + scripted-input harness (no product code changed).
 Run: temp HOME, APFS clones of 8 IIQs in 3 "flights" (`flightA` 4, `flightB` 2, `flightC` 2).
 Fixtures for the AI half (real training needs a ~1 GB install): 136 "Rust / corrosion" + 38 "Bird nest" labels, 3 pending
-suggestions (91 / 62 / 31 %), one dataset version, one fake `.p1model` (meta OK, ONNX invalid → also shows the load-error UX).
+suggestions (91 / 62 / 31 %), one dataset version, one fake `.rsmodel` (meta OK, ONNX invalid → also shows the load-error UX).
 Screenshots: `review/shots/NN-*.png` (2800×1784, 2× of a 1400×892 window). Shot numbers are cited as **[S07]**.
 Harness note: a shot is saved one frame after it is requested, so 10–13 show the state *after* the next scripted key
 (10 = after the first D, 11 = after the second D, 13 = after Esc). The box popover did not render under the harness; the
@@ -133,7 +133,7 @@ Fix: use `train::import_model`; if its classes aren't the project's, say which o
 
 ### 15. Raw error text  ★
 "Couldn't load the model: Failed to load model because protobuf parsing failed." [S21]. Code: `app/src/ai/mod.rs:607`.
-Fix: "This model file is damaged or from a newer P1Viewer. Import it again or retrain." (raw text on hover).
+Fix: "This model file is damaged or from a newer Rawsight. Import it again or retrain." (raw text on hover).
 
 ### 16. Small polish
 - Panel "New project" name field isn't focused when the popup opens — `app/src/notes.rs:1015` (Studio's is: `view.rs:134`).

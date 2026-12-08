@@ -3,12 +3,12 @@
 //!
 //!   cargo run -p pipeline --example gpu_demo --release [-- file.IIQ]
 //!
-//! Automation (env vars): P1_ADJ='{"exposure":1}' initial adjustments (JSON);
-//! P1_VIEW=scale,turns fixed zoom (1.0 = 100%) and quarter turns;
-//! P1_EDIT_CROP=1 show the uncropped image with the crop drawn as an overlay;
-//! P1_BIG=1 upscale to 11664x8750 U16 (RAW-size upload test);
-//! P1_BENCH=1 animate sliders for 300 frames and print frame times;
-//! P1_SHOT=out.png save a window screenshot, export the same adjustments at the
+//! Automation (env vars): RAWSIGHT_ADJ='{"exposure":1}' initial adjustments (JSON);
+//! RAWSIGHT_VIEW=scale,turns fixed zoom (1.0 = 100%) and quarter turns;
+//! RAWSIGHT_EDIT_CROP=1 show the uncropped image with the crop drawn as an overlay;
+//! RAWSIGHT_BIG=1 upscale to 11664x8750 U16 (RAW-size upload test);
+//! RAWSIGHT_BENCH=1 animate sliders for 300 frames and print frame times;
+//! RAWSIGHT_SHOT=out.png save a window screenshot, export the same adjustments at the
 //! displayed size next to it, print the difference, quit.
 
 use pipeline::gpu::{self, ImageId, View};
@@ -22,7 +22,7 @@ const ID: ImageId = ImageId(1);
 fn main() -> eframe::Result {
     let path = std::env::args().nth(1).unwrap_or(DEFAULT.into());
     let mut img = iiq::read_preview(&path).expect("read preview");
-    if std::env::var_os("P1_BIG").is_some() {
+    if std::env::var_os("RAWSIGHT_BIG").is_some() {
         let buf = image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(img.width, img.height, match img.pixels {
             iiq::Pixels::U8(v) => v,
             _ => unreachable!(),
@@ -30,7 +30,7 @@ fn main() -> eframe::Result {
         let big = buf.resize_exact(11664, 8750, image::imageops::FilterType::Triangle).into_rgb16();
         img = iiq::Image { width: 11664, height: 8750, pixels: iiq::Pixels::U16(big.into_raw()) };
     }
-    let adj: Adjustments = std::env::var("P1_ADJ").ok().map(|s| serde_json::from_str(&s).expect("P1_ADJ json")).unwrap_or_default();
+    let adj: Adjustments = std::env::var("RAWSIGHT_ADJ").ok().map(|s| serde_json::from_str(&s).expect("RAWSIGHT_ADJ json")).unwrap_or_default();
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: gpu::wgpu_configuration(),
@@ -47,7 +47,7 @@ fn main() -> eframe::Result {
             gpu::upload(&rs, ID, &img);
             eprintln!("upload {}x{}: {:?}", img.width, img.height, t.elapsed());
             let mids = [0.5; 4];
-            let v: Vec<f32> = std::env::var("P1_VIEW").unwrap_or_default().split(',').filter_map(|s| s.parse().ok()).collect();
+            let v: Vec<f32> = std::env::var("RAWSIGHT_VIEW").unwrap_or_default().split(',').filter_map(|s| s.parse().ok()).collect();
             Ok(Box::new(Demo {
                 rs,
                 img,
@@ -60,11 +60,11 @@ fn main() -> eframe::Result {
                 frame: 0,
                 last: Instant::now(),
                 times: Vec::new(),
-                shot: std::env::var("P1_SHOT").ok(),
+                shot: std::env::var("RAWSIGHT_SHOT").ok(),
                 shot_img: Arc::new(Mutex::new(None)),
                 shot_rect: egui::Rect::NOTHING,
-                bench: std::env::var_os("P1_BENCH").is_some(),
-                edit_crop: std::env::var_os("P1_EDIT_CROP").is_some(),
+                bench: std::env::var_os("RAWSIGHT_BENCH").is_some(),
+                edit_crop: std::env::var_os("RAWSIGHT_EDIT_CROP").is_some(),
             }))
         }),
     )
@@ -176,7 +176,7 @@ impl Demo {
             eprintln!("export {} -> {r:?} in {:?}", out.display(), t.elapsed());
         }
         ui.separator();
-        if let Some(h) = gpu::histogram(&self.rs, ID).filter(|_| std::env::var_os("P1_NOHIST").is_none()) {
+        if let Some(h) = gpu::histogram(&self.rs, ID).filter(|_| std::env::var_os("RAWSIGHT_NOHIST").is_none()) {
             let (r, p) = ui.allocate_painter(egui::vec2(256.0, 90.0), egui::Sense::hover());
             p.rect_filled(r.rect, 2.0, egui::Color32::from_gray(20));
             let peak = h.iter().flat_map(|c| c[2..254].iter()).copied().max().unwrap_or(1).max(1) as f32;

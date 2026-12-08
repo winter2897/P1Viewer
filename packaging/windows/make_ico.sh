@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Regenerate P1Viewer.ico from ../AppIcon-1024.png (macOS only: sips + stdlib python3).
+# Regenerate Rawsight.ico from ../AppIcon-1024.png (macOS only: sips + stdlib python3).
 # Crops the macOS 100px grid margin so the icon fills the Windows tile; every
 # size is stored as a PNG entry (valid in .ico since Windows Vista).
 set -euo pipefail
@@ -17,6 +17,6 @@ off = 6 + 16 * len(sizes)
 for s, p in zip(sizes, pngs):
     out += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(p), off)
     off += len(p)
-open("P1Viewer.ico", "wb").write(out + b"".join(pngs))
+open("Rawsight.ico", "wb").write(out + b"".join(pngs))
 PY
 rm -rf "$T"

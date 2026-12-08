@@ -26,12 +26,12 @@ jobs:
         run: cargo test --workspace # sample-file tests skip when the IIQ samples are absent
 
       - name: Build
-        run: cargo build --release -p p1viewer
+        run: cargo build --release -p rawsight
 
       - name: Version
         id: ver
         run: |
-          $v = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'p1viewer').version
+          $v = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'rawsight').version
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Installer (Inno Setup)
@@ -41,19 +41,19 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" packaging\windows\P1Viewer.iss
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" packaging\windows\Rawsight.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Package
         run: |
           $v = "${{ steps.ver.outputs.version }}"
           New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive -Path target\release\P1Viewer.exe, target\release\DirectML.dll, LICENSE, README.md -DestinationPath "dist\P1Viewer-$v-windows-x64.zip"
-          Copy-Item "target\installer\P1Viewer-$v-Setup.exe" dist\
+          Compress-Archive -Path target\release\Rawsight.exe, target\release\DirectML.dll, LICENSE, README.md -DestinationPath "dist\Rawsight-$v-windows-x64.zip"
+          Copy-Item "target\installer\Rawsight-$v-Setup.exe" dist\
 
       - uses: actions/upload-artifact@v5
         with:
-          name: P1Viewer-${{ steps.ver.outputs.version }}-windows-x64
+          name: Rawsight-${{ steps.ver.outputs.version }}-windows-x64
           path: dist/*
           if-no-files-found: error
 

@@ -98,9 +98,9 @@ pub struct App {
     arrived: Option<(f64, std::time::Instant)>,
     /// Browsing direction (+1 / -1): which neighbour gets prefetched.
     step_dir: isize,
-    /// P1_TIMING: textures not painted yet -> (decode submitted, label).
+    /// RAWSIGHT_TIMING: textures not painted yet -> (decode submitted, label).
     fresh: HashMap<ImageId, (std::time::Instant, String)>,
-    /// P1_TIMING: tier the view needed last frame (logs the moment full res becomes needed).
+    /// RAWSIGHT_TIMING: tier the view needed last frame (logs the moment full res becomes needed).
     last_need: Option<Tier>,
     /// Screen points per full-res pixel; None = fit.
     zoom: Option<f32>,
@@ -981,7 +981,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new(ph::FOLDER_SIMPLE).color(BLUE).size(14.0));
-                let dname = self.dir.as_ref().map(|d| name(d)).unwrap_or_else(|| "P1Viewer".into());
+                let dname = self.dir.as_ref().map(|d| name(d)).unwrap_or_else(|| "Rawsight".into());
                 let d = ui.add(flat(format!("{dname} {}", ph::CARET_UP_DOWN)));
                 egui::Popup::menu(&d).show(|ui| {
                     if ui.button(format!("{}  Open Folder…", ph::FOLDER_OPEN)).clicked() {

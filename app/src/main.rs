@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! P1Viewer: native macOS viewer for Phase One IIQ files.
+//! Rawsight: native macOS viewer for Phase One IIQ files.
 
 mod adjust;
 mod ai;
@@ -21,6 +21,8 @@ use std::sync::Arc;
 static ALLOC: bigalloc::BigMmap = bigalloc::BigMmap;
 
 fn main() -> eframe::Result {
+    iiq::migrate_user_dirs(); // before eframe writes app.ron there
+    train::relink(&train::env_dir()); // a moved folder's venv points at the old path
     train::set_app_version(env!("CARGO_PKG_VERSION"));
     let arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     // Empty icon = eframe leaves the Dock icon alone (else it swaps in the egui logo at launch).
@@ -36,8 +38,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 920.0])
             .with_min_inner_size([760.0, 480.0])
-            .with_title("P1Viewer")
-            .with_app_id("P1Viewer")
+            .with_title("Rawsight")
+            .with_app_id("Rawsight")
             .with_icon(icon)
             // macOS only (winit ignores these elsewhere): content under the traffic lights; Windows keeps a normal title bar.
             .with_fullsize_content_view(true)
@@ -49,7 +51,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "P1Viewer",
+        "Rawsight",
         opts,
         Box::new(move |cc| {
             canvas::init(cc);

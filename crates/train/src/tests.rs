@@ -52,11 +52,11 @@ fn hardware_parsing() {
     assert!(nv("NVIDIA GeForce GTX 1660 Ti, 5936, 7.5", "13.2").why.is_none()); // reports a bit under 6 GB
     assert_eq!(nv("NVIDIA GeForce GTX 1080, 8192, 6.1", "13.2").why.as_deref(), Some("its NVIDIA GeForce GTX 1080 is too old, training needs an RTX 20 / GTX 16 series card or newer"));
     assert_eq!(nv("NVIDIA GeForce GTX 1650, 4096, 7.5", "13.2").why.as_deref(), Some("its NVIDIA GeForce GTX 1650 has 4 GB of graphics memory, training needs 6 GB"));
-    assert_eq!(nv("NVIDIA GeForce RTX 3060, 12288, 8.6", "12.8").why.as_deref(), Some("its NVIDIA driver is too old (CUDA 12.8): update it to one with CUDA 13.2 or newer, then restart P1Viewer"));
+    assert_eq!(nv("NVIDIA GeForce RTX 3060, 12288, 8.6", "12.8").why.as_deref(), Some("its NVIDIA driver is too old (CUDA 12.8): update it to one with CUDA 13.2 or newer, then restart Rawsight"));
     // two cards: the larger one counts
     assert!(nv("NVIDIA T400, 2048, 7.5\nNVIDIA RTX A4000, 16376, 8.6\n", "13.2").why.is_none());
     // a driver too old for the compute_cap field: the query fails, the header still has CUDA
-    assert_eq!(nvidia_hardware(None, Some(&head("11.4"))).why.as_deref(), Some("its NVIDIA driver is too old (CUDA 11.4): update it to one with CUDA 13.2 or newer, then restart P1Viewer"));
+    assert_eq!(nvidia_hardware(None, Some(&head("11.4"))).why.as_deref(), Some("its NVIDIA driver is too old (CUDA 11.4): update it to one with CUDA 13.2 or newer, then restart Rawsight"));
     assert_eq!(nvidia_hardware(None, None).why.as_deref(), Some("it needs an NVIDIA graphics card (RTX 20 / GTX 16 series or newer)"));
 }
 
@@ -71,7 +71,7 @@ fn dataset_json() -> Value {
 }
 
 #[test]
-fn p1model_round_trip() {
+fn model_round_trip() {
     let d = tmp("pkg");
     let onnx = d.join("model.onnx");
     fs::write(&onnx, b"not really onnx").unwrap();
@@ -201,12 +201,12 @@ fn synthetic_dataset(dir: &Path, size: u32) {
 }
 
 /// Real install + 1-epoch training through the public API. Downloads ~2 GB.
-/// `P1_TEST_HOME=<dir>` reuses an env installed by a previous run; never the real user dir.
+/// `RAWSIGHT_TEST_HOME=<dir>` reuses an env installed by a previous run; never the real user dir.
 /// cargo test -p train --release -- --ignored --nocapture end_to_end
 #[test]
 #[ignore]
 fn end_to_end() {
-    let home = std::env::var_os("P1_TEST_HOME").map(PathBuf::from).unwrap_or_else(|| tmp("home"));
+    let home = std::env::var_os("RAWSIGHT_TEST_HOME").map(PathBuf::from).unwrap_or_else(|| tmp("home"));
     fs::create_dir_all(&home).unwrap();
     std::env::set_var(if cfg!(windows) { "APPDATA" } else { "HOME" }, &home);
     assert!(env_dir().starts_with(&home));
@@ -248,4 +248,26 @@ fn end_to_end() {
     assert!(!work.join("run/last.ckpt").exists() && !work.join("run/checkpoint_best_total.pth").exists());
     assert!(work.join("run/train.log").exists());
     fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn relink_after_the_folder_moved() {
+    let env = tmp("relink").join("ai-env");
+    fs::create_dir_all(env.join("python/cpython-3.12.16/bin")).unwrap();
+    fs::write(env.join("python/cpython-3.12.16/bin/python3.12"), "").unwrap();
+    let bin = env.join("python/cpython/bin"); // through uv's alias, as the real env
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/gone/P1Viewer/ai-env/python/cpython-3.12.16", env.join("python/cpython")).unwrap();
+    #[cfg(not(unix))]
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(env.join("venv/bin")).unwrap();
+    fs::write(env.join("venv/pyvenv.cfg"), "home = /gone/P1Viewer/ai-env/python/cpython/bin\nversion_info = 3.12\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/gone/P1Viewer/ai-env/python/cpython/bin/python3.12", env.join("venv/bin/python")).unwrap();
+    relink(&env);
+    assert_eq!(fs::read_to_string(env.join("venv/pyvenv.cfg")).unwrap(), format!("home = {}\nversion_info = 3.12\n", bin.display()));
+    #[cfg(unix)]
+    assert_eq!(fs::read_link(env.join("venv/bin/python")).unwrap(), bin.join("python3.12"));
+    relink(&env); // nothing to do the second time
+    assert!(fs::read_to_string(env.join("venv/pyvenv.cfg")).unwrap().starts_with(&format!("home = {}", bin.display())));
 }

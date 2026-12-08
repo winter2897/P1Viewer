@@ -1,16 +1,16 @@
 //! Windows only: embed the exe icon and version info. No-op on every other target.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../packaging/windows/P1Viewer.ico");
+    println!("cargo:rerun-if-changed=../packaging/windows/Rawsight.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     // FileVersion/ProductVersion come from CARGO_PKG_VERSION.
     winresource::WindowsResource::new()
-        .set_icon("../packaging/windows/P1Viewer.ico")
-        .set("ProductName", "P1Viewer")
-        .set("FileDescription", "P1Viewer")
-        .set("OriginalFilename", "P1Viewer.exe")
+        .set_icon("../packaging/windows/Rawsight.ico")
+        .set("ProductName", "Rawsight")
+        .set("FileDescription", "Rawsight")
+        .set("OriginalFilename", "Rawsight.exe")
         .compile()
         .or_else(|e| match cfg!(windows) {
             true => Err(e),

@@ -1,10 +1,10 @@
 [package]
-name = "p1viewer"
+name = "rawsight"
 version = "0.1.1"
 edition = "2021"
 
 [[bin]]
-name = "P1Viewer"
+name = "Rawsight"
 path = "src/main.rs"
 
 [build-dependencies]

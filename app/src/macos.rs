@@ -21,7 +21,7 @@ const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 
 define_class!(
     #[unsafe(super(NSObject))]
-    #[name = "P1ViewerOpenHandler"]
+    #[name = "RawsightOpenHandler"]
     struct Handler;
 
     impl Handler {

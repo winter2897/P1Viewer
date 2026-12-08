@@ -1,4 +1,4 @@
-//! Runs a `.p1model` (ONNX) over full-res images, tile by tile. Contract: PLAN.md §9.2.
+//! Runs a `.rsmodel` (ONNX) over full-res images, tile by tile. Contract: PLAN.md §9.2.
 //!
 //! Model contract (RF-DETR ONNX export): input `[N, 3, R, R]` f32 RGB, `[0,1]` then
 //! ImageNet mean/std; outputs `dets` `[N, Q, 4]` normalised cxcywh and `labels`
@@ -15,7 +15,7 @@ use ort::value::Tensor;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// `meta.json` of a `.p1model`.
+/// `meta.json` of a `.rsmodel`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meta {
@@ -59,13 +59,13 @@ pub struct Metrics {
     pub per_class: std::collections::BTreeMap<String, f32>,
 }
 
-/// `meta.json` of a `.p1model` only, without loading the network (for model lists).
-pub fn read_meta(p1model: &Path) -> io::Result<Meta> {
-    serde_json::from_slice(&read_entry(p1model, "meta.json")?).map_err(err)
+/// `meta.json` of a `.rsmodel` only, without loading the network (for model lists).
+pub fn read_meta(file: &Path) -> io::Result<Meta> {
+    serde_json::from_slice(&read_entry(file, "meta.json")?).map_err(err)
 }
 
-fn read_entry(p1model: &Path, name: &str) -> io::Result<Vec<u8>> {
-    let mut zip = zip::ZipArchive::new(std::fs::File::open(p1model)?).map_err(err)?;
+fn read_entry(file: &Path, name: &str) -> io::Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(file)?).map_err(err)?;
     let mut f = zip.by_name(name).map_err(|e| err(format!("{name}: {e}")))?;
     let mut v = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut v)?;
@@ -115,10 +115,10 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 }
 
 impl Model {
-    /// Opens a `.p1model`. Set `P1VIEWER_DETECT_CPU=1` to skip the GPU/NPU provider.
-    pub fn load(p1model: &Path) -> io::Result<Model> {
-        let meta = read_meta(p1model)?;
-        let onnx = read_entry(p1model, "model.onnx")?;
+    /// Opens a `.rsmodel`. Set `RAWSIGHT_DETECT_CPU=1` to skip the GPU/NPU provider.
+    pub fn load(file: &Path) -> io::Result<Model> {
+        let meta = read_meta(file)?;
+        let onnx = read_entry(file, "model.onnx")?;
         if meta.tile < 32 || !(0.0..0.9).contains(&meta.overlap) || meta.classes.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -126,7 +126,7 @@ impl Model {
             ));
         }
 
-        let cpu_only = std::env::var_os("P1VIEWER_DETECT_CPU").is_some_and(|v| v != "0");
+        let cpu_only = std::env::var_os("RAWSIGHT_DETECT_CPU").is_some_and(|v| v != "0");
         // Accelerator first; if it can't take the model, plain CPU.
         let (session, provider) = match if cpu_only { None } else { accelerated(&onnx) } {
             Some(Ok(s)) => s,
@@ -244,7 +244,7 @@ fn builder() -> io::Result<ort::session::builder::SessionBuilder> {
     let env = match ENV.get() {
         Some(e) => e,
         None => {
-            let e = ort::init().with_name("p1viewer").build().map_err(err)?;
+            let e = ort::init().with_name("rawsight").build().map_err(err)?;
             ENV.get_or_init(|| e)
         }
     };
@@ -659,13 +659,13 @@ mod tests {
     }
 
     /// Smoke test on real data; skipped unless both files exist:
-    /// `P1MODEL=/path/x.p1model P1IIQ=/path/a.IIQ[:/path/b.IIQ] cargo test -p detect --release -- --ignored --nocapture`
+    /// `RAWSIGHT_MODEL=/path/x.rsmodel RAWSIGHT_IIQ=/path/a.IIQ[:/path/b.IIQ] cargo test -p detect --release -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn smoke() {
-        let (Some(m), Some(files)) = (std::env::var_os("P1MODEL"), std::env::var("P1IIQ").ok())
+        let (Some(m), Some(files)) = (std::env::var_os("RAWSIGHT_MODEL"), std::env::var("RAWSIGHT_IIQ").ok())
         else {
-            eprintln!("P1MODEL / P1IIQ not set, skipping");
+            eprintln!("RAWSIGHT_MODEL / RAWSIGHT_IIQ not set, skipping");
             return;
         };
         let t = std::time::Instant::now();

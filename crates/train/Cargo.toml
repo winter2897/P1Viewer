@@ -7,7 +7,7 @@ edition = "2021"
 iiq.workspace = true # user_dir()
 serde_json.workspace = true
 sha2 = "0.10"
-zip = { version = "2", default-features = false } # .p1model is stored, not deflated (ONNX weights don't compress)
+zip = { version = "2", default-features = false } # .rsmodel is stored, not deflated (ONNX weights don't compress)
 
 [dev-dependencies]
 image.workspace = true # synthetic dataset for the end-to-end test
