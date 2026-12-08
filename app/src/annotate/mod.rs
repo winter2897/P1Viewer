@@ -300,10 +300,23 @@ impl Notes {
 
     /// Close the popover (↩, ⌘↩, OK, Esc, click-away): the note stays (⌘Z removes it), its edits
     /// become one undo step, and nothing is selected, so a class key picks the class of the next box.
+    /// A pin left with no text is dropped: one made in this popover leaves no trace (no undo step).
     fn close_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
-        self.undo.truncate(e.hist + 1);
         self.sel = None;
+        let empty = |n: &Note| n.id == e.id && n.kind == Kind::Pin && n.class.is_none() && n.text.trim().is_empty();
+        if self.list.iter().any(empty) {
+            self.list.retain(|n| !empty(n));
+            if self.undo.get(e.hist).is_some_and(|before| !before.iter().any(|n| n.id == e.id)) {
+                // made in this popover: back to the state before it, as if never placed
+                self.undo.truncate(e.hist);
+                self.saved = self.list.clone();
+                self.write();
+                return;
+            }
+            self.save();
+        }
+        self.undo.truncate(e.hist + 1);
     }
 
     /// Open the popover on `id`.

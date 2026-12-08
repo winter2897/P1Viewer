@@ -96,6 +96,12 @@ fn annotate_mode() {
     assert_eq!((r.notes.list.len(), r.notes.edit.is_none(), r.notes.label), (2, true, true));
     r.key_mod(Key::Z, Modifiers::COMMAND); // drawn + typed = one undo step
     assert_eq!(r.notes.list.len(), 1);
+    // a pin closed with no text is not kept, and leaves no undo step
+    let undo = r.notes.undo.len();
+    r.drag(pos2(600.0, 500.0), pos2(600.0, 500.0));
+    assert_eq!(r.notes.list.len(), 2);
+    r.key(Key::Escape);
+    assert_eq!((r.notes.list.len(), r.notes.undo.len()), (1, undo));
 
     // draw, Esc: the box stays, unselected, Annotate stays on; ⌘Z removes it
     r.drag(pos2(500.0, 300.0), pos2(600.0, 400.0));
