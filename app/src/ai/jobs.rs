@@ -500,9 +500,10 @@ pub(super) fn dir_size(dir: &Path) -> u64 {
 
 /// After an import into project `into`: where the model went if not the open project, and
 /// classes `into` lacks.
-/// A project for an imported model whose project isn't here: its classes (names, colours), keys 1–9.
+/// A project for an imported model whose project isn't here: its classes (names, colours; not the
+/// blank ids of a COCO model's gaps), keys 1–9.
 fn project_of(meta: &detect::Meta, name: &str) -> notes::LabelSet {
-    let classes = meta.classes.iter().enumerate().map(|(i, c)| notes::Class { id: c.id.clone(), name: c.name.clone(), color: c.color, key: char::from_digit(i as u32 + 1, 10).filter(|_| i < 9) }).collect();
+    let classes = meta.classes.iter().filter(|c| !c.id.is_empty()).enumerate().map(|(i, c)| notes::Class { id: c.id.clone(), name: c.name.clone(), color: c.color, key: char::from_digit(i as u32 + 1, 10).filter(|_| i < 9) }).collect();
     notes::LabelSet { name: name.into(), classes, ..Default::default() }
 }
 
@@ -689,7 +690,8 @@ mod tests {
         assert_eq!(import_note(&meta, "Poles A", Some("Poles A"), Some(&set)), None);
         assert_eq!(import_note(&meta, "Mine", Some("Mine"), Some(&set)), None); // adopted into the open project
         assert_eq!(class_note(&file, &set), None);
-        let made = project_of(&meta, "Poles A");
+        let gap = detect::Meta { classes: [vec![class("", "")], meta.classes.clone()].concat(), ..meta.clone() };
+        let made = project_of(&gap, "Poles A");
         assert_eq!((made.name.as_str(), made.classes.len(), made.classes[1].name.as_str(), made.classes[1].key), ("Poles A", 2, "Bird nest", Some('2')));
     }
 }
