@@ -145,14 +145,14 @@ impl Notes {
     }
 
     /// Class editor (header menu's Edit classes): colour, name, 1-key shortcut, delete; add class
-    /// (its name focused and selected; Enter in the last name adds another).
+    /// (its name focused and selected; Enter only commits the name, it never adds a class).
     pub(super) fn labels_ui(&mut self, ui: &mut Ui) {
         let Some(set) = &mut self.set else { return };
         let bar = section(ui, "Classes");
         if pill(ui, Rect::from_center_size(pos2(bar.right() - PAD - 28.0, bar.center().y), vec2(56.0, 22.0)), "Close", BLUE, true, 12.0).clicked() {
             self.labels = false;
         }
-        let (mut changed, mut del, mut key, mut add) = (false, None, None, false);
+        let (mut changed, mut del, mut key) = (false, None, None);
         let last = set.classes.len().wrapping_sub(1);
         if set.classes.is_empty() {
             hint(ui, "No classes yet. Add the defect types this customer wants found.", PAD);
@@ -193,7 +193,6 @@ impl Notes {
                 st.store(ui.ctx(), te.id);
                 te.request_focus();
             }
-            add |= i == last && te.lost_focus() && ui.input(|inp| inp.key_pressed(Key::Enter));
             // shortcut keycap
             let kr = Rect::from_min_size(pos2(name.right() + 6.0, name.top()), vec2(24.0, name.height()));
             ui.painter().rect(kr, 6.0, Color32::from_black_alpha(60), Stroke::new(1.0, Color32::from_white_alpha(25)), egui::StrokeKind::Inside);
@@ -222,7 +221,7 @@ impl Notes {
         }
         ui.painter().text(pos2(r.left() + PAD + 9.0, r.center().y), Align2::CENTER_CENTER, ph::PLUS, FontId::proportional(13.0), BLUE);
         ui.painter().text(pos2(r.left() + PAD + 26.0, r.center().y), Align2::LEFT_CENTER, "Add class", semibold(12.0), BLUE);
-        if resp.clicked() || add {
+        if resp.clicked() {
             new_class(set);
             (changed, self.focus_class) = (true, true);
         }

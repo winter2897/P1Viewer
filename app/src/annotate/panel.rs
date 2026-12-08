@@ -167,7 +167,7 @@ impl Notes {
                     if let Some(k) = c.key {
                         keycap(p, pos2(nx + 6.0, y), &k.to_string());
                     }
-                                        let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { GREEN } else { DIM });
+                    let t = p.text(pos2(x1, r.bottom() - 8.0), Align2::RIGHT_CENTER, format!("{n}/{}", notes::MIN_PER_CLASS), FontId::proportional(10.0), if done { GREEN } else { DIM });
                     let track = Rect::from_min_max(pos2(x0 + 14.0, r.bottom() - 9.0), pos2(t.left() - 8.0, r.bottom() - 7.0));
                     p.rect_filled(track, 1.0, Color32::from_white_alpha(28));
                     let f = (n as f32 / notes::MIN_PER_CLASS as f32).min(1.0);
@@ -253,7 +253,8 @@ impl Notes {
         // the Studio hasn't loaded the panel's project (or its removal) yet: say nothing for that frame
         let st = if (st.action == A::NewProject) == project.is_none() { st } else { crate::ai::Status::default() };
         let finding = ai.suggest_progress().is_some();
-        let button = bar_button(&st.action, finding);
+        // the open class editor has its own "Add class" row: no second button for the same thing
+        let button = bar_button(&st.action, finding).filter(|_| !(self.labels && st.action == A::AddClasses));
         // Find, and Train again (Find moves into its ▾), are split buttons: the caret has "This image only"
         let split = matches!(st.action, A::Find | A::TrainAgain);
         let c = ui.cursor().min;

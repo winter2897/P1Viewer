@@ -285,7 +285,8 @@ pub(super) fn decide(project: bool, working: Option<f32>, ready: Vec<String>, mo
 /// needs; true when it only needs images marked done (its labels wait in images not done yet).
 fn label_hint(classes: &[notes::Class], h: &Health) -> (String, bool) {
     let get = |m: &BTreeMap<String, usize>, id: &str| m.get(id).copied().unwrap_or(0);
-    let Some(c) = classes.iter().max_by_key(|c| get(&h.done, &c.id)) else { return (ADD_CLASSES.into(), false) };
+    // the first class wins a tie (`max_by_key` alone takes the last: a just-added empty class)
+    let Some(c) = classes.iter().rev().max_by_key(|c| (get(&h.done, &c.id), get(&h.open, &c.id))) else { return (ADD_CLASSES.into(), false) };
     let need = MIN_PER_CLASS.saturating_sub(get(&h.done, &c.id));
     match get(&h.open, &c.id) {
         o if o >= need => (format!("Mark images done: {} of {} wait in images not done yet.", plural(o, "label"), c.name), true),
@@ -441,6 +442,7 @@ mod tests {
         assert_eq!(label_hint(&[], &h).0, "Add the defect classes to label.");
         h.done.insert("rust".into(), 70);
         assert_eq!(label_hint(&[c("nest"), c("rust")], &h).0, "Label 30 more rust to train.");
+        assert_eq!(label_hint(&[c("nest"), c("new")], &Health::default()).0, "Label 100 more nest to train."); // a tie: the first class, not the one just added
         h.open.insert("rust".into(), 5);
         assert_eq!(label_hint(&[c("rust")], &h).0, "Label 30 more rust to train (5 of them in images not done yet).");
         h.open.insert("rust".into(), 32);

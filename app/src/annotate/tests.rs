@@ -369,7 +369,7 @@ fn flow_suggested(ai: &crate::ai::Studio, p: &std::path::Path) -> usize {
 }
 
 #[test]
-fn add_class_types_its_name_and_enter_adds_another() {
+fn add_class_types_its_name_and_enter_only_commits() {
     let mut r = rig("/nonexistent/notes-ui-addclass.IIQ");
     let mut set = notes::LabelSet { name: "rig-addclass".into(), ..Default::default() };
     super::project::new_class(&mut set); // what Add class does
@@ -382,9 +382,9 @@ fn add_class_types_its_name_and_enter_adds_another() {
     r.frame_ui(vec![enter(true)], ui);
     r.frame_ui(vec![enter(false)], ui);
     r.frame_ui(vec![], ui);
-    r.frame_ui(vec![Event::Text("Nest".into())], ui);
+    r.frame_ui(vec![Event::Text("Nest".into())], ui); // the name lost focus: typed nowhere
     let names: Vec<String> = r.notes.set.as_ref().unwrap().classes.iter().map(|c| c.name.clone()).collect();
-    assert_eq!(names, ["Rust", "Nest"]);
+    assert_eq!(names, ["Rust"]); // Enter never leaves an empty "New class" behind
     let _ = std::fs::remove_file(notes::project_path("rig-addclass"));
 }
 

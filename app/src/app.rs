@@ -609,7 +609,7 @@ impl App {
             up = i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as isize;
         });
         if open_file {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &iiq::EXTENSIONS).pick_file() {
                 self.open(p);
             }
         }
@@ -932,7 +932,7 @@ impl App {
         let b1 = Rect::from_center_size(c + vec2(-70.0, 50.0), vec2(124.0, 30.0));
         let b2 = b1.translate(vec2(140.0, 0.0));
         if text_button(ui, b1, "Open File…", true).clicked() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["iiq", "IIQ", "jpg", "jpeg", "tif", "tiff", "png"]).pick_file() {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Images", &iiq::EXTENSIONS).pick_file() {
                 self.open(p);
             }
         }
