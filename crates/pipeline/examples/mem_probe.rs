@@ -155,7 +155,9 @@ fn ms(d: Duration) -> String {
 fn main() {
     let path = std::env::args().nth(1).unwrap_or(DEFAULT.into());
     report("start");
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = gpu::backends();
+    let instance = wgpu::Instance::new(desc);
     let adapter = block_on(instance.request_adapter(&Default::default())).unwrap();
     // The device the app gets with `wgpu_options: gpu::wgpu_configuration()`.
     let egui_wgpu::WgpuSetup::CreateNew(setup) = gpu::wgpu_configuration().wgpu_setup else { unreachable!() };

@@ -1,4 +1,5 @@
 /target
+/dist
 .DS_Store
 
 # Private: real survey screenshots and third-party UI reference (kept locally, never published)

@@ -89,11 +89,23 @@ const PROXY_EDGE: u32 = 256;
 /// Zoom (screen px per source px) at which sampling switches to nearest.
 const NEAREST_FROM: f32 = 2.0;
 
+/// wgpu backends to try: `WGPU_BACKEND` when set; on Windows DX12 (GL as fallback)
+/// rather than Vulkan, whose Intel UHD 620 driver crashes running our shader;
+/// elsewhere egui-wgpu's default.
+pub fn backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or(if cfg!(windows) {
+        wgpu::Backends::DX12 | wgpu::Backends::GL
+    } else {
+        wgpu::Backends::PRIMARY | wgpu::Backends::GL
+    })
+}
+
 /// eframe wgpu options with the texture-size limit raised to what the adapter
 /// supports (needed for full-res RAW). Use as `NativeOptions::wgpu_options`.
 pub fn wgpu_configuration() -> egui_wgpu::WgpuConfiguration {
     let mut c = egui_wgpu::WgpuConfiguration::default();
     if let egui_wgpu::WgpuSetup::CreateNew(s) = &mut c.wgpu_setup {
+        s.instance_descriptor.backends = backends();
         let base = s.device_descriptor.clone();
         s.device_descriptor = Arc::new(move |adapter| {
             let mut d = base(adapter);
@@ -760,7 +772,9 @@ mod tests {
     /// Renders through the real shader offscreen and compares with `apply_cpu`.
     #[test]
     fn gpu_matches_cpu() {
-        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        desc.backends = super::backends(); // the backends the app uses
+        let inst = wgpu::Instance::new(desc);
         let Ok(adapter) = block_on(inst.request_adapter(&Default::default())) else {
             eprintln!("no GPU adapter; skipping");
             return;
