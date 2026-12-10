@@ -12,6 +12,8 @@ use walkers::{lat_lon, MercatorProjection, Position, Projection as _, Tiles as _
 
 /// Current photo's location puck.
 const BLUE: Color32 = Color32::from_rgb(66, 125, 245);
+/// Corner radius of the bottom-left box (mini map or mini photo).
+pub const CORNER: f32 = 8.0;
 /// Pointer distance (points) that counts as "on" a dot.
 const HIT: f32 = 9.0;
 
@@ -132,7 +134,7 @@ impl FolderMap {
         let missing = read - dots.len();
         let cur_dot = dots.iter().find(|d| d.0 == cur).map(|d| (d.1.lat, d.1.lon));
 
-        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(38)); // square, like the photo
+        ui.painter().rect_filled(rect, if big { 0.0 } else { CORNER }, Color32::from_gray(38));
         // overlays stay clear of the title bar, the toolbar and the status bar on the big map
         let o = if big { Rect::from_min_max(rect.min + vec2(12.0, 88.0), rect.max - vec2(12.0, 36.0)) } else { rect.shrink(6.0) };
         if dots.is_empty() {
@@ -164,10 +166,14 @@ impl FolderMap {
         let (_, tiles) = self.tiles.as_mut().expect("just set");
         let attribution = tiles.attribution().text;
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+        let first = ctx.graphics_mut(|g| g.entry(child.layer_id()).next_idx().0);
         let shown = walkers::Map::new(Some(tiles), &mut self.mem, fit_to[0])
             .zoom_with_ctrl(false)
             .show(&mut child, |_, _, proj, _| fit_to.iter().map(|p| proj.project(*p).to_pos2()).collect::<Vec<Pos2>>());
         let (pts, resp) = (shown.inner, shown.response);
+        if !big {
+            round_since(&ctx, child.layer_id(), first, rect, CORNER);
+        }
 
         let painter = ui.painter().with_clip_rect(rect);
         painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, Color32::from_white_alpha(110))));
@@ -214,6 +220,78 @@ impl FolderMap {
         }
         act
     }
+}
+
+/// Cut what was painted on `layer` since shape `start` to `rect` with rounded corners: every
+/// textured quad (a map tile, the mini photo) becomes the part of it inside the rounded outline.
+/// walkers draws tiles as plain quads and egui only clips to rectangles, hence this.
+pub fn round_since(ctx: &egui::Context, layer: egui::LayerId, start: usize, rect: Rect, r: f32) {
+    let outline = rounded_outline(rect, r);
+    let corners = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()].map(|c| Rect::from_center_size(c, Vec2::splat(2.0 * r)));
+    ctx.graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in start..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |c| {
+                let egui::Shape::Mesh(m) = &mut c.shape else { return };
+                if m.vertices.len() != 4 || m.indices.len() != 6 {
+                    return;
+                }
+                let q = Rect::from_points(&m.vertices.iter().map(|v| v.pos).collect::<Vec<_>>());
+                if corners.iter().any(|k| k.intersects(q)) {
+                    *m = std::sync::Arc::new(clip_quad(m, q, &outline));
+                }
+            });
+        }
+    });
+}
+
+/// `rect` with corners of radius `r`, clockwise (screen coordinates), as a convex polygon.
+fn rounded_outline(rect: Rect, r: f32) -> Vec<Pos2> {
+    let r = r.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let centres = [(rect.right_top() + vec2(-r, r), -90.0f32), (rect.right_bottom() + vec2(-r, -r), 0.0), (rect.left_bottom() + vec2(r, -r), 90.0), (rect.left_top() + vec2(r, r), 180.0)];
+    const STEPS: usize = 8;
+    centres
+        .iter()
+        .flat_map(|&(c, a0)| (0..=STEPS).map(move |k| c + Vec2::angled((a0 + 90.0 * k as f32 / STEPS as f32).to_radians()) * r))
+        .collect()
+}
+
+/// The part of the axis-aligned textured quad `m` (bounds `q`) inside the convex `outline`, with
+/// the quad's uv interpolated across it.
+fn clip_quad(m: &egui::Mesh, q: Rect, outline: &[Pos2]) -> egui::Mesh {
+    // Sutherland–Hodgman: the outline clipped by the quad's four sides
+    let mut poly = outline.to_vec();
+    for (on_x, at, sign) in [(true, q.min.x, 1.0), (true, q.max.x, -1.0), (false, q.min.y, 1.0), (false, q.max.y, -1.0)] {
+        let axis = |p: Pos2| if on_x { p.x } else { p.y };
+        let inside = |p: Pos2| (axis(p) - at) * sign >= 0.0;
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for (i, &b) in poly.iter().enumerate() {
+            let a = poly[(i + poly.len() - 1) % poly.len()];
+            if inside(b) != inside(a) {
+                let t = (at - axis(a)) / (axis(b) - axis(a));
+                out.push(a + (b - a) * t);
+            }
+            if inside(b) {
+                out.push(b);
+            }
+        }
+        poly = out;
+        if poly.is_empty() {
+            break;
+        }
+    }
+    let corner = |x: f32, y: f32| m.vertices.iter().min_by(|a, b| a.pos.distance_sq(pos2(x, y)).total_cmp(&b.pos.distance_sq(pos2(x, y)))).expect("4 vertices");
+    let (v00, v10, v01, v11) = (corner(q.min.x, q.min.y), corner(q.max.x, q.min.y), corner(q.min.x, q.max.y), corner(q.max.x, q.max.y));
+    let mut out = egui::Mesh::with_texture(m.texture_id);
+    for p in &poly {
+        let t = (*p - q.min) / q.size();
+        let uv = v00.uv.lerp(v10.uv, t.x).lerp(v01.uv.lerp(v11.uv, t.x), t.y);
+        out.vertices.push(egui::epaint::Vertex { pos: *p, uv, color: v00.color });
+    }
+    for k in 1..poly.len().saturating_sub(1) {
+        out.add_triangle(0, k as u32, k as u32 + 1);
+    }
+    out
 }
 
 /// Flight-track order: capture time when every dot has one (ties and gaps: file order).
@@ -327,6 +405,24 @@ mod tests {
         assert_eq!(badge(0, 16), None);
         assert_eq!(badge(3, 16).as_deref(), Some("3 of 16 photos have no GPS"));
         assert_eq!(badge(16, 16).as_deref(), Some("No GPS in this folder"));
+    }
+
+    #[test]
+    fn clipped_quad_keeps_uv_and_rounds_the_corner() {
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        let outline = rounded_outline(rect, 10.0);
+        let mut m = egui::Mesh::default();
+        m.add_rect_with_uv(Rect::from_min_max(pos2(-20.0, -20.0), pos2(30.0, 30.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        let q = Rect::from_min_max(pos2(-20.0, -20.0), pos2(30.0, 30.0));
+        let c = clip_quad(&m, q, &outline);
+        assert!(c.vertices.iter().all(|v| v.pos.x >= -1e-3 && v.pos.y >= -1e-3 && v.pos.x <= 30.0 + 1e-3 && v.pos.y <= 30.0 + 1e-3));
+        assert!(!c.vertices.iter().any(|v| v.pos.distance(pos2(0.0, 0.0)) < 3.0)); // the corner itself is cut away
+        let v = c.vertices.iter().find(|v| (v.pos - pos2(30.0, 30.0)).length() < 1e-3).expect("inner corner kept");
+        assert!((v.uv - pos2(1.0, 1.0)).length() < 1e-4);
+        // a quad away from the outline vanishes
+        let mut far = egui::Mesh::default();
+        far.add_rect_with_uv(Rect::from_min_max(pos2(200.0, 200.0), pos2(250.0, 250.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        assert!(clip_quad(&far, Rect::from_min_max(pos2(200.0, 200.0), pos2(250.0, 250.0)), &outline).indices.is_empty());
     }
 
     #[test]

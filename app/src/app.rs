@@ -1442,18 +1442,22 @@ impl App {
 
     /// The current photo fitted into `r`, no interaction (the corner box while the map is the main view).
     fn mini_photo(&mut self, ui: &mut Ui, r: Rect) {
-        ui.painter().rect_filled(r, 0.0, Color32::BLACK);
+        ui.painter().rect_filled(r, crate::map::CORNER, Color32::BLACK);
         let (Some(path), Some(full)) = (self.current().cloned(), self.full_size()) else { return };
         let adj = self.shown_adj();
         let shown = self.shown_size(full, &adj);
         let s = (r.width() / shown.x).min(r.height() / shown.y);
         let turns = self.turns;
         let view = |size: Vec2| View { scale: s * full.x / size.x, offset: Vec2::ZERO, quarter_turns: turns };
-        if let Some((id, size)) = self.cache.get(&path).map(|c| (c.id, c.size)) {
+        // the thumbnail, a plain textured quad, so its corners can be rounded like the mini map's
+        // ponytail: no adjustments in this box; draw the hi-res through the GPU pipeline if they matter here
+        if let Some(t) = self.thumb(&path) {
+            let first = ui.ctx().graphics_mut(|g| g.entry(ui.layer_id()).next_idx().0);
+            canvas::paint_placeholder(ui, r, t.id(), full, view(full));
+            crate::map::round_since(ui.ctx(), ui.layer_id(), first, r, crate::map::CORNER);
+        } else if let Some((id, size)) = self.cache.get(&path).map(|c| (c.id, c.size)) {
             canvas::paint(ui, r, id, view(size), &adj);
             self.painted = Some((id, adj));
-        } else if let Some(t) = self.thumb(&path) {
-            canvas::paint_placeholder(ui, r, t.id(), full, view(full));
         }
     }
 
