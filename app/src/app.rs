@@ -135,12 +135,15 @@ pub struct App {
     notes: crate::annotate::Notes,
     ai: crate::ai::Studio,
     flow: Flow,
+    map: crate::map::FolderMap,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, arg: Option<PathBuf>) -> Self {
         let recent: Vec<PathBuf> = cc.storage.and_then(|s| eframe::get_value(s, "recent")).unwrap_or_default();
         let filmstrip = cc.storage.and_then(|s| eframe::get_value(s, "filmstrip")).unwrap_or(false);
+        let show_map = cc.storage.and_then(|s| eframe::get_value(s, "show_map")).unwrap_or(false);
+        let map_provider = cc.storage.and_then(|s| eframe::get_value(s, "map_provider"));
         let mut app = App {
             loader: Loader::new(cc.egui_ctx.clone()),
             dir: None,
@@ -183,6 +186,7 @@ impl App {
             notes: crate::annotate::Notes::new(&cc.egui_ctx),
             ai: crate::ai::Studio::new(&cc.egui_ctx),
             flow: Flow { filter: Filter::All, jump: false },
+            map: crate::map::FolderMap::new(show_map, map_provider),
         };
         if let Some(p) = arg {
             app.open(p);
@@ -586,6 +590,7 @@ impl App {
         let space = k(Modifiers::NONE, Key::Space) || space_tap;
         let full = k(Modifiers::NONE, Key::F);
         let info = k(Modifiers::NONE, Key::I);
+        let map = k(Modifiers::NONE, Key::M);
         let adjust = k(Modifiers::NONE, Key::E);
         let grid = k(Modifiers::NONE, Key::G);
         let rot = k(Modifiers::NONE, Key::R);
@@ -654,6 +659,9 @@ impl App {
         }
         if info {
             self.show_info = !self.show_info;
+        }
+        if map && !self.grid {
+            self.map.show = !self.map.show;
         }
         if adjust {
             self.show_adjust = !self.show_adjust;
@@ -1048,6 +1056,9 @@ impl App {
                     if tool(ui, ph::INFO, self.show_info, "Info (I)").clicked() {
                         self.show_info = !self.show_info;
                     }
+                    if tool(ui, ph::MAP_TRIFOLD, self.map.show, "Map (M)").clicked() {
+                        self.map.show = !self.map.show;
+                    }
                     if tool(ui, ph::SLIDERS_HORIZONTAL, self.show_adjust, "Adjustments (E)").clicked() {
                         self.show_adjust = !self.show_adjust;
                     }
@@ -1383,6 +1394,65 @@ impl App {
         }
     }
 
+    // --- folder map -------------------------------------------------------------
+
+    /// The map is the main view (the photo sits in the corner box).
+    fn map_main(&self) -> bool {
+        self.map.show && self.map.big && self.crop.is_none() && !self.files.is_empty()
+    }
+
+    fn map_action(&mut self, act: Option<crate::map::Action>) {
+        match act {
+            Some(crate::map::Action::Swap) => self.map.swap(),
+            Some(crate::map::Action::Open(i)) => {
+                self.slideshow = None;
+                self.go(i);
+            }
+            None => {}
+        }
+    }
+
+    /// Bottom-left box over the main area: the mini map, or the photo while the map is the main view.
+    fn map_corner(&mut self, ctx: &egui::Context, img: Rect) {
+        let w = (img.width() * 0.23).clamp(220.0, 480.0).min((img.width() / 2.0 - 204.0).max(160.0));
+        let size = vec2(w, (w * 0.54).min(img.height() * 0.4));
+        let pos = pos2(img.left() + 12.0, img.bottom() - STATUS_H - 12.0 - size.y);
+        let big = self.map_main();
+        egui::Area::new(Id::unique("map_corner")).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
+            glass(12).inner_margin(4).show(ui, |ui| {
+                let (r, _) = ui.allocate_exact_size(size - vec2(8.0, 8.0), Sense::hover());
+                if big {
+                    self.mini_photo(ui, r);
+                    let resp = ui.interact(r, Id::unique("mini_photo"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.map.swap();
+                    }
+                } else {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                    let act = self.map.ui(&mut child, r, self.dir.as_ref(), &self.files, self.idx, false);
+                    self.map_action(act);
+                }
+            });
+        });
+    }
+
+    /// The current photo fitted into `r`, no interaction (the corner box while the map is the main view).
+    fn mini_photo(&mut self, ui: &mut Ui, r: Rect) {
+        ui.painter().rect_filled(r, 8.0, Color32::BLACK);
+        let (Some(path), Some(full)) = (self.current().cloned(), self.full_size()) else { return };
+        let adj = self.shown_adj();
+        let shown = self.shown_size(full, &adj);
+        let s = (r.width() / shown.x).min(r.height() / shown.y);
+        let turns = self.turns;
+        let view = |size: Vec2| View { scale: s * full.x / size.x, offset: Vec2::ZERO, quarter_turns: turns };
+        if let Some((id, size)) = self.cache.get(&path).map(|c| (c.id, c.size)) {
+            canvas::paint(ui, r, id, view(size), &adj);
+            self.painted = Some((id, adj));
+        } else if let Some(t) = self.thumb(&path) {
+            canvas::paint_placeholder(ui, r, t.id(), full, view(full));
+        }
+    }
+
     fn draw_toast(&mut self, ui: &mut Ui, img: Rect) {
         let now = ui.input(|i| i.time);
         if let Some((msg, until)) = &mut self.toast {
@@ -1444,7 +1514,14 @@ impl eframe::App for App {
         if self.grid {
             self.grid_view(ui, full);
         } else {
-            self.viewer(ui, img);
+            let map_main = self.map_main();
+            if map_main {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(img));
+                let act = self.map.ui(&mut child, img, self.dir.as_ref(), &self.files, self.idx, true);
+                self.map_action(act);
+            } else {
+                self.viewer(ui, img);
+            }
             if want_hist && self.painted.is_some() && self.hist.as_ref().map(|h| &h.0) != self.painted.as_ref() {
                 ctx.request_repaint(); // one more frame to pick up this paint's histogram
             }
@@ -1463,6 +1540,9 @@ impl eframe::App for App {
                 }
                 if !self.ai.modal() {
                     self.toolbar(ui, full);
+                }
+                if self.map.show && self.crop.is_none() && !self.ai.modal() {
+                    self.map_corner(&ctx, img);
                 }
                 if self.show_info {
                     self.info_panel(ui, full);
@@ -1531,6 +1611,8 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "recent", &self.recent);
         eframe::set_value(storage, "filmstrip", &self.filmstrip);
+        eframe::set_value(storage, "show_map", &self.map.show);
+        eframe::set_value(storage, "map_provider", &self.map.provider_id());
     }
 }
 
