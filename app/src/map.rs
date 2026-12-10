@@ -132,7 +132,7 @@ impl FolderMap {
         let missing = read - dots.len();
         let cur_dot = dots.iter().find(|d| d.0 == cur).map(|d| (d.1.lat, d.1.lon));
 
-        ui.painter().rect_filled(rect, if big { 0.0 } else { 8.0 }, Color32::from_gray(38));
+        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(38)); // square, like the photo
         // overlays stay clear of the title bar, the toolbar and the status bar on the big map
         let o = if big { Rect::from_min_max(rect.min + vec2(12.0, 88.0), rect.max - vec2(12.0, 36.0)) } else { rect.shrink(6.0) };
         if dots.is_empty() {

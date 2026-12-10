@@ -1415,9 +1415,15 @@ impl App {
     /// Bottom-left box over the main area: the mini map, or the photo while the map is the main view.
     fn map_corner(&mut self, ctx: &egui::Context, img: Rect) {
         let w = (img.width() * 0.23).clamp(220.0, 480.0).min((img.width() / 2.0 - 204.0).max(160.0));
-        let size = vec2(w, (w * 0.54).min(img.height() * 0.4));
-        let pos = pos2(img.left() + 12.0, img.bottom() - STATUS_H - 12.0 - size.y);
+        let mut size = vec2(w, (w * 0.54).min(img.height() * 0.4));
         let big = self.map_main();
+        // the mini photo takes the photo's own aspect, so it fills its box edge to edge like the main view
+        if let (true, Some(full)) = (big, self.full_size()) {
+            let shown = self.shown_size(full, &self.shown_adj());
+            size.x = (size.y * shown.x / shown.y).min(img.width() * 0.4);
+            size.y = size.x * shown.y / shown.x;
+        }
+        let pos = pos2(img.left() + 12.0, img.bottom() - STATUS_H - 12.0 - size.y);
         egui::Area::new(Id::unique("map_corner")).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(size, Sense::hover());
             if big {
@@ -1436,7 +1442,7 @@ impl App {
 
     /// The current photo fitted into `r`, no interaction (the corner box while the map is the main view).
     fn mini_photo(&mut self, ui: &mut Ui, r: Rect) {
-        ui.painter().rect_filled(r, 8.0, Color32::BLACK);
+        ui.painter().rect_filled(r, 0.0, Color32::BLACK);
         let (Some(path), Some(full)) = (self.current().cloned(), self.full_size()) else { return };
         let adj = self.shown_adj();
         let shown = self.shown_size(full, &adj);
