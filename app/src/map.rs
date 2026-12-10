@@ -4,7 +4,7 @@
 
 use crate::ui::{glass, DIM, TEXT};
 use egui::{pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2};
-use maptiles_stub::{Provider, QgcTiles}; // merge: `use maptiles::{Provider, QgcTiles};` and delete `mod maptiles_stub`
+use maptiles::{Provider, QgcTiles};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -259,63 +259,6 @@ fn pill(p: &egui::Painter, at: Pos2, align: Align2, t: &str, size: f32) {
     let r = align.anchor_size(at, g.size() + vec2(12.0, 6.0));
     p.rect_filled(r, r.height() / 2.0, crate::ui::GLASS);
     p.galley(r.center() - g.size() / 2.0, g, TEXT);
-}
-
-/// Stand-in for the `maptiles` crate (same API) until it is merged: no tiles, grey map.
-mod maptiles_stub {
-    use std::path::PathBuf;
-
-    #[derive(Clone, Copy, PartialEq, Debug)]
-    pub enum Provider {
-        GoogleSatellite,
-        GoogleHybrid,
-        GoogleStreet,
-        EsriWorldImagery,
-    }
-
-    impl Provider {
-        pub const ALL: [Provider; 4] = [Provider::GoogleSatellite, Provider::GoogleHybrid, Provider::GoogleStreet, Provider::EsriWorldImagery];
-        pub fn id(self) -> &'static str {
-            match self {
-                Provider::GoogleSatellite => "google-satellite",
-                Provider::GoogleHybrid => "google-hybrid",
-                Provider::GoogleStreet => "google-street",
-                Provider::EsriWorldImagery => "esri-world-imagery",
-            }
-        }
-        pub fn from_id(s: &str) -> Option<Provider> {
-            Provider::ALL.into_iter().find(|p| p.id() == s)
-        }
-        pub fn name(self) -> &'static str {
-            match self {
-                Provider::GoogleSatellite => "Google Satellite",
-                Provider::GoogleHybrid => "Google Hybrid",
-                Provider::GoogleStreet => "Google Street",
-                Provider::EsriWorldImagery => "Esri World Imagery",
-            }
-        }
-    }
-
-    pub struct QgcTiles(Provider);
-
-    impl QgcTiles {
-        pub fn new(provider: Provider, _cache_dir: PathBuf, _ctx: egui::Context) -> Self {
-            QgcTiles(provider)
-        }
-    }
-
-    impl walkers::Tiles for QgcTiles {
-        fn at(&mut self, _: walkers::TileId) -> Option<walkers::TilePiece> {
-            None
-        }
-        fn attribution(&self) -> walkers::sources::Attribution {
-            let text = if self.0 == Provider::EsriWorldImagery { "© Esri" } else { "© Google" };
-            walkers::sources::Attribution { text, url: "", logo_light: None, logo_dark: None }
-        }
-        fn tile_size(&self) -> u32 {
-            256
-        }
-    }
 }
 
 #[cfg(test)]

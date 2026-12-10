@@ -28,6 +28,7 @@ egui-phosphor = "0.15"
 rfd = { version = "0.18", default-features = false }
 trash = { version = "5.4", default-features = false }
 walkers = { version = "0.68", default-features = false }
+maptiles = { path = "../crates/maptiles" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
