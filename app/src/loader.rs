@@ -22,6 +22,16 @@ pub enum Job {
     Export { src: PathBuf, out: PathBuf, fmt: ExportFormat, max_edge: Option<u32>, adj: Adjustments },
     SaveSidecar(PathBuf, Adjustments),
     Trash(PathBuf),
+    /// Capture time + size of a folder's files, for the grid's sort and date filter.
+    Info(PathBuf, Vec<PathBuf>),
+}
+
+/// What the grid sorts and filters by (read in the background, `Job::Info`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    /// "YYYY:MM:DD HH:MM:SS" (sorts as text): the capture time, else the file's modification time (local).
+    pub time: String,
+    pub size: u64,
 }
 
 /// RAW resolution tier above the embedded preview.
@@ -51,6 +61,7 @@ pub enum Done {
     Exported(Result<String, String>),
     Saved(PathBuf, Result<Adjustments, String>),
     Trashed(PathBuf, Result<(), String>),
+    Info(PathBuf, Vec<(PathBuf, Info)>),
 }
 
 type Queue = Arc<(Mutex<VecDeque<Job>>, Condvar)>;
@@ -214,7 +225,19 @@ fn run(job: Job, ctx: &egui::Context) -> Done {
         })()),
         Job::SaveSidecar(p, adj) => Done::Saved(p.clone(), save_sidecar(&p, &adj).map(|_| adj)),
         Job::Trash(p) => Done::Trashed(p.clone(), trash::delete(&p).map_err(|e| e.to_string())),
+        Job::Info(dir, files) => Done::Info(dir, files.into_iter().map(|p| {
+            let i = info(&p);
+            (p, i)
+        }).collect()),
     }
+}
+
+/// Capture time from the metadata (headers only), else the file's modification time.
+fn info(p: &Path) -> Info {
+    let md = std::fs::metadata(p).ok();
+    let exif = iiq::meta_any(p).ok().and_then(|m| m.datetime).map(|d| d.chars().take(19).collect::<String>()).filter(|d| d.len() == 19);
+    let mtime = || md.as_ref()?.modified().ok().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y:%m:%d %H:%M:%S").to_string());
+    Info { time: exif.or_else(mtime).unwrap_or_default(), size: md.map_or(0, |m| m.len()) }
 }
 
 /// `RAWSIGHT_TIMING=1`: log RAW read/decode/upload/first-paint times to stderr.

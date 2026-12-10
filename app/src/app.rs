@@ -4,13 +4,15 @@
 // A child of `app` (its `impl App` blocks reach the private fields), kept at src/flow.rs.
 #[path = "flow.rs"]
 pub(crate) mod flow;
+#[path = "grid.rs"]
+mod grid;
 
 use crate::adjust::{self, AdjustUi};
 use crate::ai::Event;
 use crate::canvas;
 use crate::crop::{self, Crop};
 use crate::loader::{self, Done, Job, Loader, Tier};
-use crate::ui::{glass, semibold, BLUE, GLASS, TRASH};
+use crate::ui::{glass, semibold, BLUE, GLASS};
 use egui::{pos2, vec2, Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use pipeline::gpu::{ImageId, View};
@@ -121,7 +123,8 @@ pub struct App {
     /// Filmstrip scrolled by trackpad/wheel (px), reset when the image changes.
     film_scroll: f32,
     export: Option<ExportDlg>,
-    confirm_trash: Option<PathBuf>,
+    /// Waiting for "Move N photos to the Trash?" (the viewer's current photo, or the grid's selection).
+    confirm_trash: Option<Vec<PathBuf>>,
     /// D on an image with shown suggestions: (image, how many) waiting for "reject them and mark done?".
     confirm_done: Option<(PathBuf, usize)>,
     /// After D: the project's `Status` before the image was marked done, and from / until when to
@@ -136,6 +139,8 @@ pub struct App {
     ai: crate::ai::Studio,
     flow: Flow,
     map: crate::map::FolderMap,
+    /// Grid selection, favourites, sort & filter.
+    g: grid::Grid,
 }
 
 impl App {
@@ -144,6 +149,7 @@ impl App {
         let filmstrip = cc.storage.and_then(|s| eframe::get_value(s, "filmstrip")).unwrap_or(false);
         let show_map = cc.storage.and_then(|s| eframe::get_value(s, "show_map")).unwrap_or(false);
         let map_provider = cc.storage.and_then(|s| eframe::get_value(s, "map_provider"));
+        let grid_sort = cc.storage.and_then(|s| eframe::get_value(s, "grid_sort")).unwrap_or_default();
         let mut app = App {
             loader: Loader::new(cc.egui_ctx.clone()),
             dir: None,
@@ -187,6 +193,7 @@ impl App {
             ai: crate::ai::Studio::new(&cc.egui_ctx),
             flow: Flow { filter: Filter::All, jump: false },
             map: crate::map::FolderMap::new(show_map, map_provider),
+            g: grid::Grid::new(grid_sort),
         };
         if let Some(p) = arg {
             app.open(p);
@@ -201,6 +208,7 @@ impl App {
     // --- navigation & loading ------------------------------------------------
 
     fn open(&mut self, p: PathBuf) {
+        let p = std::path::absolute(&p).unwrap_or(p); // favourites are kept by absolute path
         let job = if p.is_dir() {
             Job::List { dir: p, select: None }
         } else {
@@ -422,7 +430,8 @@ impl App {
                         self.toast(format!("No images in {}", dir.display()));
                         continue;
                     }
-                    if self.dir.as_ref() != Some(&dir) {
+                    let new = self.dir.as_ref() != Some(&dir);
+                    if new {
                         self.thumbs.clear();
                     }
                     self.recent.retain(|d| d != &dir);
@@ -434,6 +443,8 @@ impl App {
                     let i = select.and_then(|s| self.files.iter().position(|f| *f == s)).unwrap_or(0);
                     self.idx = usize::MAX; // force reset
                     self.go(i);
+                    let dir = self.dir.clone().unwrap_or_default();
+                    self.grid_listed(&dir, new);
                 }
                 Done::Preview(p, r) => {
                     self.pending.remove(&p);
@@ -485,23 +496,30 @@ impl App {
                     }
                     Err(e) => self.toast(format!("Could not save adjustments: {e}")),
                 },
-                Done::Trashed(p, r) => match r {
-                    Ok(()) => {
+                Done::Trashed(p, r) => {
+                    if r.is_ok() {
                         if let Some(c) = self.cache.remove(&p) {
                             canvas::release(c.id);
                         }
                         self.thumbs.remove(&p);
                         if let Some(i) = self.files.iter().position(|f| *f == p) {
                             self.files.remove(i);
-                            self.adj_for = None;
-                            let i = self.idx.min(self.files.len().saturating_sub(1));
-                            self.idx = usize::MAX;
-                            self.go(i);
+                            match i.cmp(&self.idx) {
+                                std::cmp::Ordering::Less => self.idx -= 1, // same photo, one place up
+                                std::cmp::Ordering::Equal => {
+                                    // the current one went: its successor (or the new last one) becomes current
+                                    self.adj_for = None;
+                                    let i = self.idx.min(self.files.len().saturating_sub(1));
+                                    self.idx = usize::MAX;
+                                    self.go(i);
+                                }
+                                std::cmp::Ordering::Greater => {}
+                            }
                         }
-                        self.toast(format!("Moved {} to {TRASH}", name(&p)));
                     }
-                    Err(e) => self.toast(format!("Move to {TRASH} failed: {e}")),
-                },
+                    self.trashed(&p, r);
+                }
+                Done::Info(dir, v) => self.grid_infos(dir, v),
             }
         }
         // Sync the live adjustments when the current image's sidecar arrives.
@@ -574,6 +592,12 @@ impl App {
             }
             return;
         }
+        if egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return; // Esc closes the open menu (Sort, Filter, breadcrumb), nothing else
+        }
+        if self.grid {
+            self.grid_keys(ctx);
+        }
         let space_tap = self.notes.keys(ctx); // Label mode takes Space first: held = pan, tap = fit / 100 %
         let cmd = Modifiers::COMMAND;
         let shift_cmd = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -593,6 +617,8 @@ impl App {
         let map = k(Modifiers::NONE, Key::M);
         let adjust = k(Modifiers::NONE, Key::E);
         let grid = k(Modifiers::NONE, Key::G);
+        // S stars the current photo; in Annotate S is the next suggestion (the grid took its S already)
+        let star = !self.notes.label && k(Modifiers::NONE, Key::S);
         let rot = k(Modifiers::NONE, Key::R);
         // Label mode: Esc is the editor's (cancel a box, leave Label mode) unless the grid / slideshow is up
         let esc = (!self.notes.label || self.grid || self.slideshow.is_some()) && k(Modifiers::NONE, Key::Escape);
@@ -623,22 +649,36 @@ impl App {
             }
         }
         let grid_step = if self.grid { (down - up) * self.grid_cols as isize } else { 0 };
-        if next - prev + grid_step != 0 {
+        let d = next - prev + grid_step;
+        if d != 0 {
             self.slideshow = None;
-            self.step(next - prev + grid_step);
+            if self.grid {
+                self.grid_step(d);
+            } else {
+                self.step(d);
+            }
         }
-        let vis = if home || end { self.visible() } else { Vec::new() };
-        if let Some(&i) = vis.first().filter(|_| home) {
-            self.go(i);
+        if self.grid && (home || end) {
+            self.grid_ends(home);
+        } else {
+            let vis = if home || end { self.visible() } else { Vec::new() };
+            if let Some(&i) = vis.first().filter(|_| home) {
+                self.go(i);
+            }
+            if let Some(&i) = vis.last().filter(|_| end) {
+                self.go(i);
+            }
         }
-        if let Some(&i) = vis.last().filter(|_| end) {
-            self.go(i);
+        if star {
+            let cur = self.current().cloned().into_iter().collect();
+            self.star(cur);
         }
         if export && self.current().is_some() {
             self.export = Some(ExportDlg { fmt: 0, quality: 90, max_edge: 0 });
         }
         if trash {
-            self.confirm_trash = self.current().cloned();
+            let cur = self.current().cloned().into_iter().collect();
+            self.ask_trash(cur);
         }
         if zin {
             self.zoom_to(self.scale() * 1.25, None, img_rect);
@@ -1116,7 +1156,7 @@ impl App {
         });
     }
 
-    fn status_bar(&self, ui: &mut Ui, img: Rect) {
+    fn status_bar(&mut self, ui: &mut Ui, img: Rect) {
         let band = Rect::from_min_max(pos2(img.left(), img.bottom() - STATUS_H), img.max);
         ui.painter().rect_filled(band, 0.0, Color32::from_black_alpha(if self.filmstrip { 140 } else { 100 }));
         let Some(p) = self.current() else { return };
@@ -1130,7 +1170,16 @@ impl App {
                 items.push((ph::CLOCK, format!("Taken: {d}")));
             }
         }
-        let mut x = band.left() + 10.0;
+        // the star first: clickable (S)
+        let fav = self.g.favs.has(p);
+        let p = p.clone();
+        let star = Rect::from_center_size(pos2(band.left() + 18.0, band.center().y), vec2(20.0, STATUS_H));
+        let resp = ui.interact(star, Id::unique("status_star"), Sense::click()).on_hover_text(if fav { "Favourite: click to unstar (S)" } else { "Star as favourite (S)" });
+        grid::star_icon(ui.painter(), star.center(), 6.5, fav, resp.hovered());
+        if resp.clicked() {
+            self.star(vec![p]);
+        }
+        let mut x = star.right() + 8.0;
         for (icon, t) in items {
             let r = ui.painter().text(pos2(x, band.center().y), Align2::LEFT_CENTER, icon, FontId::proportional(11.5), Color32::from_gray(210));
             let r = ui.painter().text(pos2(r.right() + 4.0, band.center().y), Align2::LEFT_CENTER, t, FontId::proportional(11.5), Color32::from_gray(230));
@@ -1176,68 +1225,6 @@ impl App {
                 self.slideshow = None;
                 self.go(i);
             }
-        }
-    }
-
-    fn grid_view(&mut self, ui: &mut Ui, full: Rect) {
-        let mut area = Rect::from_min_max(pos2(full.left(), full.top() + TITLE_H + 8.0), full.max);
-        if self.filtering() {
-            let band = Rect::from_min_size(area.min, vec2(area.width(), FILTER_H));
-            self.filter_bar(ui, band);
-            area.min.y = band.bottom() + 4.0;
-        }
-        let (cw, ch) = (196.0, 172.0);
-        let cols = ((area.width() - 24.0) / cw).floor().max(1.0) as usize;
-        self.grid_cols = cols;
-        let vis = self.visible();
-        let rows = vis.len().div_ceil(cols);
-        let x_pad = (area.width() - cols as f32 * cw) / 2.0;
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        let scroll_to = std::mem::take(&mut self.grid_scroll).then_some(self.idx);
-        let mut clicked = None;
-        let mut opened = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(&mut child, ch, rows, |ui, range| {
-            for row in range {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ch), Sense::hover());
-                for col in 0..cols {
-                    let Some(&i) = vis.get(row * cols + col) else { break };
-                    let p = self.files[i].clone();
-                    let cell = Rect::from_min_size(pos2(r.left() + x_pad + col as f32 * cw, r.top()), vec2(cw, ch)).shrink(6.0);
-                    let resp = ui.interact(cell, Id::unique(("grid", i)), Sense::click());
-                    let sel = i == self.idx;
-                    if sel || resp.hovered() {
-                        ui.painter().rect_filled(cell, 8.0, Color32::from_white_alpha(if sel { 22 } else { 10 }));
-                    }
-                    let img_box = Rect::from_min_max(cell.min + vec2(8.0, 8.0), pos2(cell.right() - 8.0, cell.bottom() - 26.0));
-                    if let Some(t) = self.thumb(&p) {
-                        let fit = contain(t.resolution_vec2(), img_box);
-                        ui.painter().image(t.id(), fit, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-                        self.badge(ui, fit, i);
-                        if sel {
-                            ui.painter().rect_stroke(fit.expand(2.0), 3.0, Stroke::new(2.0, BLUE), egui::StrokeKind::Outside);
-                        }
-                    } else {
-                        ui.painter().rect_filled(img_box.shrink(10.0), 4.0, Color32::from_gray(28));
-                    }
-                    ui.painter().text(pos2(cell.center().x, cell.bottom() - 13.0), Align2::CENTER_CENTER, name(&p), FontId::proportional(11.5), if sel { Color32::WHITE } else { Color32::from_gray(170) });
-                    if scroll_to == Some(i) {
-                        ui.scroll_to_rect(cell, None);
-                    }
-                    if resp.clicked() {
-                        clicked = Some(i);
-                    }
-                    if resp.double_clicked() {
-                        opened = Some(i);
-                    }
-                }
-            }
-        });
-        if let Some(i) = clicked {
-            self.go(i);
-        }
-        if let Some(i) = opened {
-            self.go(i);
-            self.grid = false;
         }
     }
 
@@ -1312,29 +1299,7 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if let Some(p) = self.confirm_trash.clone() {
-            let mut close = false;
-            egui::Modal::new(Id::unique("trash")).frame(glass(14).inner_margin(20)).show(ctx, |ui| {
-                ui.set_width(320.0);
-                ui.label(egui::RichText::new(format!("Move “{}” to the {TRASH}?", name(&p))).font(semibold(14.0)));
-                ui.label(egui::RichText::new(if cfg!(windows) { "You can restore it from the Recycle Bin." } else { "You can restore it from the Trash in Finder." }).size(12.0).color(Color32::from_gray(160)));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new(format!("Move to {TRASH}")).color(Color32::WHITE)).fill(BLUE).corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                            self.loader.push(Job::Trash(p.clone()), true);
-                            close = true;
-                        }
-                        if ui.add(egui::Button::new("Cancel").corner_radius(6)).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
-                            close = true;
-                        }
-                    });
-                });
-            });
-            if close {
-                self.confirm_trash = None;
-            }
-        }
+        self.trash_modal(ctx);
         self.done_modal(ctx);
         if let Some(mut d) = self.export.take() {
             let mut keep = true;
@@ -1613,6 +1578,7 @@ impl eframe::App for App {
         eframe::set_value(storage, "filmstrip", &self.filmstrip);
         eframe::set_value(storage, "show_map", &self.map.show);
         eframe::set_value(storage, "map_provider", &self.map.provider_id());
+        eframe::set_value(storage, "grid_sort", &self.g.sort);
     }
 }
 
