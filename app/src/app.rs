@@ -1382,8 +1382,9 @@ impl App {
         let w = (img.width() * 0.23).clamp(220.0, 480.0).min((img.width() / 2.0 - 204.0).max(160.0));
         let mut size = vec2(w, (w * 0.54).min(img.height() * 0.4));
         let big = self.map_main();
-        // the mini photo takes the photo's own aspect, so it fills its box edge to edge like the main view
-        if let (true, Some(full)) = (big, self.full_size()) {
+        // both boxes (mini map, mini photo) take the photo's own aspect: same size in either mode,
+        // and the mini photo fills its box edge to edge
+        if let Some(full) = self.full_size() {
             let shown = self.shown_size(full, &self.shown_adj());
             size.x = (size.y * shown.x / shown.y).min(img.width() * 0.4);
             size.y = size.x * shown.y / shown.x;
