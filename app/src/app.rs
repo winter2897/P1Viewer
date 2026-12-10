@@ -1419,20 +1419,18 @@ impl App {
         let pos = pos2(img.left() + 12.0, img.bottom() - STATUS_H - 12.0 - size.y);
         let big = self.map_main();
         egui::Area::new(Id::unique("map_corner")).fixed_pos(pos).order(egui::Order::Middle).show(ctx, |ui| {
-            glass(12).inner_margin(4).show(ui, |ui| {
-                let (r, _) = ui.allocate_exact_size(size - vec2(8.0, 8.0), Sense::hover());
-                if big {
-                    self.mini_photo(ui, r);
-                    let resp = ui.interact(r, Id::unique("mini_photo"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        self.map.swap();
-                    }
-                } else {
-                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                    let act = self.map.ui(&mut child, r, self.dir.as_ref(), &self.files, self.idx, false);
-                    self.map_action(act);
+            let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+            if big {
+                self.mini_photo(ui, r);
+                let resp = ui.interact(r, Id::unique("mini_photo"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    self.map.swap();
                 }
-            });
+            } else {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                let act = self.map.ui(&mut child, r, self.dir.as_ref(), &self.files, self.idx, false);
+                self.map_action(act);
+            }
         });
     }
 

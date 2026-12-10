@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use walkers::{lat_lon, MercatorProjection, Position, Projection as _, Tiles as _};
 
-const GOLD: Color32 = Color32::from_rgb(232, 182, 62);
+/// Current photo's location puck.
+const BLUE: Color32 = Color32::from_rgb(66, 125, 245);
 /// Pointer distance (points) that counts as "on" a dot.
 const HIT: f32 = 9.0;
 
@@ -176,12 +177,7 @@ impl FolderMap {
             }
         }
         if let Some(k) = dots.iter().position(|d| d.0 == cur) {
-            let p = pts[k];
-            if let Some(yaw) = dots[k].1.yaw {
-                let dir = vec2(yaw.to_radians().sin() as f32, -yaw.to_radians().cos() as f32);
-                painter.arrow(p + dir * 6.0, dir * 20.0, Stroke::new(2.5, GOLD));
-            }
-            painter.circle(p, 6.5, GOLD, Stroke::new(2.0, Color32::WHITE));
+            puck(&painter, pts[k], dots[k].1.yaw);
         }
 
         let hit = resp.hover_pos().and_then(|h| nearest(&pts, h, HIT));
@@ -204,12 +200,15 @@ impl FolderMap {
         if big {
             let r = Rect::from_min_max(pos2(o.right() - 170.0, o.bottom() - 54.0), pos2(o.right(), o.bottom() - 22.0));
             ui.scope_builder(UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-                glass(8).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
-                    egui::ComboBox::from_id_salt("map_provider").selected_text(self.provider.name()).width(140.0).show_ui(ui, |ui| {
-                        for p in Provider::ALL {
-                            ui.selectable_value(&mut self.provider, p, p.name());
-                        }
-                    });
+                let resp = glass(8).inner_margin(egui::Margin::symmetric(10, 5)).show(ui, |ui| {
+                    ui.add(egui::Label::new(format!("{}  {}", self.provider.name(), egui_phosphor::regular::CARET_UP)).selectable(false).sense(Sense::click()))
+                });
+                let resp = resp.inner.union(resp.response);
+                // opens upwards: below the button are the status bar and filmstrip
+                egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).align_alternatives(&[]).show(|ui| {
+                    for p in Provider::ALL {
+                        ui.selectable_value(&mut self.provider, p, p.name());
+                    }
                 });
             });
         }
@@ -252,6 +251,18 @@ fn badge(missing: usize, read: usize) -> Option<String> {
         m if m == read => Some("No GPS in this folder".into()),
         m => Some(format!("{m} of {read} photos have no GPS")),
     }
+}
+
+/// Location puck: halo, a cone towards the camera yaw (degrees from north, clockwise), white-ringed dot.
+fn puck(painter: &egui::Painter, p: Pos2, yaw: Option<f64>) {
+    painter.circle_filled(p, 17.0, BLUE.gamma_multiply(0.25));
+    if let Some(yaw) = yaw {
+        let dir = vec2(yaw.to_radians().sin() as f32, -yaw.to_radians().cos() as f32);
+        let side = dir.rot90() * 6.5;
+        let base = p + dir * 13.0;
+        painter.add(egui::Shape::convex_polygon(vec![p + dir * 22.0, base + side, base - side], BLUE, Stroke::NONE));
+    }
+    painter.circle(p, 7.5, BLUE, Stroke::new(2.5, Color32::WHITE));
 }
 
 fn pill(p: &egui::Painter, at: Pos2, align: Align2, t: &str, size: f32) {
