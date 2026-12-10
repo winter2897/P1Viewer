@@ -34,6 +34,7 @@ Rawsight is built for exactly that:
 - **Full RAW quality, without the wait.** While you look at a frame, its 102-megapixel RAW is decoded in the background, so zooming to 100 % is instant. In *inspection mode* the next frame is pre-decoded too: step through a flight at 100 %, keeping the same zoom and position. The RAW is rendered to match the camera's own look, so nothing jumps.
 - **Annotate.** Draw boxes of your own classes (defects, objects, people…) or pin a note on anything. Mark a frame done with <kbd>D</kbd>. Export a report of a folder to XLSX / CSV / JSON, with pixel coordinates and the frame's GPS & attitude.
 - **Detect.** Train an RF-DETR model on your labelled frames, on this computer, then run it over a whole flight. Its boxes come back as suggestions to accept or reject; train again with what you reviewed. Models move between computers as one `.rsmodel` file.
+- **Map.** Every frame of the folder as a dot on Google or Esri satellite imagery, joined in capture order into the flight track; the frame you're looking at is highlighted with its camera heading. Click a dot to open that frame.
 - **Native and light.** One small Rust binary drawing with Metal. Idle CPU ≈ 0 %. No Electron, no web view, no subscriptions.
 
 ## Features
@@ -109,6 +110,27 @@ Rawsight is built for exactly that:
 - Confidence slider (shared with the Annotate list)
 - Review suggestions: <kbd>S</kbd> next, <kbd>↩</kbd> accept, <kbd>⌫</kbd> reject, or Accept all
 - Runs without Python (ONNX Runtime)
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Map (<kbd>M</kbd>)
+- Mini map in the corner: every frame of the folder with GPS, the flight track in capture order, the current frame highlighted with its camera heading
+- Click the mini map to make it the main view (the photo goes to the corner); click the photo to swap back
+- Click a dot to open that frame, hover for its file name
+- Google Satellite / Hybrid / Street, or Esri World Imagery; tiles are cached on disk, so places you have seen also show offline
+- Tells you how many frames have no GPS
+
+</td>
+<td width="50%" valign="top">
+
+### Grid (<kbd>G</kbd>)
+- Select with click, <kbd>⌘</kbd>-click, <kbd>⇧</kbd>-click or <kbd>⌘</kbd> <kbd>A</kbd>; move the selection to the Trash (asks first, can be undone)
+- Star favourites (<kbd>S</kbd>), and an *All / Favourites* switch
+- Sort by name, capture time or file size
+- Filter by name, file type (IIQ / ARW / JPG) and capture day or date range
 
 </td>
 </tr>
@@ -190,6 +212,8 @@ Requires Windows 10 or 11 (x64) with a DirectX 12 or Vulkan capable GPU.
 | Mark frame done (Annotate) | <kbd>D</kbd> | | Delete selected box / note | <kbd>⌫</kbd> |
 | Open file / folder | <kbd>⌘</kbd> <kbd>O</kbd> / <kbd>⇧</kbd> <kbd>⌘</kbd> <kbd>O</kbd> | | Export | <kbd>⌘</kbd> <kbd>E</kbd> |
 | Move to Trash (asks first) | <kbd>⌘</kbd> <kbd>⌫</kbd> | | Close panel / cancel | <kbd>Esc</kbd> |
+| Map | <kbd>M</kbd> | | Star as favourite | <kbd>S</kbd> |
+| Select all (grid) | <kbd>⌘</kbd> <kbd>A</kbd> | | Trash the selection (grid) | <kbd>⌫</kbd> |
 
 ## Your data
 
@@ -203,9 +227,12 @@ Rawsight never writes next to your images. Everything it stores lives in your us
 | Training sets and models | `~/Library/Application Support/Rawsight/datasets/`, `models/` |
 | Training tools (removable in the app) | `~/Library/Application Support/Rawsight/ai-env/` |
 | Presets | `~/Library/Application Support/Rawsight/presets/` |
-| Thumbnail cache (safe to delete) | `~/Library/Caches/Rawsight/` |
+| Favourites | `~/Library/Application Support/Rawsight/favourites.json` |
+| Thumbnail and map tile cache (safe to delete) | `~/Library/Caches/Rawsight/` |
 
 *Move to Trash* uses the macOS Trash, so it can be undone from Finder.
+
+**Map tiles.** With the map open, Rawsight downloads map tiles of the area shown from Google or Esri, so those servers see roughly where the map is looking (never your images or their exact positions). Google tiles are fetched the way [QGroundControl](https://github.com/mavlink/qgroundcontrol) fetches them, from Google's public tile servers without an API key; that is not an official Google API and may stop working, in which case pick Esri World Imagery. Close the map (<kbd>M</kbd>) and nothing is downloaded.
 
 ## Build from source
 
@@ -235,6 +262,7 @@ Rawsight
 ├── crates/dataset    Training sets: tiles cut from done frames, versioned
 ├── crates/train      Training tools install, RF-DETR training, .rsmodel packages
 ├── crates/detect     Inference with ONNX Runtime, tiled over the full RAW
+├── crates/maptiles   Google / Esri map tiles fetched and cached the way QGroundControl does
 ├── app               eframe/egui UI: glass chrome, browsing, cache & prefetch, panels
 └── packaging         Info.plist, app icon, .app and .dmg scripts
 ```
@@ -249,7 +277,8 @@ Rawsight
 - [ ] Vignetting profiles for more lenses (RSM 80 mm is built in)
 - [ ] Burn notes into exported images
 - [ ] Side-by-side compare of two frames
-- [ ] Map view of frame footprints from GPS
+- [x] Map of the frames from GPS
+- [ ] Frame footprints (ground coverage) on the map
 
 ## License
 
