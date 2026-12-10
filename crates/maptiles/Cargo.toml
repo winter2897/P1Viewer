@@ -1,0 +1,13 @@
+[package]
+name = "maptiles"
+version = "0.1.0"
+edition = "2021"
+description = "Map tiles fetched, cached and served the way QGroundControl does, as a walkers::Tiles source"
+
+[dependencies]
+walkers = { version = "0.68", default-features = false }
+egui.workspace = true
+image.workspace = true
+# native-tls: Security.framework / SChannel / OpenSSL, no nasm/cmake on Windows (unlike rustls'
+# default aws-lc-rs). Already in the lock file through ort-sys, so this adds no new crates.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
