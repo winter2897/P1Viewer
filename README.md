@@ -146,8 +146,8 @@ Rawsight is built for exactly that:
 | **Grid**: a whole flight at a glance | **Crop** with aspect presets |
 
 <p align="center">
-  <img src="docs/screenshots/detail.jpg" alt="100% RAW detail" width="100%"><br>
-  <sub>100 % view of the full-resolution RAW (11664 × 8750)</sub>
+  <img src="docs/screenshots/detail.jpg" alt="156% RAW detail: insulator string and conductor clamp" width="100%"><br>
+  <sub>156 % zoom into the full-resolution RAW (11664 × 8750): insulator string, conductor clamp and rusted lattice</sub>
 </p>
 
 ## Performance
